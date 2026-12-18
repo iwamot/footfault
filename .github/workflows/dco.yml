@@ -1,0 +1,15 @@
+name: DCO
+on:
+  pull_request:
+    branches: [ "main" ]
+
+permissions: {}
+
+jobs:
+  dco:
+    permissions:
+      pull-requests: read  # to read PR commits for DCO sign-off check
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    uses: iwamot/workflows/.github/workflows/dco.yml@4b90de580feb8572d7c58f6a4c5401450bf3e7b7 # v8.25.0

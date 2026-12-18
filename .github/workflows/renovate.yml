@@ -1,0 +1,34 @@
+name: Renovate
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 7,19 * * *'
+      timezone: "Asia/Tokyo"
+  workflow_dispatch:
+    inputs:
+      log-level:
+        description: 'Log level'
+        default: 'info'
+        type: choice
+        options:
+          - info
+          - debug
+          - trace
+
+permissions: {}
+
+jobs:
+  renovate:
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.job }}-${{ github.ref }}
+      cancel-in-progress: false
+    uses: iwamot/workflows/.github/workflows/renovate.yml@4b90de580feb8572d7c58f6a4c5401450bf3e7b7 # v8.25.0
+    with:
+      log-level: ${{ inputs.log-level || 'info' }}
+    secrets:
+      RENOVATE_APP_CLIENT_ID: ${{ secrets.RENOVATE_APP_CLIENT_ID }}
+      RENOVATE_APP_PRIVATE_KEY: ${{ secrets.RENOVATE_APP_PRIVATE_KEY }}

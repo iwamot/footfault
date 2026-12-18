@@ -1,0 +1,24 @@
+name: Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [ "main" ]
+  # Daily, so a new advisory against the locked dependencies fails the audit
+  # even when nothing else changes.
+  schedule:
+    - cron: '0 6 * * *'
+      timezone: Asia/Tokyo
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  validate:
+    permissions:
+      contents: read
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: true
+    uses: iwamot/workflows/.github/workflows/validate.yml@4b90de580feb8572d7c58f6a4c5401450bf3e7b7 # v8.25.0
