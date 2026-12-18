@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+dist/
+.venv*/
+.coverage
+coverage.xml
+.pytest_cache/
+.ruff_cache/
+src/footfault/_version.py
+.claude/
