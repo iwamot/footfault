@@ -1,0 +1,251 @@
+"""The runs `cases` makes, and what each boundary leaves behind."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from types import ModuleType
+
+import pytest
+
+from footfault import Boundary, cases, raises, returns
+
+
+class Refused(Exception):
+    pass
+
+
+def module(**functions: object) -> ModuleType:
+    """A module standing for the outside world, holding `functions`."""
+    outside = ModuleType("outside")
+    outside.__dict__.update(functions)
+    return outside
+
+
+def test_each_call_fails_alone_in_every_way_after_a_run_with_none_failing():
+    outside = module(read=lambda key: "real", write=lambda key: None)
+    read = Boundary(
+        outside,
+        "read",
+        answer=lambda key: key.upper(),
+        failures=[raises(Refused), returns("empty", lambda: "")],
+    )
+    write = Boundary(
+        outside,
+        "write",
+        answer=lambda key: True,
+        failures=[returns("not written", lambda: False)],
+    )
+
+    def target() -> list[object]:
+        got: list[object] = []
+        for key in ("a", "b"):
+            try:
+                got.append(outside.read(key))
+            except Refused:
+                got.append("refused")
+        got.append(outside.write("c"))
+        return got
+
+    runs = list(cases(target, [read, write]))
+
+    assert [(str(r), r.result) for r in runs] == [
+        ("no call failing", ["A", "B", True]),
+        ("call #0 to outside.read failing with Refused()", ["refused", "B", True]),
+        ("call #0 to outside.read failing with empty", ["", "B", True]),
+        ("call #1 to outside.read failing with Refused()", ["A", "refused", True]),
+        ("call #1 to outside.read failing with empty", ["A", "", True]),
+        ("call #2 to outside.write failing with not written", ["A", "B", False]),
+    ]
+    assert [(c.args, c.kwargs) for c in runs[0].calls] == [
+        (("a",), {}),
+        (("b",), {}),
+        (("c",), {}),
+    ]
+    assert [r.failed_call for r in runs[1:]] == [
+        runs[r.failed_at or 0].calls[r.failed_at or 0] for r in runs[1:]
+    ]
+    assert runs[0].failed_call is None
+    # Every run leaves the real functions in place.
+    assert outside.read("x") == "real"
+
+
+def test_before_runs_ahead_of_every_run():
+    outside = module(read=lambda: "real")
+    seen: list[str] = []
+    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+
+    def target() -> None:
+        seen.append("target")
+        try:
+            outside.read()
+        except Refused:
+            pass
+
+    list(cases(target, [read], before=lambda: seen.append("before")))
+
+    assert seen == ["before", "target", "before", "target"]
+
+
+def test_async_boundaries_and_targets_run_on_an_event_loop():
+    async def real(key: str) -> str:
+        return "real"
+
+    async def answer(key: str) -> str:
+        await asyncio.sleep(0)
+        return key.upper()
+
+    outside = module(read=real)
+    read = Boundary(
+        outside,
+        "read",
+        answer=answer,
+        failures=[raises(Refused), returns("empty", lambda: "")],
+    )
+
+    async def target() -> list[str]:
+        got = []
+        for key in ("a", "b"):
+            try:
+                got.append(await outside.read(key))
+            except Refused:
+                got.append("refused")
+        return got
+
+    runs = list(cases(target, [read]))
+
+    assert [r.result for r in runs] == [
+        ["A", "B"],
+        ["refused", "B"],
+        ["", "B"],
+        ["A", "refused"],
+        ["A", ""],
+    ]
+    assert outside.read is real
+
+
+class Client:
+    """A client the code under test calls methods of."""
+
+    def read(self) -> str:
+        return "real"
+
+    async def fetch(self) -> str:
+        return "real"
+
+    @staticmethod
+    def connect() -> str:
+        return "real"
+
+    @classmethod
+    def default(cls) -> str:
+        return "real"
+
+
+def test_a_method_on_an_instance_is_put_back_by_removing_the_stand_in():
+    client = Client()
+    read = Boundary(client, "read", answer=lambda: "ok", failures=[raises(Refused)])
+    fetch = Boundary(client, "fetch", answer=lambda: "ok", failures=[])
+
+    async def target() -> str:
+        try:
+            return client.read() + await client.fetch()
+        except Refused:
+            return "refused"
+
+    assert [r.result for r in cases(target, [read, fetch])] == ["okok", "refused"]
+    assert vars(client) == {}
+    assert client.read() == "real"
+
+
+def test_a_method_on_a_class_is_put_back_as_it_was():
+    original = Client.read
+    read = Boundary(Client, "read", answer=lambda self: "ok", failures=[])
+
+    assert [r.result for r in cases(lambda: Client().read(), [read])] == ["ok"]
+    assert Client.read is original
+    assert str(read) == "Client.read"
+
+
+def test_each_step_of_a_stream_is_a_call_and_fails_on_its_own():
+    async def real() -> AsyncIterator[str]:
+        yield "real"
+
+    async def answer() -> AsyncIterator[str]:
+        for item in ("a", "b"):
+            yield item
+
+    outside = module(events=real)
+    events = Boundary(
+        outside,
+        "events",
+        answer=answer,
+        failures=[raises(Refused), returns("garbled", lambda: "?")],
+    )
+
+    async def target() -> list[str]:
+        got = []
+        try:
+            async for item in outside.events():
+                got.append(item)
+        except Refused:
+            got.append("refused")
+        return got
+
+    runs = list(cases(target, [events]))
+
+    assert [(str(r), r.result) for r in runs] == [
+        ("no call failing", ["a", "b"]),
+        ("call #0 to outside.events step 0 failing with Refused()", ["refused"]),
+        ("call #0 to outside.events step 0 failing with garbled", ["?", "b"]),
+        ("call #1 to outside.events step 1 failing with Refused()", ["a", "refused"]),
+        ("call #1 to outside.events step 1 failing with garbled", ["a", "?"]),
+        # The step that finds the stream has ended can fail too.
+        (
+            "call #2 to outside.events step 2 failing with Refused()",
+            ["a", "b", "refused"],
+        ),
+        ("call #2 to outside.events step 2 failing with garbled", ["a", "b", "?"]),
+    ]
+    assert outside.events is real
+
+
+def test_a_stream_answered_with_something_not_async_iterable_says_so():
+    async def real() -> AsyncIterator[str]:
+        yield "real"
+
+    outside = module(events=real)
+    events = Boundary(outside, "events", answer=lambda: ["a"], failures=[])
+
+    async def target() -> list[str]:
+        return [item async for item in outside.events()]
+
+    with pytest.raises(TypeError, match="not async iterable"):
+        list(cases(target, [events]))
+
+
+def test_an_escaping_exception_names_the_failing_call():
+    outside = module(read=lambda: "real")
+    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+
+    with pytest.raises(Refused) as caught:
+        list(cases(lambda: outside.read(), [read]))
+
+    assert caught.value.__notes__ == [
+        "footfault: call #0 to outside.read failing with Refused()"
+    ]
+    assert outside.read() == "real"
+
+
+def test_a_static_or_class_method_is_put_back_as_one():
+    held = (vars(Client)["connect"], vars(Client)["default"])
+    connect = Boundary(Client, "connect", answer=lambda *_: "ok", failures=[])
+    default = Boundary(Client, "default", answer=lambda *_: "ok", failures=[])
+
+    def target() -> str:
+        return Client.connect() + Client.default()
+
+    assert [r.result for r in cases(target, [connect, default])] == ["okok"]
+    assert (vars(Client)["connect"], vars(Client)["default"]) == held
+    assert Client().connect() == "real"
+    assert Client.default() == "real"

@@ -1,9 +1,13 @@
+# Uses iwamot/actions (composite), not iwamot/workflows (reusable):
+# PyPI Trusted Publishing rejects reusable workflows because
+# job_workflow_ref points to the callee.
+# See https://github.com/pypi/warehouse/issues/11096
+
 name: Release
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    tags: ['v*.*.*']
   workflow_dispatch:
     inputs:
       tag:
@@ -13,15 +17,50 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   release:
-    concurrency:
-      group: ${{ github.workflow }}-${{ github.job }}-${{ github.ref }}
-      cancel-in-progress: false
-    uses: iwamot/workflows/.github/workflows/release-only.yml@4b90de580feb8572d7c58f6a4c5401450bf3e7b7 # v8.25.0
-    with:
-      tag: ${{ inputs.tag || '' }}
+    name: release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    environment: production
     permissions:
-      checks: read  # allow the shared release workflow to inspect required CI
-      statuses: read  # allow inspection of required legacy commit statuses
-      contents: write  # to create the GitHub Release
+      contents: write  # to manage the GitHub Release lifecycle
+      checks: read  # for required CI checks when the shared action waits before tagging
+      statuses: read  # for required legacy commit statuses
+      id-token: write  # for PyPI Trusted Publishing OIDC
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            files.pythonhosted.org:443
+            fulcio.sigstore.dev:443
+            github.com:443
+            pypi.org:443
+            raw.githubusercontent.com:443
+            releases.astral.sh:443
+            rekor.sigstore.dev:443
+            timestamp.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+            upload.pypi.org:443
+
+      - uses: iwamot/actions/release-tag@bf746472fbbfd277778da3ee4efd38812efd7d60 # v2.19.0
+        id: release-tag
+        with:
+          tag: ${{ inputs.tag || '' }}
+
+      - uses: iwamot/actions/release-draft@bf746472fbbfd277778da3ee4efd38812efd7d60 # v2.19.0
+        with:
+          tag: ${{ steps.release-tag.outputs.tag }}
+      - uses: iwamot/actions/uv-publish@bf746472fbbfd277778da3ee4efd38812efd7d60 # v2.19.0
+        with:
+          tag: ${{ steps.release-tag.outputs.tag }}
+      - uses: iwamot/actions/release-publish@bf746472fbbfd277778da3ee4efd38812efd7d60 # v2.19.0
+        with:
+          tag: ${{ steps.release-tag.outputs.tag }}
