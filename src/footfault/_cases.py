@@ -111,16 +111,25 @@ class Case:
 
     @property
     def failed_call(self) -> Call | None:
-        """The call this run failed; None for the run with none failing."""
-        return None if self.failed_at is None else self.calls[self.failed_at]
+        """
+        The call this run failed.
+
+        None for the run with none failing, and for a run that ended before
+        it made the call it was to fail.
+        """
+        if self.failed_at is None or self.failed_at >= len(self.calls):
+            return None
+        return self.calls[self.failed_at]
 
     def __str__(self) -> str:
-        if self.failed_call is None or self.failure is None:
+        if self.failed_at is None or self.failure is None:
             return "no call failing"
-        return (
-            f"call #{self.failed_at} to {self.failed_call}"
-            f" failing with {self.failure.label}"
-        )
+        failing = f"failing with {self.failure.label}"
+        if self.failed_call is None:
+            return (
+                f"call #{self.failed_at} {failing}, which the run ended before making"
+            )
+        return f"call #{self.failed_at} to {self.failed_call} {failing}"
 
 
 def cases(
