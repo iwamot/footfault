@@ -14,6 +14,7 @@ from collections.abc import (
 )
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 
 
 @dataclass(frozen=True)
@@ -103,34 +104,61 @@ class Call:
 
 @dataclass
 class Case:
-    """One run: the calls it made, which one failed and how, and its result."""
+    """
+    One run: the calls it made, which failed and how, and its result.
+
+    A run fails at most two calls: the one at `failed_at`, and, among the
+    calls only that failure brought about, the one at `then_at`.
+    """
 
     failed_at: int | None = None
     failure: Failure | None = None
     calls: list[Call] = field(default_factory=list)
     result: object = None
+    then_at: int | None = None
+    then_failure: Failure | None = None
 
     @property
     def failed_call(self) -> Call | None:
         """
-        The call this run failed.
+        The call this run failed first.
 
         None for the run with none failing, and for a run that ended before
         it made the call it was to fail.
         """
-        if self.failed_at is None or self.failed_at >= len(self.calls):
+        return self._call(self.failed_at)
+
+    @property
+    def then_call(self) -> Call | None:
+        """
+        The call this run failed second.
+
+        None for a run failing one call, and for a run that ended before it
+        made the second call it was to fail.
+        """
+        return self._call(self.then_at)
+
+    def _call(self, at: int | None) -> Call | None:
+        if at is None or at >= len(self.calls):
             return None
-        return self.calls[self.failed_at]
+        return self.calls[at]
 
     def __str__(self) -> str:
         if self.failed_at is None or self.failure is None:
             return "no call failing"
-        failing = f"failing with {self.failure.label}"
-        if self.failed_call is None:
-            return (
-                f"call #{self.failed_at} {failing}, which the run ended before making"
-            )
-        return f"call #{self.failed_at} to {self.failed_call} {failing}"
+        said = _failing(self.failed_at, self.failed_call, self.failure)
+        if self.then_at is None or self.then_failure is None:
+            return said
+        return (
+            f"{said}, then {_failing(self.then_at, self.then_call, self.then_failure)}"
+        )
+
+
+def _failing(at: int, call: Call | None, failure: Failure) -> str:
+    failing = f"failing with {failure.label}"
+    if call is None:
+        return f"call #{at} {failing}, which the run ended before making"
+    return f"call #{at} to {call} {failing}"
 
 
 def cases(
@@ -138,6 +166,7 @@ def cases(
     boundaries: Sequence[Boundary],
     *,
     before: Callable[[], object] = lambda: None,
+    second_failures: bool = False,
 ) -> Iterator[Case]:
     """
     Run `target` with no call failing, then once per call and failure.
@@ -148,6 +177,15 @@ def cases(
     to its end on a new event loop, so the cases are taken from code that
     is not itself running on one.
 
+    With `second_failures`, each case failing one call is followed by one
+    case per call that failure brought about and way that call can fail,
+    failing it as well: such as a retry, a resend, or a note saying the
+    first call failed. A call is brought about by the failure when it is
+    left over once the calls after the failure are matched, in order and
+    from the end, with the calls the run with none failing made after the
+    same point: what a run does to recover comes between, and what it does
+    after carries on as before.
+
     Each case is yielded as soon as its run ends, so state the run left
     behind can be checked before the next run starts.
 
@@ -156,6 +194,8 @@ def cases(
         boundaries (Sequence[Boundary]): The calls to answer and fail.
         before (Callable[[], object]): Runs ahead of every run, to forget
             what an earlier run left behind, such as a cache.
+        second_failures (bool): Also fail, once more, each call a failure
+            brought about.
 
     Returns:
         Iterator[Case]: The runs, the one with no call failing first.
@@ -168,7 +208,39 @@ def cases(
     yield happy
     for position, call in enumerate(happy.calls):
         for failure in call.boundary.failures:
-            yield _run(target, boundaries, before, Case(position, failure))
+            first = _run(target, boundaries, before, Case(position, failure))
+            yield first
+            if not second_failures:
+                continue
+            for then_at in _brought_about(happy, first, position):
+                for then_failure in first.calls[then_at].boundary.failures:
+                    yield _run(
+                        target,
+                        boundaries,
+                        before,
+                        Case(
+                            position,
+                            failure,
+                            then_at=then_at,
+                            then_failure=then_failure,
+                        ),
+                    )
+
+
+def _brought_about(happy: Case, failed: Case, failed_at: int) -> list[int]:
+    """The positions of the calls in `failed` its failure brought about."""
+    start = failed_at + 1
+    # Reversed, so that of two alike calls the later one is matched.
+    after = [(c.boundary, c.step) for c in reversed(failed.calls[start:])]
+    expected = [(c.boundary, c.step) for c in reversed(happy.calls[start:])]
+    matched = SequenceMatcher(None, expected, after, autojunk=False)
+    last = len(failed.calls) - 1
+    shared = {
+        last - (block.b + offset)
+        for block in matched.get_matching_blocks()
+        for offset in range(block.size)
+    }
+    return [at for at in range(start, len(failed.calls)) if at not in shared]
 
 
 def _run(
@@ -276,9 +348,14 @@ async def _stream(
 
 
 def _record(case: Case, call: Call) -> Failure | None:
-    """Record a call, and give the failure it meets if it is the one to fail."""
+    """Record a call, and give the failure it meets if it is one to fail."""
     case.calls.append(call)
-    return case.failure if len(case.calls) - 1 == case.failed_at else None
+    at = len(case.calls) - 1
+    if at == case.failed_at:
+        return case.failure
+    if at == case.then_at:
+        return case.then_failure
+    return None
 
 
 async def _resolved(value: object) -> object:
