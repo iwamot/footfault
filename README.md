@@ -49,6 +49,17 @@ Each `Case` holds the calls the run made (`calls`), the position and failure of 
 
 `cases` yields each run as soon as it ends, so a test can check state the run left behind, such as an open connection or a file, before the next run starts.
 
+### Calls a failure brings about
+
+A failure can make the code do more: retry, send again, or post a note saying the call failed. Those calls are answered, but not failed, unless `cases` is given `second_failures=True`. Then each run failing one call is followed by runs that also fail, in each way it can fail, each call that first failure brought about. A call is brought about by the failure when it is left over once the calls after the failure are matched, in order and from the end, with the calls the run with no call failing made after the same point.
+
+```python
+for case in cases(reply, boundaries, second_failures=True):
+    assert not client.open_streams, case
+```
+
+Such a case also holds the second call it failed (`then_at`, `then_failure`, `then_call`), and its `str` names both, such as `call #2 to subprocess.run failing with exit 1, then call #3 to subprocess.run failing with exit 1`.
+
 ### Async code
 
 A boundary that is an `async def` gets a stand-in that is one too, and its answer may be a plain value or an awaitable. A target that returns a coroutine is run on a new event loop, so `cases` is called from a test that is not itself async.
@@ -72,8 +83,7 @@ To answer calls with state, such as a chat service that remembers which messages
 
 ## What it does not do
 
-- **Calls that appear only after a failure**, such as a retry or a cleanup, are answered but not failed themselves: the runs fail only the calls of the run with none failing.
-- **One failure per run.** Two calls failing in the same run are not tried.
+- **Two calls of the run with none failing** are not failed in the same run, and with `second_failures`, a call that only the second failure brings about is answered but not failed.
 - **Concurrent tasks** run in the order the event loop gives them; footfault does not try other orders.
 - **A running event loop.** Async targets are run on a loop of their own, so `cases` cannot be called from inside one.
 

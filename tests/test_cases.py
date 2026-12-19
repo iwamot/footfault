@@ -330,3 +330,72 @@ def test_a_stream_closes_its_answer_when_it_is_closed_or_fails():
         ("no call failing", 0),
         ("call #0 to outside.events step 0 failing with Refused()", 0),
     ]
+
+
+def test_second_failures_fail_the_calls_a_failure_brought_about():
+    outside = module(read=lambda: "real", log=lambda text: None)
+    read = Boundary(outside, "read", answer=lambda: "data", failures=[raises(Refused)])
+    log = Boundary(
+        outside,
+        "log",
+        answer=lambda text: None,
+        failures=[returns("lost", lambda: None)],
+    )
+
+    def target() -> str:
+        try:
+            got = outside.read()
+        except Refused:
+            outside.log("retrying")
+            try:
+                got = outside.read()
+            except Refused:
+                got = "gave up"
+        outside.log("done")
+        return got
+
+    single = [(str(r), r.result) for r in cases(target, [read, log])]
+    runs = [
+        (str(r), r.result) for r in cases(target, [read, log], second_failures=True)
+    ]
+
+    first = "call #0 to outside.read failing with Refused()"
+    assert single == [
+        ("no call failing", "data"),
+        (first, "data"),
+        ("call #1 to outside.log failing with lost", "data"),
+    ]
+    # The note and the retry come only from the failure, so they fail too;
+    # the closing log is made either way, so it does not fail twice.
+    assert runs == [
+        ("no call failing", "data"),
+        (first, "data"),
+        (f"{first}, then call #1 to outside.log failing with lost", "data"),
+        (f"{first}, then call #2 to outside.read failing with Refused()", "gave up"),
+        ("call #1 to outside.log failing with lost", "data"),
+    ]
+
+
+def test_a_second_failure_a_run_never_reaches_is_said_so():
+    # The run failing one call retries; the run that was to fail the retry
+    # does not make it.
+    retries = iter([True, True, False])
+    outside = module(read=lambda: "real")
+    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+
+    def target() -> None:
+        retry = next(retries)
+        try:
+            outside.read()
+        except Refused:
+            if retry:
+                outside.read()
+
+    _, first, second = cases(target, [read], second_failures=True)
+
+    assert first.then_call is None
+    assert second.then_call is None
+    assert str(second) == (
+        "call #0 to outside.read failing with Refused(),"
+        " then call #1 failing with Refused(), which the run ended before making"
+    )
