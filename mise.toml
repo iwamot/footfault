@@ -16,5 +16,5 @@ python = "3.15.3"
 
 [task_config]
 includes = [
-  "git::https://github.com/iwamot/mise-tasks.git//.mise/tasks?ref=v3.6.0",
+  "git::https://github.com/iwamot/mise-tasks.git//.mise/tasks?ref=v3.7.0",
 ]
