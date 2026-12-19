@@ -249,3 +249,48 @@ def test_a_static_or_class_method_is_put_back_as_one():
     assert (vars(Client)["connect"], vars(Client)["default"]) == held
     assert Client().connect() == "real"
     assert Client.default() == "real"
+
+
+def test_a_run_that_stops_before_its_failing_call_says_so():
+    # The first run reads twice; every later run reads once, then stops.
+    reads = iter([2, 1, 1])
+    outside = module(read=lambda: "real")
+    read = Boundary(
+        outside, "read", answer=lambda: "ok", failures=[returns("empty", lambda: "")]
+    )
+
+    def target() -> int:
+        count = next(reads)
+        for _ in range(count):
+            outside.read()
+        return count
+
+    runs = cases(target, [read])
+    next(runs)
+    first, second = runs
+
+    assert first.failed_call is not None
+    assert second.failed_call is None
+    assert str(second) == (
+        "call #1 failing with empty, which the run ended before making"
+    )
+
+
+def test_an_exception_from_a_run_that_never_made_its_failing_call_names_it():
+    runs = 0
+    outside = module(read=lambda: "real")
+    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+
+    def target() -> None:
+        nonlocal runs
+        runs += 1
+        if runs > 1:
+            raise RuntimeError("stopped before reading")
+        outside.read()
+
+    with pytest.raises(RuntimeError) as caught:
+        list(cases(target, [read]))
+
+    assert caught.value.__notes__ == [
+        "footfault: call #0 failing with Refused(), which the run ended before making"
+    ]
