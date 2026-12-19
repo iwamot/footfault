@@ -1,8 +1,21 @@
 # footfault
 
-Run your code once for each way one of its outside calls can fail, and check what it still promises.
+[![pypi](https://img.shields.io/pypi/v/footfault.svg)](https://pypi.org/project/footfault/)
+[![python](https://img.shields.io/pypi/pyversions/footfault.svg)](https://pypi.org/project/footfault/)
 
-Code that talks to the outside world (a subprocess, an HTTP API, a chat service) has a failure path behind every call it makes, and tests usually walk only a few of them. footfault walks all of them, one at a time. It runs the code once with every outside call answered, records the calls it made, then runs it again once for each of those calls and each way that call can fail, failing only that call. Your test then checks what the code promises on every run, such as "it does not raise", "it leaves nothing open", or "the result is either complete or says it failed", rather than which calls were made in which order.
+Test the failure paths of code that does I/O: fail each outside call in turn, in every way it can fail, and check that your code still keeps its promises.
+
+Code that talks to the outside world (a subprocess, an HTTP API, a chat service, a bucket) has a failure path behind every call it makes, and tests usually walk only a few of them. footfault walks all of them. It runs your code once with every outside call answered and records the calls it made. Then it runs the code again for each of those calls and each way that call can fail, failing only that call. Your test checks, on every run, what the code promises whatever fails: that it does not raise, that it leaves nothing open, that the result is complete or says it is not. It does not check which calls were made in which order.
+
+## What it catches
+
+Bugs that live only on a failure path, where an example-based test seldom goes:
+
+- **Something left open.** A stream, a response, or a connection that is closed when the code reads to the end, but not when it stops early because a later call failed.
+- **One failure taken for another.** A timeout from one service handled as a timeout from another, or a dropped connection handled as a revoked credential, so the code reports the wrong thing or throws away what it should keep.
+- **A failure reported as an answer.** A search that failed everywhere reported as one that found nothing.
+- **A failure that escapes.** A clean-up step that catches one kind of error but not another, so a call that already succeeded ends in an exception.
+- **Recovery that gives up, or does not.** A retry, a resend, or a note to the user that is skipped on one path, or that runs when it should not.
 
 ## Install
 
@@ -79,7 +92,39 @@ A boundary that is an async generator function is a stream: its answer gives an 
 
 The owner of a boundary can be a module, a class, or an instance, and footfault puts back what it replaced when each run ends. Name the owner the code under test looks the call up on: a function imported with `from module import name` is looked up on the importing module, not on `module`.
 
-To answer calls with state, such as a chat service that remembers which messages are open, write a fake that keeps the state, and make its methods the boundaries. A fake that subclasses the real client keeps the type checker satisfied and leaves the client's own logic between the calls running for real.
+To answer calls with state, such as a chat service that remembers which messages are open, write a fake that keeps the state, and make its methods the boundaries. A fake that subclasses the real client keeps the type checker satisfied and leaves the client's own logic between the calls running for real. Where a real counterpart can run in the test's process, such as a local HTTP server, answer with it, and fail the calls on their way to it.
+
+## Writing the promises
+
+A promise holds on every run, whichever call failed and however. A few habits make promises catch more:
+
+- **Say what each kind of failure ends in.** "The reply is complete, or it ends with a note" is kept by code that retries when it should give up, because the retry completes the reply. Say which failures are retried, and which note each one ends on.
+- **Check what a run left behind while it is still running.** As `asyncio.run` ends, it closes the async generators left open and waits for the threads it started, so a stream the code never closed looks closed afterwards. Count what is open inside the target, and return the count as its result.
+- **Decide from every call a run failed.** With `second_failures`, a run fails two calls, and a promise that looks only at `case.failure` will not hold. Collect the failures of `failed_call` and `then_call`, and decide from both.
+- **Break the code on purpose.** Put in a bug you would expect someone to make (skip a close, catch the wrong exception, give up a retry) and see a promise break. If none does, the promises need another.
+
+## Keep the runs alike
+
+footfault fails a call by its position: the k-th call the run with no call failing made. That is the call you mean only if every run makes the same calls in the same order up to that point. When a run does not, a different call fails, and nothing says so.
+
+- **Calls made from threads.** Code that hands work to a thread (`asyncio.to_thread`, an executor) makes its calls in whatever order the threads run. In the test, run that work in place:
+
+  ```python
+  async def inline(call, /, *args, **kwargs):
+      return call(*args, **kwargs)
+
+
+  monkeypatch.setattr(asyncio, "to_thread", inline)
+  ```
+
+- **Calls whose number depends on timing.** How many reads of a socket a response takes depends on how its bytes arrive, so such a read makes a poor boundary. Make the response fail where it comes from instead, such as a local server that breaks it off or stops sending.
+- **State that outlives a run.** A cache the first run fills makes the later ones call less. Clear it in `before`.
+
+## How it differs
+
+- **From a mock that scripts a failure.** A mock fails the calls a test names, one scenario per test. footfault finds the calls by running the code and fails each of them in each way, so a call added later is failed too.
+- **From property-based testing.** Hypothesis and tools like it generate inputs at random and shrink a failing one. footfault varies no input: it lists every failure of every call, in full and in order, so the same runs happen every time.
+- **From fault injection on a running system.** Chaos tools break a network or a service around a deployed system, at random or on a schedule. footfault runs inside a test, on the code alone, and names the call that broke a promise.
 
 ## What it does not do
 

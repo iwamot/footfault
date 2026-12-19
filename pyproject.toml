@@ -1,7 +1,7 @@
 [project]
 name = "footfault"
 dynamic = ["version"]
-description = "Run your code once for each way one of its outside calls can fail, and check what it still promises"
+description = "Test the failure paths of code that does I/O: fail each outside call in turn, in every way it can fail, and check that your code still keeps its promises"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
