@@ -294,3 +294,39 @@ def test_an_exception_from_a_run_that_never_made_its_failing_call_names_it():
     assert caught.value.__notes__ == [
         "footfault: call #0 failing with Refused(), which the run ended before making"
     ]
+
+
+def test_a_stream_closes_its_answer_when_it_is_closed_or_fails():
+    async def real() -> AsyncIterator[str]:
+        yield "real"
+
+    open_answers = 0
+
+    async def answer() -> AsyncIterator[str]:
+        nonlocal open_answers
+        open_answers += 1
+        try:
+            for item in ("a", "b"):
+                yield item
+        finally:
+            open_answers -= 1
+
+    outside = module(events=real)
+    events = Boundary(outside, "events", answer=answer, failures=[raises(Refused)])
+
+    async def target() -> int:
+        # Takes the first item only, then closes the stream; the answer is
+        # checked here, while the loop runs, since the loop closes any
+        # generator left open when it shuts down.
+        stream = outside.events()
+        try:
+            await anext(stream)
+        except Refused:
+            pass
+        await stream.aclose()
+        return open_answers
+
+    assert [(str(r), r.result) for r in cases(target, [events])] == [
+        ("no call failing", 0),
+        ("call #0 to outside.events step 0 failing with Refused()", 0),
+    ]

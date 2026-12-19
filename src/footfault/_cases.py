@@ -72,7 +72,8 @@ class Boundary:
     `answer` or a failure may give a plain value or an awaitable. A boundary
     that is an async generator function is a stream: `answer` gives an
     async iterable, and each item taken from the stream, as well as the
-    step that finds it has ended, counts as a call of its own.
+    step that finds it has ended, counts as a call of its own. Closing the
+    stream closes the answer, as does a failure that raises.
     """
 
     owner: object
@@ -249,22 +250,29 @@ async def _stream(
     if not isinstance(answer, AsyncIterable):
         raise TypeError(f"The answer for the stream {boundary} is not async iterable")
     items = aiter(answer)
-    step = 0
-    while True:
-        failure = _record(case, Call(boundary, args, kwargs, step))
-        step += 1
-        try:
-            item = await anext(items)
-        except StopAsyncIteration:
-            ended = True
-        else:
-            ended = False
-        if failure is not None:
-            yield await _resolved(failure.act(*args, **kwargs))
-        elif not ended:
-            yield item
-        if ended:
-            return
+    try:
+        step = 0
+        while True:
+            failure = _record(case, Call(boundary, args, kwargs, step))
+            step += 1
+            try:
+                item = await anext(items)
+            except StopAsyncIteration:
+                ended = True
+            else:
+                ended = False
+            if failure is not None:
+                yield await _resolved(failure.act(*args, **kwargs))
+            elif not ended:
+                yield item
+            if ended:
+                return
+    finally:
+        # The stream ends here, whether taken to its end, closed early, or
+        # failed, and the answer ends with it, as the real stream would.
+        close = getattr(items, "aclose", None)
+        if close is not None:
+            await close()
 
 
 def _record(case: Case, call: Call) -> Failure | None:
