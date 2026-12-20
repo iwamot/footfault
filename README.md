@@ -98,7 +98,7 @@ The same test now passes on every run.
 
 ## Usage
 
-Name each outside call as a `Boundary`: the object that holds it, its name, how it answers when it does not fail, and the ways it can fail. Leave out the answer to have the call answered by what it replaced, such as a fake's own method or a real part that runs in the test. `cases` runs the code under test with those calls replaced and yields one `Case` per run, the run with no call failing first.
+Name each outside call as a `Boundary`: the object that holds it, its name, how it answers when it does not fail, and the ways it can fail. Leave out the answer to have the call answered by what it replaced, such as a fake's own method or a real part that runs in the test. An answer gets the call's arguments as the stand-in got them: with a class as the owner they start with the instance, and with an instance as the owner they do not. `cases` runs the code under test with those calls replaced and yields one `Case` per run, the run with no call failing first.
 
 ```python
 import subprocess
@@ -130,7 +130,7 @@ def test_every_failing_call_is_reported_not_raised():
 - **`lasting=True`**: given to `raises` or `returns`, the failure goes on: every later call to the same boundary fails the same way, as a service that has gone away does. It reaches what the code does once its retries are spent. Code that retries without end never ends under one, so give such a boundary no lasting failures.
 - **`before`**: a function `cases` calls ahead of every run, to forget what an earlier run left behind, such as a cache.
 
-Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), and what the code returned (`result`). Its `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, so passing the case as an assertion's message tells you which run broke a promise. An exception that escapes the code under test gets the same text as a note.
+Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), and what the code returned (`result`). A call holds its `boundary` and the arguments its answer got (`args`, `kwargs`), and a failure holds its `label` and whether it is `lasting`. A case's `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, so passing the case as an assertion's message tells you which run broke a promise. An exception that escapes the code under test gets the same text as a note.
 
 `cases` yields each run as soon as it ends, so a test can check state the run left behind, such as an open connection or a file, before the next run starts.
 
@@ -193,8 +193,8 @@ footfault fails a call by its position: the k-th call the run with no call faili
 
 ## How it differs
 
-- **From a mock that scripts a failure.** A mock fails the calls a test names, one scenario per test. footfault finds the calls by running the code and fails each of them in each way, so a call added later is failed too.
-- **From property-based testing.** Hypothesis and tools like it generate inputs at random and shrink a failing one. footfault varies no input: it lists every failure of every call, in full and in order, so the same runs happen every time.
+- **From a mock that scripts a failure.** A mock fails the calls a test names, one scenario per test. footfault finds the calls by running the code and fails each of them in each way you name, so a call added later to a boundary is failed too.
+- **From property-based testing.** Hypothesis and tools like it vary the inputs: they generate them and shrink a failing one. footfault varies no input: it fails the calls one run of the code makes, each in each way you name and in order, so the same runs happen every time.
 - **From fault injection on a running system.** Chaos tools break a network or a service around a deployed system, at random or on a schedule. footfault runs inside a test, on the code alone, and names the call that broke a promise.
 
 ## What it does not do
