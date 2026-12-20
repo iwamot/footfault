@@ -686,3 +686,16 @@ def test_a_lasting_second_failure_fails_every_later_call_to_its_boundary():
         (f"{first}, then call #2 to {lasting}", ["a"]),
         (f"{first}, then call #3 to {lasting}", ["a", "b"]),
     ]
+
+
+def test_a_case_given_as_an_assertion_message_names_its_run():
+    outside = module(read=lambda: "real")
+    read = Boundary(
+        outside, "read", answer=lambda: "ok", failures=[returns("empty", lambda: "")]
+    )
+    failing = list(cases(lambda: outside.read(), [read]))[1]
+
+    with pytest.raises(AssertionError) as caught:
+        assert failing.result == "ok", failing
+
+    assert str(caught.value).startswith("call #0 to outside.read failing with empty\n")

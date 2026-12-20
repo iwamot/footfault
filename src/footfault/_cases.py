@@ -151,6 +151,10 @@ class Case:
         then = _failing(self.then_at, self.calls[self.then_at], self.then_failure)
         return f"{said}, then {then}"
 
+    # pytest shows an assertion message that is not a string by its repr,
+    # so a case passed as one names its run only if its repr does.
+    __repr__ = __str__
+
 
 def _failing(at: int, call: Call, failure: Failure) -> str:
     lasting = " from then on" if failure.lasting else ""
