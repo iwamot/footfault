@@ -163,7 +163,7 @@ A boundary that is an async generator function is a stream: its answer gives an 
 
 ### Where boundaries can live
 
-The owner of a boundary can be a module, a class, or an instance, and footfault puts back what it replaced when each run ends. Name the owner the code under test looks the call up on: a function imported with `from module import name` is looked up on the importing module, not on `module`. When the run with no call failing calls none of the boundaries, or none of those that list failures when some do, there is nothing to fail, so `cases` raises `NoBoundaryCalled` rather than pass a test that ran the code once.
+The owner of a boundary can be a module, a class, or an instance, and footfault puts back what it replaced when each run ends. Name the owner the code under test looks the call up on: a function imported with `from module import name` is looked up on the importing module, not on `module`. Give each call one boundary: two for the same call raise `ValueError` before anything runs. When the run with no call failing calls none of the boundaries, or none of those that list failures when some do, there is nothing to fail, so `cases` raises `NoBoundaryCalled` rather than pass a test that ran the code once.
 
 To answer calls with state, such as a chat service that remembers which messages are open, write a fake that keeps the state, and make its methods the boundaries, with no answer of their own. A fake that subclasses the real client keeps the type checker satisfied and leaves the client's own logic between the calls running for real. Where a real counterpart can run in the test's process, such as a local HTTP server, answer with it, and fail the calls on their way to it.
 

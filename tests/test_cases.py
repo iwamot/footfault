@@ -404,6 +404,25 @@ def test_an_answer_that_raises_gives_its_own_exception_in_place_of_the_failure()
     assert runs[1].calls[0].failure is lost
 
 
+def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
+    outside = module(read=lambda: "real")
+    first = Boundary(outside, "read", failures=[raises(TimeoutError)])
+    second = Boundary(outside, "read", failures=[raises(Refused)])
+    started: list[str] = []
+
+    with pytest.raises(ValueError, match="outside.read is given"):
+        next(
+            cases(
+                lambda: started.append("target"),
+                [first, second],
+                before=lambda: started.append("before"),
+            )
+        )
+
+    assert started == []
+    assert outside.read() == "real"
+
+
 def test_calling_only_boundaries_that_answer_stops_the_runs():
     # `read` only answers; `write`, the boundary that can fail, is never
     # called.

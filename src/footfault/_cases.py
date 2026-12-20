@@ -282,9 +282,20 @@ def cases(
             than the run it was planned from.
         NoBoundaryCalled: The run with no call failing called none of the
             boundaries, or none of those that list failures.
+        ValueError: Two boundaries name the same call, before anything
+            runs.
         Exception: An exception that escapes `target`, with a note naming
             the case it escaped from.
     """
+
+    seen: set[tuple[int, str]] = set()
+    for boundary in boundaries:
+        # The later of two would replace the earlier, which no run would
+        # call or fail.
+        where = (id(boundary.owner), boundary.name)
+        if where in seen:
+            raise ValueError(f"{boundary} is given as a boundary more than once.")
+        seen.add(where)
 
     def run(case: Case, plan: _Plan | None = None) -> Case:
         return _run(target, boundaries, before, real_threads, case, plan)
