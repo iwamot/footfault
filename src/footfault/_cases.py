@@ -12,7 +12,7 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
@@ -120,45 +120,37 @@ class Case:
 
     @property
     def failed_call(self) -> Call | None:
-        """
-        The call this run failed first.
-
-        None for the run with none failing, and for a run that ended before
-        it made the call it was to fail.
-        """
-        return self._call(self.failed_at)
+        """The call this run failed first; None for the run with none failing."""
+        return None if self.failed_at is None else self.calls[self.failed_at]
 
     @property
     def then_call(self) -> Call | None:
-        """
-        The call this run failed second.
-
-        None for a run failing one call, and for a run that ended before it
-        made the second call it was to fail.
-        """
-        return self._call(self.then_at)
-
-    def _call(self, at: int | None) -> Call | None:
-        if at is None or at >= len(self.calls):
-            return None
-        return self.calls[at]
+        """The call this run failed second; None for a run failing one call."""
+        return None if self.then_at is None else self.calls[self.then_at]
 
     def __str__(self) -> str:
         if self.failed_at is None or self.failure is None:
             return "no call failing"
-        said = _failing(self.failed_at, self.failed_call, self.failure)
+        said = _failing(self.failed_at, self.calls[self.failed_at], self.failure)
         if self.then_at is None or self.then_failure is None:
             return said
-        return (
-            f"{said}, then {_failing(self.then_at, self.then_call, self.then_failure)}"
-        )
+        then = _failing(self.then_at, self.calls[self.then_at], self.then_failure)
+        return f"{said}, then {then}"
 
 
-def _failing(at: int, call: Call | None, failure: Failure) -> str:
-    failing = f"failing with {failure.label}"
-    if call is None:
-        return f"call #{at} {failing}, which the run ended before making"
-    return f"call #{at} to {call} {failing}"
+def _failing(at: int, call: Call, failure: Failure) -> str:
+    return f"call #{at} to {call} failing with {failure.label}"
+
+
+class RunsDiffer(Exception):
+    """
+    A run made other calls than the run it was planned from.
+
+    A run fails a call by its position, so it fails the call meant only if,
+    up to that position, it makes the same calls in the same order as the
+    run the position was taken from: the run with no call failing, or for a
+    second failure, the run failing the first call.
+    """
 
 
 def cases(
@@ -189,6 +181,10 @@ def cases(
     Each case is yielded as soon as its run ends, so state the run left
     behind can be checked before the next run starts.
 
+    Every run must make the same calls in the same order as the run it is
+    planned from, up to the call it fails; one that does not would fail
+    some other call, so `cases` raises `RunsDiffer` instead.
+
     Args:
         target (Callable[[], object]): Runs the code under test.
         boundaries (Sequence[Boundary]): The calls to answer and fail.
@@ -201,6 +197,8 @@ def cases(
         Iterator[Case]: The runs, the one with no call failing first.
 
     Raises:
+        RunsDiffer: A run made other calls, up to the one it was to fail,
+            than the run it was planned from.
         Exception: An exception that escapes `target`, with a note naming
             the case it escaped from.
     """
@@ -208,7 +206,13 @@ def cases(
     yield happy
     for position, call in enumerate(happy.calls):
         for failure in call.boundary.failures:
-            first = _run(target, boundaries, before, Case(position, failure))
+            first = _run(
+                target,
+                boundaries,
+                before,
+                Case(position, failure),
+                _Plan(happy, position, failure),
+            )
             yield first
             if not second_failures:
                 continue
@@ -224,6 +228,7 @@ def cases(
                             then_at=then_at,
                             then_failure=then_failure,
                         ),
+                        _Plan(first, then_at, then_failure),
                     )
 
 
@@ -231,8 +236,8 @@ def _brought_about(happy: Case, failed: Case, failed_at: int) -> list[int]:
     """The positions of the calls in `failed` its failure brought about."""
     start = failed_at + 1
     # Reversed, so that of two alike calls the later one is matched.
-    after = [(c.boundary, c.step) for c in reversed(failed.calls[start:])]
-    expected = [(c.boundary, c.step) for c in reversed(happy.calls[start:])]
+    after = [_key(c) for c in reversed(failed.calls[start:])]
+    expected = [_key(c) for c in reversed(happy.calls[start:])]
     matched = SequenceMatcher(None, expected, after, autojunk=False)
     last = len(failed.calls) - 1
     shared = {
@@ -248,6 +253,7 @@ def _run(
     boundaries: Sequence[Boundary],
     before: Callable[[], object],
     case: Case,
+    plan: _Plan | None = None,
 ) -> Case:
     with _replaced(boundaries, case):
         before()
@@ -257,9 +263,47 @@ def _run(
                 result = asyncio.run(result)
             case.result = result
         except Exception as error:
+            differs = None if plan is None else plan.differs(case)
+            if differs is not None:
+                raise RunsDiffer(differs) from error
             error.add_note(f"footfault: {case}")
             raise
+    differs = None if plan is None else plan.differs(case)
+    if differs is not None:
+        raise RunsDiffer(differs)
     return case
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """A run to make: `failure` fails call `at` of the run `from_run`."""
+
+    from_run: Case
+    at: int
+    failure: Failure
+
+    def differs(self, case: Case) -> str | None:
+        """Say how `case` strayed from the plan, up to the call it fails."""
+        meant = f"the run meant to fail it with {self.failure.label}"
+        for at, call in enumerate(self.from_run.calls[: self.at + 1]):
+            if at == len(case.calls):
+                said = f"{meant} ended after {at} calls"
+            elif _key(case.calls[at]) != _key(call):
+                said = f"to {case.calls[at]} in {meant}"
+            else:
+                continue
+            return (
+                f"Call #{at} was to {call} in the run with {self.from_run},"
+                f" but {said}. Each run must make the same calls in the same"
+                " order up to the call it fails: forget in `before` what an"
+                " earlier run left behind, and run work handed to threads in"
+                " place."
+            )
+        return None
+
+
+def _key(call: Call) -> tuple[Boundary, int | None]:
+    return (call.boundary, call.step)
 
 
 @contextmanager
@@ -268,20 +312,23 @@ def _replaced(boundaries: Sequence[Boundary], case: Case) -> Generator[None]:
     # staticmethod stays one. A method found through an instance's class is
     # put back by removing the stand-in, so the instance is left as it was
     # rather than holding a bound method of its own.
-    saved = [
-        (b, getattr(b.owner, "__dict__", {}).get(b.name, _NOT_OWN)) for b in boundaries
-    ]
-    for boundary, _ in saved:
-        original = getattr(boundary.owner, boundary.name)
-        setattr(boundary.owner, boundary.name, _stand_in(boundary, original, case))
-    try:
+    # Each boundary is set to be put back as soon as it is replaced, so one
+    # that cannot be replaced, such as a misspelt name, still leaves those
+    # before it as they were.
+    with ExitStack() as put_back:
+        for boundary in boundaries:
+            held = getattr(boundary.owner, "__dict__", {}).get(boundary.name, _NOT_OWN)
+            original = getattr(boundary.owner, boundary.name)
+            setattr(boundary.owner, boundary.name, _stand_in(boundary, original, case))
+            put_back.callback(_put_back, boundary, held)
         yield
-    finally:
-        for boundary, held in reversed(saved):
-            if held is _NOT_OWN:
-                delattr(boundary.owner, boundary.name)
-            else:
-                setattr(boundary.owner, boundary.name, held)
+
+
+def _put_back(boundary: Boundary, held: object) -> None:
+    if held is _NOT_OWN:
+        delattr(boundary.owner, boundary.name)
+    else:
+        setattr(boundary.owner, boundary.name, held)
 
 
 _NOT_OWN = object()
