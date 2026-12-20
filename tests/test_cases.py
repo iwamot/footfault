@@ -14,6 +14,7 @@ import pytest
 from footfault import (
     Boundary,
     Case,
+    Failure,
     NoBoundaryCalled,
     RunsDiffer,
     cases,
@@ -402,6 +403,37 @@ def test_an_answer_that_raises_gives_its_own_exception_in_place_of_the_failure()
 
     assert [r.result for r in runs] == ["ValueError", "ValueError"]
     assert runs[1].calls[0].failure is lost
+
+
+def test_a_run_that_makes_another_call_where_it_was_to_fail_one_fails_neither():
+    # The first run reads; every later run writes in its place.
+    runs_made: list[int] = []
+    failed: list[str] = []
+    outside = module(read=lambda: "real", write=lambda: "real")
+
+    def refuse() -> str:
+        failed.append("read")
+        raise Refused
+
+    gone = Failure("gone", refuse, lasting=True)
+    read = Boundary(outside, "read", failures=[gone])
+    write = Boundary(outside, "write", failures=[])
+
+    def target() -> str:
+        try:
+            if len(runs_made) == 1:
+                return outside.read()
+            # A lasting failure goes on only from a call it failed.
+            return outside.write() + outside.write()
+        except Refused:
+            return "refused"
+
+    runs = cases(target, [read, write], before=lambda: runs_made.append(1))
+
+    with pytest.raises(RunsDiffer):
+        list(runs)
+
+    assert failed == []
 
 
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():

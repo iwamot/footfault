@@ -168,6 +168,11 @@ class Case:
     result: object = None
     then_at: int | None = None
     then_failure: Failure | None = None
+    # The call the run it is planned from made at each position it fails, so
+    # a run that makes another call there does not fail that one.
+    _planned: dict[int, tuple[Boundary, int | None]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     @property
     def failed_call(self) -> Call | None:
@@ -362,6 +367,12 @@ def _run(
     case: Case,
     plan: _Plan | None,
 ) -> Case:
+    if plan is not None:
+        case._planned = {
+            at: _key(plan.from_run.calls[at])
+            for at in (case.failed_at, case.then_at)
+            if at is not None and at < len(plan.from_run.calls)
+        }
     before()
     with _replaced(boundaries, case):
         try:
@@ -568,9 +579,14 @@ def _meets(case: Case, call: Call) -> Failure | None:
     ):
         if failed_at is None or failure is None:
             continue
-        if at == failed_at or (
+        if at == failed_at:
+            planned = case._planned.get(at)
+            if planned is None or planned == _key(call):
+                return failure
+        elif (
             failure.lasting
             and at > failed_at
+            and case.calls[failed_at].failure is failure
             and call.boundary is case.calls[failed_at].boundary
         ):
             return failure
