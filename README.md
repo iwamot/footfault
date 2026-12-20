@@ -11,9 +11,9 @@ Code that talks to the outside world (a subprocess, an HTTP API, a chat service,
 
 Bugs that live only on a failure path, where an example-based test seldom goes:
 
-- **Something left open.** A stream, a response, or a connection that is closed when the code reads to the end, but not when it stops early because a later call failed.
-- **One failure taken for another.** A timeout from one service handled as a timeout from another, or a dropped connection handled as a revoked credential, so the code reports the wrong thing or throws away what it should keep.
-- **A failure reported as an answer.** A search that failed everywhere reported as one that found nothing.
+- **Something left open.** A stream, a response, or a connection that is closed when the code reads to the end, but not when it stops early because a later call failed. ([collmbo#1313](https://github.com/iwamot/collmbo/pull/1313))
+- **One failure taken for another.** A timeout from one service handled as a timeout from another, or a dropped connection handled as a revoked credential, so the code reports the wrong thing or throws away what it should keep. ([collmbo#1313](https://github.com/iwamot/collmbo/pull/1313), [collmbo#1315](https://github.com/iwamot/collmbo/pull/1315), [collmbo#1320](https://github.com/iwamot/collmbo/pull/1320))
+- **A failure reported as an answer.** A search that failed everywhere reported as one that found nothing. ([collmbo#1316](https://github.com/iwamot/collmbo/pull/1316))
 - **A failure that escapes.** A clean-up step that catches one kind of error but not another, so a call that already succeeded ends in an exception.
 - **Recovery that gives up, or does not.** A retry, a resend, or a note to the user that is skipped on one path, or that runs when it should not.
 
