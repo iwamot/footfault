@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from types import ModuleType
 
 import pytest
 
-from footfault import Boundary, RunsDiffer, cases, raises, returns
+from footfault import Boundary, Case, RunsDiffer, cases, raises, returns
 
 
 class Refused(Exception):
@@ -18,6 +19,11 @@ class Refused(Exception):
 
 class Lost(Exception):
     pass
+
+
+def met(case: Case) -> list[str | None]:
+    """The label of the failure each call of a run met, None where none."""
+    return [None if c.failure is None else c.failure.label for c in case.calls]
 
 
 def module(**functions: object) -> ModuleType:
@@ -67,9 +73,19 @@ def test_each_call_fails_alone_in_every_way_after_a_run_with_none_failing():
         (("b",), {}),
         (("c",), {}),
     ]
-    assert [r.failed_call for r in runs[1:]] == [
-        runs[r.failed_at or 0].calls[r.failed_at or 0] for r in runs[1:]
+    # Each call meets the failure its run fails it with, and no other.
+    assert [met(r) for r in runs] == [
+        [None, None, None],
+        ["Refused()", None, None],
+        ["empty", None, None],
+        [None, "Refused()", None],
+        [None, "empty", None],
+        [None, None, "not written"],
     ]
+    # The call failed is the one the run with none failing made there.
+    assert [
+        r.failed_call and replace(r.failed_call, failure=None) for r in runs[1:]
+    ] == [runs[0].calls[r.failed_at or 0] for r in runs[1:]]
     assert runs[0].failed_call is None
     # Every run leaves the real functions in place.
     assert outside.read("x") == "real"
@@ -417,6 +433,13 @@ def test_second_failures_fail_the_calls_a_failure_brought_about():
         (made[3].calls[0], made[3].calls[2]),
     ]
     assert made[1].then_call is None
+    assert [met(r) for r in made] == [
+        [None, None],
+        ["Refused()", None, None, None],
+        ["Refused()", "lost", None, None],
+        ["Refused()", None, "Refused()", None],
+        [None, "lost"],
+    ]
 
     first = "call #0 to outside.read failing with Refused()"
     assert single == [
@@ -564,13 +587,16 @@ def test_a_lasting_failure_fails_every_later_call_to_its_boundary():
                 outside.log("retrying")
         return "gave up"
 
-    runs = [(str(r), r.result) for r in cases(target, [read, log])]
+    made = list(cases(target, [read, log]))
+    runs = [(str(r), r.result) for r in made]
 
     assert runs == [
         ("no call failing", "data"),
         ("call #0 to outside.read failing with Refused()", "data"),
         ("call #0 to outside.read failing with Refused() from then on", "gave up"),
     ]
+    # Every read meets the lasting failure, and is recorded as meeting it.
+    assert met(made[2]) == ["Refused()", None] * 3
     # The log is answered every time; only the read keeps failing.
     assert logged == ["retrying", "retrying", "retrying", "retrying"]
 
@@ -673,11 +699,12 @@ def test_a_lasting_second_failure_fails_every_later_call_to_its_boundary():
                     pass
         return kept
 
-    runs = [
-        (str(r), r.result)
+    made = [
+        r
         for r in cases(target, [read, log], second_failures=True)
         if r.then_at is not None
     ]
+    runs = [(str(r), r.result) for r in made]
 
     first = "call #0 to outside.read failing with Refused()"
     lasting = "outside.log failing with Lost() from then on"
@@ -685,6 +712,11 @@ def test_a_lasting_second_failure_fails_every_later_call_to_its_boundary():
         (f"{first}, then call #1 to {lasting}", []),
         (f"{first}, then call #2 to {lasting}", ["a"]),
         (f"{first}, then call #3 to {lasting}", ["a", "b"]),
+    ]
+    assert [met(r) for r in made] == [
+        ["Refused()", "Lost()", "Lost()", "Lost()"],
+        ["Refused()", None, "Lost()", "Lost()"],
+        ["Refused()", None, None, "Lost()"],
     ]
 
 
