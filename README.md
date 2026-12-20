@@ -27,7 +27,7 @@ footfault depends on nothing outside the standard library and works with any tes
 
 ## Usage
 
-Name each outside call as a `Boundary`: the object that holds it, its name, how it answers when it does not fail, and the ways it can fail. `cases` runs the code under test with those calls replaced and yields one `Case` per run, the run with no call failing first.
+Name each outside call as a `Boundary`: the object that holds it, its name, how it answers when it does not fail, and the ways it can fail. Leave out the answer to have the call answered by what it replaced, such as a fake's own method or a real part that runs in the test. `cases` runs the code under test with those calls replaced and yields one `Case` per run, the run with no call failing first.
 
 ```python
 import subprocess
@@ -92,7 +92,15 @@ A boundary that is an async generator function is a stream: its answer gives an 
 
 The owner of a boundary can be a module, a class, or an instance, and footfault puts back what it replaced when each run ends. Name the owner the code under test looks the call up on: a function imported with `from module import name` is looked up on the importing module, not on `module`.
 
-To answer calls with state, such as a chat service that remembers which messages are open, write a fake that keeps the state, and make its methods the boundaries. A fake that subclasses the real client keeps the type checker satisfied and leaves the client's own logic between the calls running for real. Where a real counterpart can run in the test's process, such as a local HTTP server, answer with it, and fail the calls on their way to it.
+To answer calls with state, such as a chat service that remembers which messages are open, write a fake that keeps the state, and make its methods the boundaries, with no answer of their own. A fake that subclasses the real client keeps the type checker satisfied and leaves the client's own logic between the calls running for real. Where a real counterpart can run in the test's process, such as a local HTTP server, answer with it, and fail the calls on their way to it.
+
+```python
+slack = FakeSlack()
+boundaries = [
+    Boundary(slack, name, failures=SLACK_FAILURES)
+    for name in ("chat_startStream", "chat_appendStream", "chat_stopStream")
+]
+```
 
 ## Writing the promises
 
@@ -107,16 +115,7 @@ A promise holds on every run, whichever call failed and however. A few habits ma
 
 footfault fails a call by its position: the k-th call the run with no call failing made. That is the call you mean only if every run makes the same calls in the same order up to that point. When a run does not, `cases` raises `RunsDiffer`, naming the first call that differs, rather than going on with some other call failed. A second failure is checked the same way, against the run failing the first call.
 
-- **Calls made from threads.** Code that hands work to a thread (`asyncio.to_thread`, an executor) makes its calls in whatever order the threads run. In the test, run that work in place:
-
-  ```python
-  async def inline(call, /, *args, **kwargs):
-      return call(*args, **kwargs)
-
-
-  monkeypatch.setattr(asyncio, "to_thread", inline)
-  ```
-
+- **Calls made from threads.** Work that async code hands to a thread through the event loop's default executor, as `asyncio.to_thread` does, runs in place when it is handed, so it makes its calls in the same order every run. Code that needs that work to run alongside the loop, such as work that waits for the loop, can be given `real_threads=True`, and must then keep its calls in order some other way. A thread or an executor the code makes itself runs as it would.
 - **Calls whose number depends on timing.** How many reads of a socket a response takes depends on how its bytes arrive, so such a read makes a poor boundary. Make the response fail where it comes from instead, such as a local server that breaks it off or stops sending.
 - **State that outlives a run.** A cache the first run fills makes the later ones call less. Clear it in `before`.
 
