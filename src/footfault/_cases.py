@@ -248,7 +248,9 @@ def cases(
     left over once the calls after the failure are matched, in order and
     from the end, with the calls the run with none failing made after the
     same point: what a run does to recover comes between, and what it does
-    after carries on as before.
+    after carries on as before. Calls are matched by their boundary, not
+    their arguments, so a call to recover that takes the place of a call to
+    the same boundary is not one the failure brought about.
 
     Each case is yielded as soon as its run ends, so state the run left
     behind can be checked before the next run starts.
