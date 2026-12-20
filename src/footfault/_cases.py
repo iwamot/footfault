@@ -13,7 +13,7 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
@@ -155,8 +155,10 @@ class Case:
     """
     One run: the calls it made, which failed and how, and its result.
 
-    A run fails at most two calls: the one at `failed_at`, and, among the
-    calls only that failure brought about, the one at `then_at`.
+    A run's failures start at no more than two calls: the one at
+    `failed_at`, and, among the calls only that failure brought about, the
+    one at `then_at`. A lasting failure goes on to the later calls to its
+    boundary.
     """
 
     failed_at: int | None = None
@@ -234,10 +236,10 @@ def cases(
     to its end on a new event loop, so the cases are taken from code that
     is not itself running on one. Work the coroutine hands to a thread
     through the loop's default executor, as `asyncio.to_thread` does, runs
-    in place when it is handed, so that it makes its calls in the same
-    order every run, unless `real_threads` is given. What it raises comes
-    out where it is handed, which for `asyncio.to_thread` is where it is
-    awaited.
+    to its end when it is handed, before anything else does, so that it
+    makes its calls in the same order every run, unless `real_threads` is
+    given. What it raises comes
+    out where it is awaited, as from a thread.
 
     With `second_failures`, each case failing one call is followed by one
     case per call that failure brought about and way that call can fail,
@@ -265,8 +267,8 @@ def cases(
             the real boundaries: they are not the run's, and none fails.
         second_failures (bool): Also fail, once more, each call a failure
             brought about.
-        real_threads (bool): Run work a coroutine hands to a thread on a
-            thread of its own, for code that waits on the loop meanwhile.
+        real_threads (bool): Run work a coroutine hands to a thread
+            alongside the loop, for code that waits on the loop meanwhile.
 
     Returns:
         Iterator[Case]: The runs, the one with no call failing first.
@@ -347,7 +349,7 @@ def _run(
             if inspect.iscoroutine(result):
                 with asyncio.Runner() as runner:
                     if not real_threads:
-                        runner.get_loop().set_default_executor(_InPlace())
+                        runner.get_loop().set_default_executor(_OneAtATime())
                     result = runner.run(result)
             case.result = result
         except Exception as error:
@@ -366,16 +368,18 @@ _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 
-class _InPlace(ThreadPoolExecutor):
-    """Runs what is handed to a thread at once, in the order it is handed."""
+class _OneAtATime(ThreadPoolExecutor):
+    """Runs what is handed to a thread to its end before taking the next."""
+
+    def __init__(self) -> None:
+        super().__init__(max_workers=1)
 
     def submit(
         self, fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
     ) -> Future[_T]:
-        # An exception is raised where the work is handed: for
-        # `asyncio.to_thread` that is where it is awaited, as with a thread.
-        future: Future[_T] = Future()
-        future.set_result(fn(*args, **kwargs))
+        # The thread keeps what the work raises for whoever awaits it.
+        future = super().submit(fn, *args, **kwargs)
+        wait([future])
         return future
 
 
@@ -401,8 +405,8 @@ class _Plan:
                 f"Call #{at} was to {call} in the run with {self.from_run},"
                 f" but {said}. Each run must make the same calls in the same"
                 " order up to the call it fails: forget in `before` what an"
-                " earlier run left behind, and run work handed to threads in"
-                " place."
+                " earlier run left behind, and run work handed to threads one"
+                " at a time."
             )
         return None
 

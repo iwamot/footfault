@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from types import ModuleType
@@ -300,7 +301,7 @@ def test_a_static_or_class_method_is_put_back_as_one():
 ADVICE = (
     " Each run must make the same calls in the same order up to the call it"
     " fails: forget in `before` what an earlier run left behind, and run work"
-    " handed to threads in place."
+    " handed to threads one at a time."
 )
 
 
@@ -532,11 +533,13 @@ def test_a_run_that_strays_before_its_second_failure_stops_the_runs():
     )
 
 
-def test_work_handed_to_a_thread_runs_in_place_in_the_order_handed():
-    threads: list[int] = []
+def test_work_handed_to_a_thread_runs_one_at_a_time_in_the_order_handed():
+    steps: list[tuple[str, int]] = []
 
     def read(n: int) -> int:
-        threads.append(threading.get_ident())
+        steps.append(("start", n))
+        time.sleep(0.01)
+        steps.append(("end", n))
         return n
 
     outside = module(read=lambda n: n)
@@ -564,7 +567,54 @@ def test_work_handed_to_a_thread_runs_in_place_in_the_order_handed():
         [1, 2, "refused"],
     ]
     assert all([c.args for c in r.calls] == [(1,), (2,), (3,)] for r in runs)
-    assert set(threads) == {threading.get_ident()}
+    # Each piece of work ends before the next starts.
+    assert all(
+        steps[i : i + 2] == [("start", steps[i][1]), ("end", steps[i][1])]
+        for i in range(0, len(steps), 2)
+    )
+
+
+def test_work_handed_to_a_thread_ends_before_the_loop_goes_on():
+    steps: list[str] = []
+
+    def read(n: int) -> int:
+        time.sleep(0.01)
+        steps.append(f"thread {n}")
+        return n
+
+    outside = module(read=lambda n: n, note=lambda: None)
+    boundaries = [
+        Boundary(outside, "read", answer=read, failures=[raises(Refused)]),
+        Boundary(outside, "note", answer=lambda: steps.append("loop")),
+    ]
+
+    async def target() -> int | str:
+        handed = asyncio.get_running_loop().run_in_executor(None, outside.read, 1)
+        outside.note()
+        try:
+            return await handed
+        except Refused:
+            return "refused"
+
+    runs = list(cases(target, boundaries))
+
+    assert [[c.boundary.name for c in r.calls] for r in runs] == [["read", "note"]] * 2
+    assert [r.result for r in runs] == [1, "refused"]
+    assert steps == ["thread 1", "loop", "loop"]
+
+
+def test_what_work_handed_to_a_thread_raises_comes_out_where_it_is_awaited():
+    outside = module(read=lambda: "real")
+    boundary = Boundary(outside, "read", failures=[raises(Refused)])
+
+    async def target() -> str:
+        handed = asyncio.get_running_loop().run_in_executor(None, outside.read)
+        try:
+            return await handed
+        except Refused:
+            return "refused"
+
+    assert [r.result for r in cases(target, [boundary])] == ["real", "refused"]
 
 
 def test_real_threads_run_handed_work_on_threads_of_their_own():
