@@ -16,6 +16,10 @@ class Refused(Exception):
     pass
 
 
+class Lost(Exception):
+    pass
+
+
 def module(**functions: object) -> ModuleType:
     """A module standing for the outside world, holding `functions`."""
     outside = ModuleType("outside")
@@ -538,4 +542,112 @@ def test_a_boundary_with_no_answer_is_answered_by_what_it_replaced():
     assert [r.result for r in runs] == [
         "real real one two",
         "refused real one two",
+    ]
+
+
+def test_a_lasting_failure_fails_every_later_call_to_its_boundary():
+    outside = module(read=lambda: "real", log=lambda text: None)
+    logged: list[str] = []
+    read = Boundary(
+        outside,
+        "read",
+        answer=lambda: "data",
+        failures=[raises(Refused), raises(Refused, lasting=True)],
+    )
+    log = Boundary(outside, "log", answer=logged.append)
+
+    def target() -> str:
+        for _ in range(3):
+            try:
+                return outside.read()
+            except Refused:
+                outside.log("retrying")
+        return "gave up"
+
+    runs = [(str(r), r.result) for r in cases(target, [read, log])]
+
+    assert runs == [
+        ("no call failing", "data"),
+        ("call #0 to outside.read failing with Refused()", "data"),
+        ("call #0 to outside.read failing with Refused() from then on", "gave up"),
+    ]
+    # The log is answered every time; only the read keeps failing.
+    assert logged == ["retrying", "retrying", "retrying", "retrying"]
+
+
+def test_a_lasting_failure_returned_keeps_being_returned():
+    outside = module(status=lambda: "real")
+    status = Boundary(
+        outside,
+        "status",
+        answer=lambda: 200,
+        failures=[returns("503", lambda: 503, lasting=True)],
+    )
+
+    def target() -> list[int]:
+        return [outside.status() for _ in range(3)]
+
+    assert [r.result for r in cases(target, [status])] == [
+        [200, 200, 200],
+        [503, 503, 503],
+        [200, 503, 503],
+        [200, 200, 503],
+    ]
+
+
+def test_a_lasting_failure_is_not_failed_again_as_a_second_failure():
+    outside = module(read=lambda: "real", log=lambda text: None)
+    read = Boundary(
+        outside, "read", answer=lambda: "data", failures=[raises(Refused, lasting=True)]
+    )
+    log = Boundary(outside, "log", answer=lambda text: None, failures=[raises(Lost)])
+
+    def target() -> str:
+        try:
+            return outside.read()
+        except Refused:
+            try:
+                outside.log("retrying")
+            except Lost:
+                return "lost"
+            try:
+                return outside.read()
+            except Refused:
+                return "gave up"
+
+    runs = [
+        (str(r), r.result) for r in cases(target, [read, log], second_failures=True)
+    ]
+
+    first = "call #0 to outside.read failing with Refused() from then on"
+    assert runs == [
+        ("no call failing", "data"),
+        (first, "gave up"),
+        (f"{first}, then call #1 to outside.log failing with Lost()", "lost"),
+    ]
+
+
+def test_a_lasting_failure_of_a_stream_fails_each_later_step():
+    async def real() -> AsyncIterator[str]:
+        yield "real"
+
+    async def answer() -> AsyncIterator[str]:
+        for line in ("one", "two", "three"):
+            yield line
+
+    outside = module(lines=real)
+    lines = Boundary(
+        outside,
+        "lines",
+        answer=answer,
+        failures=[returns("blank", lambda: "", lasting=True)],
+    )
+
+    async def target() -> list[str]:
+        return [line async for line in outside.lines()]
+
+    assert [r.result for r in cases(target, [lines])][:3] == [
+        ["one", "two", "three"],
+        ["", "", "", ""],
+        ["one", "", "", ""],
     ]

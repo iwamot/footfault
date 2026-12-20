@@ -21,19 +21,26 @@ from typing import ParamSpec, TypeVar
 
 @dataclass(frozen=True)
 class Failure:
-    """One way a call fails: `act` stands in for the call when it fails."""
+    """
+    One way a call fails: `act` stands in for the call when it fails.
+
+    A lasting failure fails, from the call it fails on, every later call to
+    the same boundary in the same way, as a service that has gone away does.
+    """
 
     label: str
     act: Callable[..., object]
+    lasting: bool = False
 
 
-def raises(make: Callable[[], BaseException]) -> Failure:
+def raises(make: Callable[[], BaseException], *, lasting: bool = False) -> Failure:
     """
     A failure that raises the exception `make` builds.
 
     Args:
         make (Callable[[], BaseException]): Builds a fresh exception each
             time the call fails.
+        lasting (bool): Fail every later call to the boundary as well.
 
     Returns:
         Failure: The failure, labelled with the exception's repr.
@@ -42,10 +49,12 @@ def raises(make: Callable[[], BaseException]) -> Failure:
     def act(*_: object, **__: object) -> object:
         raise make()
 
-    return Failure(repr(make()), act)
+    return Failure(repr(make()), act, lasting)
 
 
-def returns(label: str, make: Callable[[], object]) -> Failure:
+def returns(
+    label: str, make: Callable[[], object], *, lasting: bool = False
+) -> Failure:
     """
     A failure the call reports in what it returns, such as an exit code.
 
@@ -53,11 +62,12 @@ def returns(label: str, make: Callable[[], object]) -> Failure:
         label (str): How the failure is named in a case.
         make (Callable[[], object]): Builds what the call returns when it
             fails, or what a stream gives in place of its item.
+        lasting (bool): Fail every later call to the boundary as well.
 
     Returns:
         Failure: The failure.
     """
-    return Failure(label, lambda *_, **__: make())
+    return Failure(label, lambda *_, **__: make(), lasting)
 
 
 # Compared by identity: two boundaries alike are still two places.
@@ -143,7 +153,8 @@ class Case:
 
 
 def _failing(at: int, call: Call, failure: Failure) -> str:
-    return f"call #{at} to {call} failing with {failure.label}"
+    lasting = " from then on" if failure.lasting else ""
+    return f"call #{at} to {call} failing with {failure.label}{lasting}"
 
 
 class RunsDiffer(Exception):
@@ -227,7 +238,11 @@ def cases(
             if not second_failures:
                 continue
             for then_at in _brought_about(happy, first, position):
-                for then_failure in first.calls[then_at].boundary.failures:
+                then_boundary = first.calls[then_at].boundary
+                if failure.lasting and then_boundary is call.boundary:
+                    # It fails already, as every later call to it does.
+                    continue
+                for then_failure in then_boundary.failures:
                     yield run(
                         Case(
                             position,
@@ -432,6 +447,14 @@ def _record(case: Case, call: Call) -> Failure | None:
         return case.failure
     if at == case.then_at:
         return case.then_failure
+    if (
+        case.failed_at is not None
+        and case.failure is not None
+        and case.failure.lasting
+        and at > case.failed_at
+        and call.boundary is case.calls[case.failed_at].boundary
+    ):
+        return case.failure
     return None
 
 
