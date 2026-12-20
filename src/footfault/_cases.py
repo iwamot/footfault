@@ -168,6 +168,11 @@ class Case:
     result: object = None
     then_at: int | None = None
     then_failure: Failure | None = None
+    # The call the run it is planned from made at each position it fails, so
+    # a run that makes another call there does not fail that one.
+    _planned: dict[int, tuple[Boundary, int | None]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     @property
     def failed_call(self) -> Call | None:
@@ -282,9 +287,20 @@ def cases(
             than the run it was planned from.
         NoBoundaryCalled: The run with no call failing called none of the
             boundaries, or none of those that list failures.
+        ValueError: Two boundaries name the same call, before anything
+            runs.
         Exception: An exception that escapes `target`, with a note naming
             the case it escaped from.
     """
+
+    seen: set[tuple[int, str]] = set()
+    for boundary in boundaries:
+        # The later of two would replace the earlier, which no run would
+        # call or fail.
+        where = (id(boundary.owner), boundary.name)
+        if where in seen:
+            raise ValueError(f"{boundary} is given as a boundary more than once.")
+        seen.add(where)
 
     def run(case: Case, plan: _Plan | None = None) -> Case:
         return _run(target, boundaries, before, real_threads, case, plan)
@@ -351,6 +367,12 @@ def _run(
     case: Case,
     plan: _Plan | None,
 ) -> Case:
+    if plan is not None:
+        case._planned = {
+            at: _key(plan.from_run.calls[at])
+            for at in (case.failed_at, case.then_at)
+            if at is not None and at < len(plan.from_run.calls)
+        }
     before()
     with _replaced(boundaries, case):
         try:
@@ -436,10 +458,21 @@ def _replaced(boundaries: Sequence[Boundary], case: Case) -> Generator[None]:
     with ExitStack() as put_back:
         for boundary in boundaries:
             held = getattr(boundary.owner, "__dict__", {}).get(boundary.name, _NOT_OWN)
-            original = getattr(boundary.owner, boundary.name)
-            setattr(boundary.owner, boundary.name, _stand_in(boundary, original, case))
+            setattr(boundary.owner, boundary.name, _bound_stand_in(boundary, case))
             put_back.callback(_put_back, boundary, held)
         yield
+
+
+def _bound_stand_in(boundary: Boundary, case: Case) -> object:
+    """The stand-in, bound as the call it replaces is bound."""
+    owner, name = boundary.owner, boundary.name
+    found = inspect.getattr_static(owner, name) if isinstance(owner, type) else None
+    if isinstance(found, staticmethod):
+        return staticmethod(_stand_in(boundary, getattr(owner, name), case))
+    if isinstance(found, classmethod):
+        # Given the class it is called on, as the method it replaces is.
+        return classmethod(_stand_in(boundary, found.__func__, case))
+    return _stand_in(boundary, getattr(owner, name), case)
 
 
 def _put_back(boundary: Boundary, held: object) -> None:
@@ -509,6 +542,7 @@ async def _stream(
         while True:
             failure = _record(case, Call(boundary, args, kwargs, step))
             step += 1
+            # A failing step takes its item too, as one lost on the way.
             try:
                 item = await anext(items)
             except StopAsyncIteration:
@@ -546,9 +580,14 @@ def _meets(case: Case, call: Call) -> Failure | None:
     ):
         if failed_at is None or failure is None:
             continue
-        if at == failed_at or (
+        if at == failed_at:
+            planned = case._planned.get(at)
+            if planned is None or planned == _key(call):
+                return failure
+        elif (
             failure.lasting
             and at > failed_at
+            and case.calls[failed_at].failure is failure
             and call.boundary is case.calls[failed_at].boundary
         ):
             return failure

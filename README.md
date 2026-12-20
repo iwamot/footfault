@@ -98,7 +98,7 @@ The same test now passes on every run.
 
 ## Usage
 
-Name each outside call as a `Boundary`: the object that holds it, its name, how it answers when it does not fail, and the ways it can fail. Leave out the answer to have the call answered by what it replaced, such as a fake's own method or a real part that runs in the test. An answer gets the call's arguments as the stand-in got them: with a class as the owner they start with the instance, and with an instance as the owner they do not. `cases` runs the code under test with those calls replaced and yields one `Case` per run, the run with no call failing first.
+Name each outside call as a `Boundary`: the object that holds it, its name, how it answers when it does not fail, and the ways it can fail. Leave out the answer to have the call answered by what it replaced, such as a fake's own method or a real part that runs in the test. An answer gets the call's arguments as the stand-in got them: with a class as the owner they start with the instance, or with the class a class method is called on, and with an instance as the owner, or for a static method, they do not. `cases` runs the code under test with those calls replaced and yields one `Case` per run, the run with no call failing first.
 
 ```python
 import subprocess
@@ -159,11 +159,11 @@ for case in cases(reply, boundaries):
     assert not client.open_streams, case
 ```
 
-A boundary that is an async generator function is a stream: its answer gives an async iterable, and each item taken from it counts as a call that can fail, as does the step that finds the stream has ended. When the stream is closed, or a failure raises from it, the answer is closed too, so an answer can check that the code under test closes what it opens.
+A boundary that is an async generator function is a stream: its answer gives an async iterable, and each item taken from it counts as a call that can fail, as does the step that finds the stream has ended. A step that fails takes its item from the answer first, as a stream whose item is lost on the way does, so `answered` makes no difference there. When the stream is closed, or a failure raises from it, the answer is closed too, so an answer can check that the code under test closes what it opens.
 
 ### Where boundaries can live
 
-The owner of a boundary can be a module, a class, or an instance, and footfault puts back what it replaced when each run ends. Name the owner the code under test looks the call up on: a function imported with `from module import name` is looked up on the importing module, not on `module`. When the run with no call failing calls none of the boundaries, or none of those that list failures when some do, there is nothing to fail, so `cases` raises `NoBoundaryCalled` rather than pass a test that ran the code once.
+The owner of a boundary can be a module, a class, or an instance, and footfault puts back what it replaced when each run ends. Name the owner the code under test looks the call up on: a function imported with `from module import name` is looked up on the importing module, not on `module`. Give each call one boundary: two for the same call raise `ValueError` before anything runs. When the run with no call failing calls none of the boundaries, or none of those that list failures when some do, there is nothing to fail, so `cases` raises `NoBoundaryCalled` rather than pass a test that ran the code once.
 
 To answer calls with state, such as a chat service that remembers which messages are open, write a fake that keeps the state, and make its methods the boundaries, with no answer of their own. A fake that subclasses the real client keeps the type checker satisfied and leaves the client's own logic between the calls running for real. Where a real counterpart can run in the test's process, such as a local HTTP server, answer with it, and fail the calls on their way to it.
 
@@ -226,7 +226,7 @@ A promise holds on every run, whichever call failed and however. A few habits ma
 
 ## Keep the runs alike
 
-footfault fails a call by its position: the k-th call the run with no call failing made. That is the call you mean only if every run makes the same calls in the same order up to that point. When a run does not, `cases` raises `RunsDiffer`, naming the first call that differs, rather than going on with some other call failed. A second failure is checked the same way, against the run failing the first call.
+footfault fails a call by its position: the k-th call the run with no call failing made. That is the call you mean only if every run makes the same calls in the same order up to that point. When a run does not, `cases` raises `RunsDiffer`, naming the first call that differs, rather than going on with some other call failed: a call made where another was to fail is answered. A second failure is checked the same way, against the run failing the first call.
 
 - **Calls made from threads.** Work that async code hands to a thread through the event loop's default executor, as `asyncio.to_thread` does, runs to its end when it is handed, before anything else does, so it makes its calls in the same order every run. What it raises comes out where it is awaited. Code that needs that work to run alongside the loop, such as work that waits for the loop, can be given `real_threads=True`, and must then keep its calls in order some other way. A thread or an executor the code makes itself runs as it would.
 - **Calls whose number depends on timing.** How many reads of a socket a response takes depends on how its bytes arrive, so such a read makes a poor boundary. Make the response fail where it comes from instead, such as a local server that breaks it off or stops sending.

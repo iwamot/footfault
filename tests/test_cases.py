@@ -14,6 +14,7 @@ import pytest
 from footfault import (
     Boundary,
     Case,
+    Failure,
     NoBoundaryCalled,
     RunsDiffer,
     cases,
@@ -284,15 +285,47 @@ def test_an_escaping_exception_names_the_failing_call():
     assert outside.read() == "real"
 
 
-def test_a_static_or_class_method_is_put_back_as_one():
+class Branch(Client):
+    """A client that inherits its static and class methods."""
+
+
+def test_a_static_or_class_method_is_called_and_put_back_as_one():
     held = (vars(Client)["connect"], vars(Client)["default"])
-    connect = Boundary(Client, "connect", answer=lambda *_: "ok", failures=[])
-    default = Boundary(Client, "default", answer=lambda *_: "ok", failures=[])
+    connect = Boundary(Client, "connect", failures=[raises(Refused)])
+    default = Boundary(Client, "default", failures=[raises(Refused)])
+    named = Boundary(
+        Branch, "default", answer=lambda cls: cls.__name__, failures=[raises(Refused)]
+    )
 
-    def target() -> str:
-        return Client.connect() + Client.default()
+    def target() -> list[str]:
+        calls = [
+            Client.connect,
+            Client().connect,
+            Client.default,
+            Client().default,
+            Branch.default,
+        ]
+        given = []
+        for call in calls:
+            try:
+                given.append(call())
+            except Refused:
+                given.append("refused")
+        return given
 
-    assert [r.result for r in cases(target, [connect, default])] == ["okok"]
+    runs = list(cases(target, [connect, default, named]))
+
+    assert runs[0].result == ["real", "real", "real", "real", "Branch"]
+    assert [r.result for r in runs[1:]] == [
+        ["refused", "real", "real", "real", "Branch"],
+        ["real", "refused", "real", "real", "Branch"],
+        ["real", "real", "refused", "real", "Branch"],
+        ["real", "real", "real", "refused", "Branch"],
+        ["real", "real", "real", "real", "refused"],
+    ]
+    # A class method is given the class it is called on.
+    assert [c.args for c in runs[0].calls] == [(), (), (Client,), (Client,), (Branch,)]
+    assert "default" not in vars(Branch)
     assert (vars(Client)["connect"], vars(Client)["default"]) == held
     assert Client().connect() == "real"
     assert Client.default() == "real"
@@ -370,6 +403,85 @@ def test_an_answer_that_raises_gives_its_own_exception_in_place_of_the_failure()
 
     assert [r.result for r in runs] == ["ValueError", "ValueError"]
     assert runs[1].calls[0].failure is lost
+
+
+def test_a_run_that_makes_another_call_where_it_was_to_fail_one_fails_neither():
+    # The first run reads; every later run writes in its place.
+    runs_made: list[int] = []
+    failed: list[str] = []
+    outside = module(read=lambda: "real", write=lambda: "real")
+
+    def refuse() -> str:
+        failed.append("read")
+        raise Refused
+
+    gone = Failure("gone", refuse, lasting=True)
+    read = Boundary(outside, "read", failures=[gone])
+    write = Boundary(outside, "write", failures=[])
+
+    def target() -> str:
+        try:
+            if len(runs_made) == 1:
+                return outside.read()
+            # A lasting failure goes on only from a call it failed.
+            return outside.write() + outside.write()
+        except Refused:
+            return "refused"
+
+    runs = cases(target, [read, write], before=lambda: runs_made.append(1))
+
+    with pytest.raises(RunsDiffer):
+        list(runs)
+
+    assert failed == []
+
+
+def test_a_failing_step_of_a_stream_takes_its_item_from_the_answer_first():
+    made: list[str] = []
+
+    async def lines() -> AsyncIterator[str]:
+        for line in ("one", "two"):
+            made.append(line)
+            yield line
+
+    outside = module(lines=lines)
+    boundary = Boundary(outside, "lines", failures=[raises(Refused)])
+
+    async def target() -> list[str] | str:
+        try:
+            return [line async for line in outside.lines()]
+        except Refused:
+            return "refused"
+
+    made_by_run = []
+    for _ in cases(target, [boundary], before=made.clear):
+        made_by_run.append(list(made))
+
+    assert made_by_run == [
+        ["one", "two"],
+        ["one"],
+        ["one", "two"],
+        ["one", "two"],
+    ]
+
+
+def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
+    outside = module(read=lambda: "real")
+    first = Boundary(outside, "read", failures=[raises(TimeoutError)])
+    second = Boundary(outside, "read", failures=[raises(Refused)])
+    started: list[str] = []
+
+    with pytest.raises(ValueError, match="outside.read is given"):
+        next(
+            cases(
+                lambda: started.append("target"),
+                [first, second],
+                before=lambda: started.append("before"),
+            )
+        )
+
+    assert started == []
+    assert outside.read() == "real"
 
 
 def test_calling_only_boundaries_that_answer_stops_the_runs():
