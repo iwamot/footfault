@@ -3,9 +3,9 @@
 [![pypi](https://img.shields.io/pypi/v/footfault.svg)](https://pypi.org/project/footfault/)
 [![python](https://img.shields.io/pypi/pyversions/footfault.svg)](https://pypi.org/project/footfault/)
 
-Test the failure paths of code that does I/O: fail each outside call in turn, in every way it can fail, and check that your code still keeps its promises.
+Test the failure paths of code that does I/O: fail each outside call in turn, in each way you say it can fail, and check that your code still keeps its promises.
 
-Code that talks to the outside world (a subprocess, an HTTP API, a chat service, a bucket) has a failure path behind every call it makes, and tests usually walk only a few of them. footfault walks all of them. It runs your code once with every outside call answered and records the calls it made. Then it runs the code again for each of those calls and each way that call can fail, failing only that call. Your test checks, on every run, what the code promises whatever fails: that it does not raise, that it leaves nothing open, that the result is complete or says it is not. It does not check which calls were made in which order.
+Code that talks to the outside world (a subprocess, an HTTP API, a chat service, a bucket) has a failure path behind every call it makes, and tests usually walk only a few of them. footfault walks the one behind each call your code makes when nothing fails, for each way you say that call can fail. It runs your code once with every outside call answered and records the calls it made. Then it runs the code again for each of those calls and each of those failures, failing only that call. Your test checks, on every run, what the code promises whatever fails: that it does not raise, that it leaves nothing open, that the result is complete or says it is not. Your test need not say which calls were made in which order.
 
 ## What it catches
 
