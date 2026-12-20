@@ -352,6 +352,41 @@ def test_boundaries_the_code_goes_past_stop_the_runs():
     assert outside.read() == "real"
 
 
+def test_an_answer_that_raises_gives_its_own_exception_in_place_of_the_failure():
+    def read() -> str:
+        raise ValueError("refused")
+
+    outside = module(read=lambda: "real")
+    lost = raises(TimeoutError, answered=True)
+    boundary = Boundary(outside, "read", answer=read, failures=[lost])
+
+    def target() -> str:
+        try:
+            return outside.read()
+        except (ValueError, TimeoutError) as error:
+            return type(error).__name__
+
+    runs = list(cases(target, [boundary]))
+
+    assert [r.result for r in runs] == ["ValueError", "ValueError"]
+    assert runs[1].calls[0].failure is lost
+
+
+def test_calling_only_boundaries_that_answer_stops_the_runs():
+    # `read` only answers; `write`, the boundary that can fail, is never
+    # called.
+    outside = module(read=lambda: "real", write=lambda: None)
+    read = Boundary(outside, "read")
+    write = Boundary(outside, "write", failures=[raises(OSError)])
+
+    with pytest.raises(NoBoundaryCalled) as caught:
+        next(cases(lambda: outside.read(), [read, write]))
+
+    assert str(caught.value).startswith(
+        "The run with no call failing called none of outside.write."
+    )
+
+
 def test_a_run_that_ends_before_its_failing_call_stops_the_runs():
     # The first run reads twice; every later run reads once, then stops.
     reads = iter([2, 1, 1])

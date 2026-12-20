@@ -56,7 +56,7 @@ def raises(
             time the call fails.
         lasting (bool): Fail every later call to the boundary as well.
         answered (bool): Answer the call first, then raise in place of
-            what it gives back.
+            what it gives back. An answer that raises raises that instead.
 
     Returns:
         Failure: The failure, labelled with the exception's repr.
@@ -84,7 +84,8 @@ def returns(
             fails, or what a stream gives in place of its item.
         lasting (bool): Fail every later call to the boundary as well.
         answered (bool): Answer the call first, then return what `make`
-            builds in place of what it gives back.
+            builds in place of what it gives back. An answer that raises
+            raises that instead.
 
     Returns:
         Failure: The failure.
@@ -210,7 +211,7 @@ class RunsDiffer(Exception):
 
 class NoBoundaryCalled(Exception):
     """
-    The run with no call failing called none of the boundaries.
+    The run with no call failing called none of the boundaries that can fail.
 
     It leaves no call to fail, so the runs would test nothing. A boundary
     replaces the call on the owner it names, and code that looks the call
@@ -258,8 +259,9 @@ def cases(
     Every run must make the same calls in the same order as the run it is
     planned from, up to the call it fails; one that does not would fail
     some other call, so `cases` raises `RunsDiffer` instead. A run with no
-    call failing that calls none of the boundaries leaves nothing to fail,
-    so `cases` raises `NoBoundaryCalled` rather than yield it alone.
+    call failing that calls none of the boundaries, or none of those that
+    list failures when some do, leaves nothing to fail, so `cases` raises
+    `NoBoundaryCalled` rather than yield it alone.
 
     Args:
         target (Callable[[], object]): Runs the code under test.
@@ -279,7 +281,7 @@ def cases(
         RunsDiffer: A run made other calls, up to the one it was to fail,
             than the run it was planned from.
         NoBoundaryCalled: The run with no call failing called none of the
-            boundaries.
+            boundaries, or none of those that list failures.
         Exception: An exception that escapes `target`, with a note naming
             the case it escaped from.
     """
@@ -288,8 +290,13 @@ def cases(
         return _run(target, boundaries, before, real_threads, case, plan)
 
     happy = run(Case())
-    if not happy.calls:
-        names = ", ".join(str(boundary) for boundary in boundaries)
+    # Boundaries that only answer are left out when some list failures.
+    failing = [boundary for boundary in boundaries if boundary.failures]
+    looked_for = failing or list(boundaries)
+    called = {call.boundary for call in happy.calls}
+    if not called & set(looked_for):
+        missed = looked_for if happy.calls else boundaries
+        names = ", ".join(str(boundary) for boundary in missed)
         raise NoBoundaryCalled(
             f"The run with no call failing called none of {names}."
             " Name each boundary's owner as the code under test looks the"
