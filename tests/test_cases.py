@@ -116,6 +116,23 @@ def test_before_runs_ahead_of_every_run():
     assert seen == ["before", "target", "before", "target"]
 
 
+def test_before_calls_the_real_boundaries():
+    outside = module(read=lambda: "real")
+    seen: list[object] = []
+    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+
+    def target() -> None:
+        try:
+            seen.append(outside.read())
+        except Refused:
+            seen.append("refused")
+
+    runs = list(cases(target, [read], before=lambda: seen.append(outside.read())))
+
+    assert seen == ["real", "ok", "real", "refused"]
+    assert [len(case.calls) for case in runs] == [1, 1]
+
+
 def test_async_boundaries_and_targets_run_on_an_event_loop():
     async def real(key: str) -> str:
         return "real"
