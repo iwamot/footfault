@@ -352,6 +352,26 @@ def test_boundaries_the_code_goes_past_stop_the_runs():
     assert outside.read() == "real"
 
 
+def test_an_answer_that_raises_gives_its_own_exception_in_place_of_the_failure():
+    def read() -> str:
+        raise ValueError("refused")
+
+    outside = module(read=lambda: "real")
+    lost = raises(TimeoutError, answered=True)
+    boundary = Boundary(outside, "read", answer=read, failures=[lost])
+
+    def target() -> str:
+        try:
+            return outside.read()
+        except (ValueError, TimeoutError) as error:
+            return type(error).__name__
+
+    runs = list(cases(target, [boundary]))
+
+    assert [r.result for r in runs] == ["ValueError", "ValueError"]
+    assert runs[1].calls[0].failure is lost
+
+
 def test_calling_only_boundaries_that_answer_stops_the_runs():
     # `read` only answers; `write`, the boundary that can fail, is never
     # called.

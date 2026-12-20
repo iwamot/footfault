@@ -56,7 +56,7 @@ def raises(
             time the call fails.
         lasting (bool): Fail every later call to the boundary as well.
         answered (bool): Answer the call first, then raise in place of
-            what it gives back.
+            what it gives back. An answer that raises raises that instead.
 
     Returns:
         Failure: The failure, labelled with the exception's repr.
@@ -84,7 +84,8 @@ def returns(
             fails, or what a stream gives in place of its item.
         lasting (bool): Fail every later call to the boundary as well.
         answered (bool): Answer the call first, then return what `make`
-            builds in place of what it gives back.
+            builds in place of what it gives back. An answer that raises
+            raises that instead.
 
     Returns:
         Failure: The failure.
