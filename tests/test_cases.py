@@ -285,6 +285,30 @@ def test_an_escaping_exception_names_the_failing_call():
     assert outside.read() == "real"
 
 
+class Slotted:
+    """A client that holds its call in a slot."""
+
+    __slots__ = ("read",)
+
+    def __init__(self) -> None:
+        self.read = lambda: "real"
+
+
+def test_a_call_an_instance_holds_in_a_slot_is_put_back():
+    client = Slotted()
+    held = client.read
+    boundary = Boundary(client, "read", failures=[raises(Refused)])
+
+    def target() -> str:
+        try:
+            return client.read()
+        except Refused:
+            return "refused"
+
+    assert [r.result for r in cases(target, [boundary])] == ["real", "refused"]
+    assert client.read is held
+
+
 class Branch(Client):
     """A client that inherits its static and class methods."""
 
@@ -522,6 +546,20 @@ def test_all_second_failures_leave_out_calls_the_first_failure_did_away_with():
         (0, None),
         (1, None),
     ]
+
+
+def test_a_call_holds_the_arguments_themselves_as_the_code_leaves_them():
+    outside = module(write=lambda data: None)
+    boundary = Boundary(outside, "write", failures=[])
+
+    def target() -> None:
+        data = {"status": "pending"}
+        outside.write(data)
+        data["status"] = "done"
+
+    (run,) = cases(target, [boundary])
+
+    assert run.calls[0].args == ({"status": "done"},)
 
 
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
