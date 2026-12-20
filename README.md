@@ -25,6 +25,77 @@ pip install footfault
 
 footfault depends on nothing outside the standard library and works with any test runner.
 
+## Quick start
+
+`publish` puts two objects in a bucket and reports whether it did. Its promise: the bucket holds both objects when it reports `True`, and neither when it reports `False`.
+
+```python
+from footfault import Boundary, cases, raises
+
+
+class Bucket:
+    def __init__(self):
+        self.objects = set()
+
+    def put(self, name):
+        self.objects.add(name)
+
+    def delete(self, name):
+        self.objects.discard(name)
+
+
+def publish(bucket):
+    try:
+        bucket.put("a")
+        bucket.put("b")
+    except OSError:
+        return False
+    return True
+
+
+def test_publish_leaves_all_or_nothing():
+    bucket = Bucket()
+    for case in cases(
+        lambda: publish(bucket),
+        [Boundary(bucket, "put", failures=[raises(OSError)])],
+        before=bucket.objects.clear,
+    ):
+        assert bucket.objects == ({"a", "b"} if case.result else set()), case
+```
+
+Save it as `test_publish.py` and run it with pytest:
+
+```sh
+pytest test_publish.py
+```
+
+footfault runs `publish` three times: with no call failing, with the first `put` failing, and with the second `put` failing. The first two runs keep the promise. The third leaves `"a"` behind, and the case names that run:
+
+```text
+E           AssertionError: call #1 to Bucket.put failing with OSError()
+E           assert {'a'} == set()
+```
+
+Calls are counted from 0, so `call #1` is the second `put`. A test that fails only the first `put` would pass.
+
+To keep the promise, `publish` deletes what it put before the failure:
+
+```python
+def publish(bucket):
+    done = []
+    try:
+        for name in ("a", "b"):
+            bucket.put(name)
+            done.append(name)
+    except OSError:
+        for name in done:
+            bucket.delete(name)
+        return False
+    return True
+```
+
+The same test now passes on every run.
+
 ## Usage
 
 Name each outside call as a `Boundary`: the object that holds it, its name, how it answers when it does not fail, and the ways it can fail. Leave out the answer to have the call answered by what it replaced, such as a fake's own method or a real part that runs in the test. `cases` runs the code under test with those calls replaced and yields one `Case` per run, the run with no call failing first.
