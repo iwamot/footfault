@@ -9,7 +9,7 @@ Code that talks to the outside world (a subprocess, an HTTP API, a chat service,
 
 ## What it catches
 
-Bugs that live only on a failure path, where an example-based test seldom goes:
+A study of production failures in distributed systems found that "the majority of catastrophic failures could easily have been prevented by performing simple testing on error handling code" ([Yuan et al., OSDI '14](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/yuan)). Such bugs live only on a failure path, where an example-based test seldom goes:
 
 - **Something left open.** A stream, a response, or a connection that is closed when the code reads to the end, but not when it stops early because a later call failed. ([collmbo#1313](https://github.com/iwamot/collmbo/pull/1313))
 - **One failure taken for another.** A timeout from one service handled as a timeout from another, or a dropped connection handled as a revoked credential, so the code reports the wrong thing or throws away what it should keep. ([collmbo#1313](https://github.com/iwamot/collmbo/pull/1313), [collmbo#1315](https://github.com/iwamot/collmbo/pull/1315), [collmbo#1320](https://github.com/iwamot/collmbo/pull/1320))
@@ -131,7 +131,7 @@ def test_every_failing_call_is_reported_not_raised():
 - **`answered=True`**: given to `raises` or `returns`, the call is answered first, and the failure takes the place of what it gives back, as when a service does what it was asked and its answer is lost on the way back. Code that sends again on a timeout then does the same thing twice. It changes nothing for a call whose answer has no effect, such as one that only returns a value.
 - **`before`**: a function `cases` calls ahead of every run, to forget what an earlier run left behind, such as a cache.
 
-Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), and what the code returned (`result`). A call holds its `boundary`, the arguments its answer got (`args`, `kwargs`), and the failure it met (`failure`), which is None for a call that was answered; a failure holds its `label` and whether it is `lasting`. A case's `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, so passing the case as an assertion's message tells you which run broke a promise. An exception that escapes the code under test gets the same text as a note.
+Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), and what the code returned (`result`). A call holds its `boundary`, the arguments its answer got (`args`, `kwargs`), and the failure it met (`failure`), which is None for a call that was answered; a failure holds its `label` and whether it is `lasting` or `answered`. A case's `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, so passing the case as an assertion's message tells you which run broke a promise. An exception that escapes the code under test gets the same text as a note.
 
 `cases` yields each run as soon as it ends, so a test can check state the run left behind, such as an open connection or a file, before the next run starts.
 
@@ -175,9 +175,49 @@ boundaries = [
 ]
 ```
 
+## Choosing the failures
+
+Name the ways each call really fails: the exceptions its library raises, and the errors its service answers with. Some common ones:
+
+| Call | Failures |
+|---|---|
+| Slack Web API with `slack_sdk`'s async client | `SlackApiError` with an error code, `aiohttp.ServerDisconnectedError`, `TimeoutError` |
+| AWS with `botocore` | `ClientError` with an error code such as `ThrottlingException`, `EndpointConnectionError`, `ReadTimeoutError`, `ConnectionClosedError` |
+| HTTP with `httpx` | `httpx.ConnectError`, `httpx.ReadTimeout`, `httpx.RemoteProtocolError`, an error status returned |
+| `subprocess.run` | a `CompletedProcess` with a nonzero exit code, `subprocess.TimeoutExpired`, `FileNotFoundError` |
+
+- **Keep answers out of the failures.** An answer the code is meant to act on, such as a 404 a tool reports as "not published", is not a failure: answer it in a test of its own, and keep it out of `failures`.
+- **Lose the answers of calls that change something.** A post, a write, or a send can go through and still time out. Give such a call a failure with `answered=True`, and the runs show what the code does when it cannot tell whether the call went through. A call that only reads gains nothing from one.
+- **Spend the retries.** Code that retries gets past a single failure. Give the call a `lasting=True` failure to reach what the code does once its retries are spent, and make the wait between retries short in the test, as through a setting, so the runs stay quick.
+
 ## Writing the promises
 
 A promise holds on every run, whichever call failed and however. A few habits make promises catch more:
+
+- **Compare with the run with no call failing.** What a run should leave is often easiest to say against the run with every call answered, which `cases` yields first:
+
+  ```python
+  runs = cases(reply, boundaries, before=slack.reset)
+  next(runs)
+  whole = slack.text()
+  for case in runs:
+      text = slack.text()
+      if NOTE in text:
+          assert text.count(NOTE) == 1, case
+          assert whole.startswith(text.replace(NOTE, "")), case
+      else:
+          assert text == whole, case
+  ```
+
+- **Pick the promise by what the code owes.** Most promises take one of a few shapes:
+
+  | Promise | How to check it | A bug it catches |
+  |---|---|---|
+  | Nothing is left open | Count what is open inside the target, and return the count | A stream closed only when it is read to the end |
+  | Nothing happens twice | Count what arrived for each thing sent | A resend after an answer that was lost |
+  | All or nothing | The state is what the run with no call failing left, or what was there before | The quick start's `publish` |
+  | Complete, or says it is not | The result is the whole, or a part of it with one note | A failure reported as an answer |
+  | Either outcome, when an answer is lost | Allow both states a call with `answered=True` can leave | A second note after a close that went through |
 
 - **Say what each kind of failure ends in.** "The reply is complete, or it ends with a note" is kept by code that retries when it should give up, because the retry completes the reply. Say which failures are retried, and which note each one ends on.
 - **Check what a run left behind while it is still running.** As `asyncio.run` ends, it closes the async generators left open and waits for the threads it started, so a stream the code never closed looks closed afterwards. Count what is open inside the target, and return the count as its result.
@@ -195,7 +235,13 @@ footfault fails a call by its position: the k-th call the run with no call faili
 ## How it differs
 
 - **From a mock that scripts a failure.** A mock fails the calls a test names, one scenario per test. footfault finds the calls by running the code and fails each of them in each way you name, so a call added later to a boundary is failed too.
-- **From property-based testing.** Hypothesis and tools like it vary the inputs: they generate them and shrink a failing one. footfault varies no input: it fails the calls one run of the code makes, each in each way you name and in order, so the same runs happen every time.
+- **From property-based testing.** Hypothesis and tools like it vary the inputs: they generate them and shrink a failing one. footfault varies no input: it fails the calls one run of the code makes, each in each way you name and in order, so the same runs happen every time. The two go together: vary the inputs in an outer loop, and fail each call for each input.
+
+  ```python
+  for files, buffer in itertools.product([[], [IMAGE]], [0, 256]):
+      for case in cases(lambda: reply(files, buffer), boundaries, before=slack.reset):
+          assert not slack.open_streams, case
+  ```
 - **From fault injection on a running system.** Chaos tools break a network or a service around a deployed system, at random or on a schedule. footfault runs inside a test, on the code alone, and names the call that broke a promise.
 
 ## What it does not do
