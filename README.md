@@ -247,6 +247,7 @@ footfault fails a call by its position: the k-th call the run with no call faili
 ## What it does not do
 
 - **Two calls of the run with none failing** are not failed in the same run, unless a lasting failure goes on to the later calls to its boundary, and with `second_failures`, a call that only the second failure brings about is answered but not failed.
+- **A call recovering makes in place of one the run would make anyway.** Calls are matched by their boundary, not by their arguments. When the code, after a failure, calls a boundary just as the run with none failing does at that point, with other arguments, such as posting a note where the run would post its answer, the call is taken for the run's own and is not failed as a second failure.
 - **Concurrent tasks** run in the order the event loop gives them; footfault does not try other orders.
 - **A running event loop.** Async targets are run on a loop of their own, so `cases` cannot be called from inside one.
 
