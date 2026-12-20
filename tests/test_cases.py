@@ -8,7 +8,7 @@ from types import ModuleType
 
 import pytest
 
-from footfault import Boundary, cases, raises, returns
+from footfault import Boundary, RunsDiffer, cases, raises, returns
 
 
 class Refused(Exception):
@@ -251,7 +251,41 @@ def test_a_static_or_class_method_is_put_back_as_one():
     assert Client.default() == "real"
 
 
-def test_a_run_that_stops_before_its_failing_call_says_so():
+ADVICE = (
+    " Each run must make the same calls in the same order up to the call it"
+    " fails: forget in `before` what an earlier run left behind, and run work"
+    " handed to threads in place."
+)
+
+
+def test_a_run_that_makes_another_call_where_it_was_to_fail_one_stops_the_runs():
+    # The first run looks a name up and keeps it; later runs only read.
+    names: dict[str, str] = {}
+    outside = module(look_up=lambda: "real", read=lambda: "real")
+    look_up = Boundary(
+        outside, "look_up", answer=lambda: "Ann", failures=[raises(Refused)]
+    )
+    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+
+    def target() -> str:
+        if "me" not in names:
+            names["me"] = outside.look_up()
+        return outside.read()
+
+    runs = cases(target, [look_up, read])
+    next(runs)
+
+    with pytest.raises(RunsDiffer) as caught:
+        next(runs)
+
+    assert str(caught.value) == (
+        "Call #0 was to outside.look_up in the run with no call failing,"
+        " but to outside.read in the run meant to fail it with Refused()." + ADVICE
+    )
+    assert outside.read() == "real"
+
+
+def test_a_run_that_ends_before_its_failing_call_stops_the_runs():
     # The first run reads twice; every later run reads once, then stops.
     reads = iter([2, 1, 1])
     outside = module(read=lambda: "real")
@@ -267,16 +301,19 @@ def test_a_run_that_stops_before_its_failing_call_says_so():
 
     runs = cases(target, [read])
     next(runs)
-    first, second = runs
+    first = next(runs)
 
-    assert first.failed_call is not None
-    assert second.failed_call is None
-    assert str(second) == (
-        "call #1 failing with empty, which the run ended before making"
+    with pytest.raises(RunsDiffer) as caught:
+        next(runs)
+
+    assert str(first) == "call #0 to outside.read failing with empty"
+    assert str(caught.value) == (
+        "Call #1 was to outside.read in the run with no call failing,"
+        " but the run meant to fail it with empty ended after 1 calls." + ADVICE
     )
 
 
-def test_an_exception_from_a_run_that_never_made_its_failing_call_names_it():
+def test_an_exception_from_a_run_that_strayed_is_the_cause_of_the_stop():
     runs = 0
     outside = module(read=lambda: "real")
     read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
@@ -288,12 +325,25 @@ def test_an_exception_from_a_run_that_never_made_its_failing_call_names_it():
             raise RuntimeError("stopped before reading")
         outside.read()
 
-    with pytest.raises(RuntimeError) as caught:
+    with pytest.raises(RunsDiffer) as caught:
         list(cases(target, [read]))
 
-    assert caught.value.__notes__ == [
-        "footfault: call #0 failing with Refused(), which the run ended before making"
-    ]
+    assert str(caught.value) == (
+        "Call #0 was to outside.read in the run with no call failing,"
+        " but the run meant to fail it with Refused() ended after 0 calls." + ADVICE
+    )
+    assert isinstance(caught.value.__cause__, RuntimeError)
+
+
+def test_a_boundary_that_cannot_be_replaced_leaves_the_others_as_they_were():
+    outside = module(read=lambda: "real")
+    read = Boundary(outside, "read", answer=lambda: "ok", failures=[])
+    misspelt = Boundary(outside, "raed", answer=lambda: "ok", failures=[])
+
+    with pytest.raises(AttributeError):
+        list(cases(lambda: outside.read(), [read, misspelt]))
+
+    assert outside.read() == "real"
 
 
 def test_a_stream_closes_its_answer_when_it_is_closed_or_fails():
@@ -355,9 +405,13 @@ def test_second_failures_fail_the_calls_a_failure_brought_about():
         return got
 
     single = [(str(r), r.result) for r in cases(target, [read, log])]
-    runs = [
-        (str(r), r.result) for r in cases(target, [read, log], second_failures=True)
+    made = list(cases(target, [read, log], second_failures=True))
+    runs = [(str(r), r.result) for r in made]
+    assert [(r.failed_call, r.then_call) for r in made[2:4]] == [
+        (made[2].calls[0], made[2].calls[1]),
+        (made[3].calls[0], made[3].calls[2]),
     ]
+    assert made[1].then_call is None
 
     first = "call #0 to outside.read failing with Refused()"
     assert single == [
@@ -376,7 +430,7 @@ def test_second_failures_fail_the_calls_a_failure_brought_about():
     ]
 
 
-def test_a_second_failure_a_run_never_reaches_is_said_so():
+def test_a_run_that_strays_before_its_second_failure_stops_the_runs():
     # The run failing one call retries; the run that was to fail the retry
     # does not make it.
     retries = iter([True, True, False])
@@ -391,11 +445,15 @@ def test_a_second_failure_a_run_never_reaches_is_said_so():
             if retry:
                 outside.read()
 
-    _, first, second = cases(target, [read], second_failures=True)
+    runs = cases(target, [read], second_failures=True)
+    next(runs)
+    next(runs)
 
-    assert first.then_call is None
-    assert second.then_call is None
-    assert str(second) == (
-        "call #0 to outside.read failing with Refused(),"
-        " then call #1 failing with Refused(), which the run ended before making"
+    with pytest.raises(RunsDiffer) as caught:
+        next(runs)
+
+    assert str(caught.value) == (
+        "Call #1 was to outside.read in the run with call #0 to outside.read"
+        " failing with Refused(), but the run meant to fail it with Refused()"
+        " ended after 1 calls." + ADVICE
     )

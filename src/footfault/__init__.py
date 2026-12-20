@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
-from footfault._cases import Boundary, Call, Case, Failure, cases, raises, returns
+from footfault._cases import (
+    Boundary,
+    Call,
+    Case,
+    Failure,
+    RunsDiffer,
+    cases,
+    raises,
+    returns,
+)
 
 try:
     from footfault._version import __version__
@@ -14,6 +23,7 @@ __all__ = [
     "Call",
     "Case",
     "Failure",
+    "RunsDiffer",
     "__version__",
     "cases",
     "raises",

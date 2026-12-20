@@ -58,7 +58,7 @@ def test_every_failing_call_is_reported_not_raised():
 - **`returns(label, make)`**: the call returns what `make` builds, for failures a call reports in what it returns, such as an exit code or an error response.
 - **`before`**: a function `cases` calls ahead of every run, to forget what an earlier run left behind, such as a cache.
 
-Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), and what the code returned (`result`). Its `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, so passing the case as an assertion's message tells you which run broke a promise. An exception that escapes the code under test gets the same text as a note. A run that ends before it makes the call it was to fail has no `failed_call`, and its `str` says so.
+Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), and what the code returned (`result`). Its `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, so passing the case as an assertion's message tells you which run broke a promise. An exception that escapes the code under test gets the same text as a note.
 
 `cases` yields each run as soon as it ends, so a test can check state the run left behind, such as an open connection or a file, before the next run starts.
 
@@ -105,7 +105,7 @@ A promise holds on every run, whichever call failed and however. A few habits ma
 
 ## Keep the runs alike
 
-footfault fails a call by its position: the k-th call the run with no call failing made. That is the call you mean only if every run makes the same calls in the same order up to that point. When a run does not, a different call fails, and nothing says so.
+footfault fails a call by its position: the k-th call the run with no call failing made. That is the call you mean only if every run makes the same calls in the same order up to that point. When a run does not, `cases` raises `RunsDiffer`, naming the first call that differs, rather than going on with some other call failed. A second failure is checked the same way, against the run failing the first call.
 
 - **Calls made from threads.** Code that hands work to a thread (`asyncio.to_thread`, an executor) makes its calls in whatever order the threads run. In the test, run that work in place:
 
