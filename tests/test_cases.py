@@ -651,3 +651,38 @@ def test_a_lasting_failure_of_a_stream_fails_each_later_step():
         ["", "", "", ""],
         ["one", "", "", ""],
     ]
+
+
+def test_a_lasting_second_failure_fails_every_later_call_to_its_boundary():
+    outside = module(read=lambda: "real", log=lambda text: None)
+    read = Boundary(outside, "read", answer=lambda: "data", failures=[raises(Refused)])
+    log = Boundary(
+        outside, "log", answer=lambda text: None, failures=[raises(Lost, lasting=True)]
+    )
+
+    def target() -> list[str]:
+        kept: list[str] = []
+        try:
+            outside.read()
+        except Refused:
+            for text in ("a", "b", "c"):
+                try:
+                    outside.log(text)
+                    kept.append(text)
+                except Lost:
+                    pass
+        return kept
+
+    runs = [
+        (str(r), r.result)
+        for r in cases(target, [read, log], second_failures=True)
+        if r.then_at is not None
+    ]
+
+    first = "call #0 to outside.read failing with Refused()"
+    lasting = "outside.log failing with Lost() from then on"
+    assert runs == [
+        (f"{first}, then call #1 to {lasting}", []),
+        (f"{first}, then call #2 to {lasting}", ["a"]),
+        (f"{first}, then call #3 to {lasting}", ["a", "b"]),
+    ]
