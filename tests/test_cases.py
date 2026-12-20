@@ -465,6 +465,65 @@ def test_a_failing_step_of_a_stream_takes_its_item_from_the_answer_first():
     ]
 
 
+def test_all_second_failures_fail_every_later_call_as_well():
+    # Two stores are searched one after the other; a failed one is skipped.
+    outside = module(read=lambda store: store)
+    failures = [raises(TimeoutError), raises(ConnectionError)]
+    boundary = Boundary(outside, "read", failures=failures)
+
+    def search() -> list[str] | str:
+        found = []
+        for store in ("a", "b"):
+            try:
+                found.append(outside.read(store))
+            except OSError:
+                pass
+        return found or "all failed"
+
+    recovering = list(cases(search, [boundary], second_failures=True))
+    every = list(cases(search, [boundary], second_failures="all"))
+
+    # Searching "b" is not brought about by "a" failing: it is searched anyway.
+    assert [(r.failed_at, r.then_at) for r in recovering] == [
+        (None, None),
+        (0, None),
+        (0, None),
+        (1, None),
+        (1, None),
+    ]
+    assert [(r.failed_at, r.failure, r.then_failure, r.result) for r in every] == [
+        (None, None, None, ["a", "b"]),
+        (0, failures[0], None, ["b"]),
+        (0, failures[0], failures[0], "all failed"),
+        (0, failures[0], failures[1], "all failed"),
+        (0, failures[1], None, ["b"]),
+        (0, failures[1], failures[0], "all failed"),
+        (0, failures[1], failures[1], "all failed"),
+        (1, failures[0], None, ["a"]),
+        (1, failures[1], None, ["a"]),
+    ]
+
+
+def test_all_second_failures_leave_out_calls_the_first_failure_did_away_with():
+    outside = module(read=lambda store: store)
+    boundary = Boundary(outside, "read", failures=[raises(Refused)])
+
+    def search() -> list[str] | str:
+        # A failed store ends the search.
+        try:
+            return [outside.read(store) for store in ("a", "b")]
+        except Refused:
+            return "refused"
+
+    every = list(cases(search, [boundary], second_failures="all"))
+
+    assert [(r.failed_at, r.then_at) for r in every] == [
+        (None, None),
+        (0, None),
+        (1, None),
+    ]
+
+
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
     first = Boundary(outside, "read", failures=[raises(TimeoutError)])
