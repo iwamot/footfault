@@ -7,6 +7,7 @@ import inspect
 from collections.abc import (
     AsyncIterable,
     AsyncIterator,
+    Awaitable,
     Callable,
     Generator,
     Iterator,
@@ -26,14 +27,27 @@ class Failure:
 
     A lasting failure fails, from the call it fails on, every later call to
     the same boundary in the same way, as a service that has gone away does.
+    An answered failure lets the call be answered before `act` stands in
+    for what it gives back, as when a service does what it was asked and
+    its answer is lost on the way back.
     """
 
     label: str
     act: Callable[..., object]
     lasting: bool = False
+    answered: bool = False
 
 
-def raises(make: Callable[[], BaseException], *, lasting: bool = False) -> Failure:
+def _named(label: str, answered: bool) -> str:
+    return f"{label} after answering" if answered else label
+
+
+def raises(
+    make: Callable[[], BaseException],
+    *,
+    lasting: bool = False,
+    answered: bool = False,
+) -> Failure:
     """
     A failure that raises the exception `make` builds.
 
@@ -41,6 +55,8 @@ def raises(make: Callable[[], BaseException], *, lasting: bool = False) -> Failu
         make (Callable[[], BaseException]): Builds a fresh exception each
             time the call fails.
         lasting (bool): Fail every later call to the boundary as well.
+        answered (bool): Answer the call first, then raise in place of
+            what it gives back.
 
     Returns:
         Failure: The failure, labelled with the exception's repr.
@@ -49,11 +65,15 @@ def raises(make: Callable[[], BaseException], *, lasting: bool = False) -> Failu
     def act(*_: object, **__: object) -> object:
         raise make()
 
-    return Failure(repr(make()), act, lasting)
+    return Failure(_named(repr(make()), answered), act, lasting, answered)
 
 
 def returns(
-    label: str, make: Callable[[], object], *, lasting: bool = False
+    label: str,
+    make: Callable[[], object],
+    *,
+    lasting: bool = False,
+    answered: bool = False,
 ) -> Failure:
     """
     A failure the call reports in what it returns, such as an exit code.
@@ -63,11 +83,18 @@ def returns(
         make (Callable[[], object]): Builds what the call returns when it
             fails, or what a stream gives in place of its item.
         lasting (bool): Fail every later call to the boundary as well.
+        answered (bool): Answer the call first, then return what `make`
+            builds in place of what it gives back.
 
     Returns:
         Failure: The failure.
     """
-    return Failure(label, lambda *_, **__: make(), lasting)
+    return Failure(
+        _named(label, answered),
+        lambda *_, **__: make(),
+        lasting,
+        answered,
+    )
 
 
 # Compared by identity: two boundaries alike are still two places.
@@ -424,9 +451,13 @@ def _stand_in(
 
     def call(*args: object, **kwargs: object) -> object:
         failure = _record(case, Call(boundary, args, kwargs))
-        if failure is not None:
-            return failure.act(*args, **kwargs)
-        return answer(*args, **kwargs)
+        if failure is None:
+            return answer(*args, **kwargs)
+        if failure.answered:
+            given = answer(*args, **kwargs)
+            if inspect.isawaitable(given):
+                return _then(given, failure, args, kwargs)
+        return failure.act(*args, **kwargs)
 
     if not inspect.iscoroutinefunction(original):
         return call
@@ -435,6 +466,17 @@ def _stand_in(
         return await _resolved(call(*args, **kwargs))
 
     return call_async
+
+
+async def _then(
+    given: Awaitable[object],
+    failure: Failure,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> object:
+    """Wait for the answer to be given, then fail in its place."""
+    await given
+    return await _resolved(failure.act(*args, **kwargs))
 
 
 async def _stream(

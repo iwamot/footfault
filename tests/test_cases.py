@@ -748,6 +748,83 @@ def test_a_lasting_second_failure_fails_every_later_call_to_its_boundary():
     ]
 
 
+def test_an_answered_failure_does_what_was_asked_before_failing():
+    sent: list[str] = []
+    outside = module(send=sent.append)
+    send = Boundary(
+        outside,
+        "send",
+        failures=[
+            raises(TimeoutError),
+            raises(TimeoutError, answered=True),
+            raises(TimeoutError, lasting=True, answered=True),
+        ],
+    )
+
+    def target() -> str:
+        for _ in range(3):
+            try:
+                outside.send("hi")
+            except TimeoutError:
+                continue
+            return "sent"
+        return "gave up"
+
+    runs = []
+    for case in cases(target, [send], before=sent.clear):
+        runs.append((str(case), case.result, list(sent)))
+
+    assert runs == [
+        ("no call failing", "sent", ["hi"]),
+        ("call #0 to outside.send failing with TimeoutError()", "sent", ["hi"]),
+        (
+            "call #0 to outside.send failing with TimeoutError() after answering",
+            "sent",
+            ["hi", "hi"],
+        ),
+        (
+            (
+                "call #0 to outside.send failing with TimeoutError()"
+                " after answering from then on"
+            ),
+            "gave up",
+            ["hi", "hi", "hi"],
+        ),
+    ]
+
+
+def test_an_answered_failure_of_an_async_call_waits_for_its_answer():
+    sent: list[str] = []
+
+    async def send(text: str) -> str:
+        await asyncio.sleep(0)
+        sent.append(text)
+        return "ok"
+
+    outside = module(send=send)
+    boundary = Boundary(
+        outside,
+        "send",
+        failures=[returns("refused", lambda: "refused", answered=True)],
+    )
+
+    async def target() -> str:
+        return await outside.send("hi")
+
+    runs = []
+    for case in cases(target, [boundary], before=sent.clear):
+        runs.append((str(case), case.result, list(sent)))
+
+    assert runs == [
+        ("no call failing", "ok", ["hi"]),
+        (
+            "call #0 to outside.send failing with refused after answering",
+            "refused",
+            ["hi"],
+        ),
+    ]
+
+
 def test_a_case_given_as_an_assertion_message_names_its_run():
     outside = module(read=lambda: "real")
     read = Boundary(
