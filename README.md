@@ -137,7 +137,7 @@ Each `Case` holds the calls the run made (`calls`), the position and failure of 
 
 ### Calls a failure brings about
 
-A failure can make the code do more: retry, send again, or post a note saying the call failed. Those calls are answered, but not failed, unless `cases` is given `second_failures=True`. Then each run failing one call is followed by runs that also fail, in each way it can fail, each call that first failure brought about. A call is brought about by the failure when it is left over once the calls after the failure are matched, in order and from the end, with the calls the run with no call failing made after the same point.
+A failure can make the code do more: retry, send again, or post a note saying the call failed. Those calls are answered, but not failed, unless `cases` is given `second_failures=True`. Then each run failing one call is followed by runs that also fail, in each way it can fail, each call that first failure brought about. A call is brought about by the failure when it is left over once the calls after the failure are matched, in order and from the end, with the calls the run with no call failing made after the same point. To fail as well every call the run made after the first failure, brought about by it or not, such as a second store searched after the first one failed, give `second_failures="all"`: there are as many more runs as calls after each failure.
 
 ```python
 for case in cases(reply, boundaries, second_failures=True):
@@ -246,7 +246,7 @@ footfault fails a call by its position: the k-th call the run with no call faili
 
 ## What it does not do
 
-- **Two calls of the run with none failing** are not failed in the same run, unless a lasting failure goes on to the later calls to its boundary, and with `second_failures`, a call that only the second failure brings about is answered but not failed.
+- **Two calls of the run with none failing** are not failed in the same run, unless `second_failures="all"` is given or a lasting failure goes on to the later calls to its boundary, and with `second_failures`, a call that only the second failure brings about is answered but not failed.
 - **A call recovering makes in place of one the run would make anyway.** Calls are matched by their boundary, not by their arguments. When the code, after a failure, calls a boundary just as the run with none failing does at that point, with other arguments, such as posting a note where the run would post its answer, the call is taken for the run's own and is not failed as a second failure.
 - **Concurrent tasks** run in the order the event loop gives them; footfault does not try other orders.
 - **A running event loop.** Async targets are run on a loop of their own, so `cases` cannot be called from inside one.

@@ -17,7 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
-from typing import ParamSpec, TypeVar
+from typing import Literal, ParamSpec, TypeVar
 
 
 @dataclass(frozen=True)
@@ -230,7 +230,7 @@ def cases(
     boundaries: Sequence[Boundary],
     *,
     before: Callable[[], object] = lambda: None,
-    second_failures: bool = False,
+    second_failures: bool | Literal["all"] = False,
     real_threads: bool = False,
 ) -> Iterator[Case]:
     """
@@ -256,7 +256,10 @@ def cases(
     same point: what a run does to recover comes between, and what it does
     after carries on as before. Calls are matched by their boundary, not
     their arguments, so a call to recover that takes the place of a call to
-    the same boundary is not one the failure brought about.
+    the same boundary is not one the failure brought about. With
+    `second_failures="all"`, every call the run made after the failed one
+    is failed as well in turn, whether the failure brought it about or not,
+    such as a second store searched after the first failed.
 
     Each case is yielded as soon as its run ends, so state the run left
     behind can be checked before the next run starts.
@@ -274,8 +277,9 @@ def cases(
         before (Callable[[], object]): Runs ahead of every run, to forget
             what an earlier run left behind, such as a cache. Its calls go to
             the real boundaries: they are not the run's, and none fails.
-        second_failures (bool): Also fail, once more, each call a failure
-            brought about.
+        second_failures (bool | Literal["all"]): Also fail, once more,
+            each call a failure brought about; with "all", each call after
+            the failed one.
         real_threads (bool): Run work a coroutine hands to a thread
             alongside the loop, for code that waits on the loop meanwhile.
 
@@ -326,7 +330,12 @@ def cases(
             yield first
             if not second_failures:
                 continue
-            for then_at in _brought_about(happy, first, position):
+            after = (
+                range(position + 1, len(first.calls))
+                if second_failures == "all"
+                else _brought_about(happy, first, position)
+            )
+            for then_at in after:
                 then_boundary = first.calls[then_at].boundary
                 if failure.lasting and then_boundary is call.boundary:
                     # It fails already, as every later call to it does.
