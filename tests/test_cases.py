@@ -548,6 +548,20 @@ def test_all_second_failures_leave_out_calls_the_first_failure_did_away_with():
     ]
 
 
+def test_a_call_holds_the_arguments_themselves_as_the_code_leaves_them():
+    outside = module(write=lambda data: None)
+    boundary = Boundary(outside, "write", failures=[])
+
+    def target() -> None:
+        data = {"status": "pending"}
+        outside.write(data)
+        data["status"] = "done"
+
+    (run,) = cases(target, [boundary])
+
+    assert run.calls[0].args == ({"status": "done"},)
+
+
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
     first = Boundary(outside, "read", failures=[raises(TimeoutError)])
