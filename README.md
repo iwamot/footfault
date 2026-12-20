@@ -98,7 +98,7 @@ The same test now passes on every run.
 
 ## Usage
 
-Name each outside call as a `Boundary`: the object that holds it, its name, how it answers when it does not fail, and the ways it can fail. Leave out the answer to have the call answered by what it replaced, such as a fake's own method or a real part that runs in the test. An answer gets the call's arguments as the stand-in got them: with a class as the owner they start with the instance, and with an instance as the owner they do not. `cases` runs the code under test with those calls replaced and yields one `Case` per run, the run with no call failing first.
+Name each outside call as a `Boundary`: the object that holds it, its name, how it answers when it does not fail, and the ways it can fail. Leave out the answer to have the call answered by what it replaced, such as a fake's own method or a real part that runs in the test. An answer gets the call's arguments as the stand-in got them: with a class as the owner they start with the instance, or with the class a class method is called on, and with an instance as the owner, or for a static method, they do not. `cases` runs the code under test with those calls replaced and yields one `Case` per run, the run with no call failing first.
 
 ```python
 import subprocess

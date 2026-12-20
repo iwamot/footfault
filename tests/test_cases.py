@@ -284,15 +284,47 @@ def test_an_escaping_exception_names_the_failing_call():
     assert outside.read() == "real"
 
 
-def test_a_static_or_class_method_is_put_back_as_one():
+class Branch(Client):
+    """A client that inherits its static and class methods."""
+
+
+def test_a_static_or_class_method_is_called_and_put_back_as_one():
     held = (vars(Client)["connect"], vars(Client)["default"])
-    connect = Boundary(Client, "connect", answer=lambda *_: "ok", failures=[])
-    default = Boundary(Client, "default", answer=lambda *_: "ok", failures=[])
+    connect = Boundary(Client, "connect", failures=[raises(Refused)])
+    default = Boundary(Client, "default", failures=[raises(Refused)])
+    named = Boundary(
+        Branch, "default", answer=lambda cls: cls.__name__, failures=[raises(Refused)]
+    )
 
-    def target() -> str:
-        return Client.connect() + Client.default()
+    def target() -> list[str]:
+        calls = [
+            Client.connect,
+            Client().connect,
+            Client.default,
+            Client().default,
+            Branch.default,
+        ]
+        given = []
+        for call in calls:
+            try:
+                given.append(call())
+            except Refused:
+                given.append("refused")
+        return given
 
-    assert [r.result for r in cases(target, [connect, default])] == ["okok"]
+    runs = list(cases(target, [connect, default, named]))
+
+    assert runs[0].result == ["real", "real", "real", "real", "Branch"]
+    assert [r.result for r in runs[1:]] == [
+        ["refused", "real", "real", "real", "Branch"],
+        ["real", "refused", "real", "real", "Branch"],
+        ["real", "real", "refused", "real", "Branch"],
+        ["real", "real", "real", "refused", "Branch"],
+        ["real", "real", "real", "real", "refused"],
+    ]
+    # A class method is given the class it is called on.
+    assert [c.args for c in runs[0].calls] == [(), (), (Client,), (Client,), (Branch,)]
+    assert "default" not in vars(Branch)
     assert (vars(Client)["connect"], vars(Client)["default"]) == held
     assert Client().connect() == "real"
     assert Client.default() == "real"

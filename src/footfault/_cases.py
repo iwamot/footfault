@@ -436,10 +436,21 @@ def _replaced(boundaries: Sequence[Boundary], case: Case) -> Generator[None]:
     with ExitStack() as put_back:
         for boundary in boundaries:
             held = getattr(boundary.owner, "__dict__", {}).get(boundary.name, _NOT_OWN)
-            original = getattr(boundary.owner, boundary.name)
-            setattr(boundary.owner, boundary.name, _stand_in(boundary, original, case))
+            setattr(boundary.owner, boundary.name, _bound_stand_in(boundary, case))
             put_back.callback(_put_back, boundary, held)
         yield
+
+
+def _bound_stand_in(boundary: Boundary, case: Case) -> object:
+    """The stand-in, bound as the call it replaces is bound."""
+    owner, name = boundary.owner, boundary.name
+    found = inspect.getattr_static(owner, name) if isinstance(owner, type) else None
+    if isinstance(found, staticmethod):
+        return staticmethod(_stand_in(boundary, getattr(owner, name), case))
+    if isinstance(found, classmethod):
+        # Given the class it is called on, as the method it replaces is.
+        return classmethod(_stand_in(boundary, found.__func__, case))
+    return _stand_in(boundary, getattr(owner, name), case)
 
 
 def _put_back(boundary: Boundary, held: object) -> None:
