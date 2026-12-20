@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 from collections.abc import (
     AsyncIterable,
     AsyncIterator,
@@ -587,9 +588,14 @@ async def _stream(
 def _record(case: Case, call: Call) -> Failure | None:
     """Record a call with the failure it meets, if it is one to fail, and
     give that failure."""
-    failure = _meets(case, call)
-    case.calls.append(replace(call, failure=failure))
+    # Calls made from threads at once still each take their own position.
+    with _RECORDING:
+        failure = _meets(case, call)
+        case.calls.append(replace(call, failure=failure))
     return failure
+
+
+_RECORDING = threading.Lock()
 
 
 def _meets(case: Case, call: Call) -> Failure | None:
