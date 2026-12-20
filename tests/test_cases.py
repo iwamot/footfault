@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator
 from types import ModuleType
 
@@ -457,3 +458,84 @@ def test_a_run_that_strays_before_its_second_failure_stops_the_runs():
         " failing with Refused(), but the run meant to fail it with Refused()"
         " ended after 1 calls." + ADVICE
     )
+
+
+def test_work_handed_to_a_thread_runs_in_place_in_the_order_handed():
+    threads: list[int] = []
+
+    def read(n: int) -> int:
+        threads.append(threading.get_ident())
+        return n
+
+    outside = module(read=lambda n: n)
+    boundary = Boundary(outside, "read", answer=read, failures=[raises(Refused)])
+
+    async def target() -> list[int | str]:
+        loop = asyncio.get_running_loop()
+
+        async def one(n: int) -> int | str:
+            try:
+                if n == 1:
+                    return await asyncio.to_thread(outside.read, n)
+                return await loop.run_in_executor(None, outside.read, n)
+            except Refused:
+                return "refused"
+
+        return await asyncio.gather(*(one(n) for n in range(1, 4)))
+
+    runs = list(cases(target, [boundary]))
+
+    assert [r.result for r in runs] == [
+        [1, 2, 3],
+        ["refused", 2, 3],
+        [1, "refused", 3],
+        [1, 2, "refused"],
+    ]
+    assert all([c.args for c in r.calls] == [(1,), (2,), (3,)] for r in runs)
+    assert set(threads) == {threading.get_ident()}
+
+
+def test_real_threads_run_handed_work_on_threads_of_their_own():
+    threads: list[int] = []
+
+    def read() -> str:
+        threads.append(threading.get_ident())
+        return "ok"
+
+    outside = module(read=lambda: "real")
+    boundary = Boundary(outside, "read", answer=read, failures=[])
+
+    async def target() -> str:
+        return await asyncio.to_thread(outside.read)
+
+    runs = cases(target, [boundary], real_threads=True)
+
+    assert [r.result for r in runs] == ["ok"]
+    assert threading.get_ident() not in threads
+
+
+def test_a_boundary_with_no_answer_is_answered_by_what_it_replaced():
+    async def real_lines() -> AsyncIterator[str]:
+        yield "one"
+        yield "two"
+
+    client = Client()
+    outside = module(lines=real_lines)
+    on_instance = Boundary(client, "read", failures=[raises(Refused)])
+    on_class = Boundary(Client, "fetch")
+    stream = Boundary(outside, "lines")
+
+    async def target() -> str:
+        try:
+            read = client.read()
+        except Refused:
+            read = "refused"
+        lines = [line async for line in outside.lines()]
+        return " ".join([read, await Client().fetch(), *lines])
+
+    runs = cases(target, [on_instance, on_class, stream])
+
+    assert [r.result for r in runs] == [
+        "real real one two",
+        "refused real one two",
+    ]

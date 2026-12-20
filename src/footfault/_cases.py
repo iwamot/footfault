@@ -12,9 +12,11 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from typing import ParamSpec, TypeVar
 
 
 @dataclass(frozen=True)
@@ -66,8 +68,10 @@ class Boundary:
 
     While a run goes, `owner.name` is replaced by a stand-in that records
     each call and answers it with `answer`, unless it is the call that run
-    fails, which `failures` answers instead. The owner can be a module, a
-    class, or an instance.
+    fails, which `failures` answers instead. Without `answer`, the call is
+    answered by what the stand-in replaced, such as a fake's own method or
+    a real part that runs in the test. The owner can be a module, a class,
+    or an instance.
 
     A boundary that is an `async def` gets a stand-in that is one too, and
     `answer` or a failure may give a plain value or an awaitable. A boundary
@@ -79,8 +83,8 @@ class Boundary:
 
     owner: object
     name: str
-    answer: Callable[..., object]
-    failures: Sequence[Failure]
+    answer: Callable[..., object] | None = None
+    failures: Sequence[Failure] = ()
 
     def __str__(self) -> str:
         owner = getattr(self.owner, "__name__", type(self.owner).__name__)
@@ -159,6 +163,7 @@ def cases(
     *,
     before: Callable[[], object] = lambda: None,
     second_failures: bool = False,
+    real_threads: bool = False,
 ) -> Iterator[Case]:
     """
     Run `target` with no call failing, then once per call and failure.
@@ -167,7 +172,12 @@ def cases(
     fails one call of that first run, in one of the ways its boundary
     lists, and answers the rest. A target that returns a coroutine is run
     to its end on a new event loop, so the cases are taken from code that
-    is not itself running on one.
+    is not itself running on one. Work the coroutine hands to a thread
+    through the loop's default executor, as `asyncio.to_thread` does, runs
+    in place when it is handed, so that it makes its calls in the same
+    order every run, unless `real_threads` is given. What it raises comes
+    out where it is handed, which for `asyncio.to_thread` is where it is
+    awaited.
 
     With `second_failures`, each case failing one call is followed by one
     case per call that failure brought about and way that call can fail,
@@ -192,6 +202,8 @@ def cases(
             what an earlier run left behind, such as a cache.
         second_failures (bool): Also fail, once more, each call a failure
             brought about.
+        real_threads (bool): Run work a coroutine hands to a thread on a
+            thread of its own, for code that waits on the loop meanwhile.
 
     Returns:
         Iterator[Case]: The runs, the one with no call failing first.
@@ -202,26 +214,21 @@ def cases(
         Exception: An exception that escapes `target`, with a note naming
             the case it escaped from.
     """
-    happy = _run(target, boundaries, before, Case())
+
+    def run(case: Case, plan: _Plan | None = None) -> Case:
+        return _run(target, boundaries, before, real_threads, case, plan)
+
+    happy = run(Case())
     yield happy
     for position, call in enumerate(happy.calls):
         for failure in call.boundary.failures:
-            first = _run(
-                target,
-                boundaries,
-                before,
-                Case(position, failure),
-                _Plan(happy, position, failure),
-            )
+            first = run(Case(position, failure), _Plan(happy, position, failure))
             yield first
             if not second_failures:
                 continue
             for then_at in _brought_about(happy, first, position):
                 for then_failure in first.calls[then_at].boundary.failures:
-                    yield _run(
-                        target,
-                        boundaries,
-                        before,
+                    yield run(
                         Case(
                             position,
                             failure,
@@ -252,15 +259,19 @@ def _run(
     target: Callable[[], object],
     boundaries: Sequence[Boundary],
     before: Callable[[], object],
+    real_threads: bool,
     case: Case,
-    plan: _Plan | None = None,
+    plan: _Plan | None,
 ) -> Case:
     with _replaced(boundaries, case):
         before()
         try:
             result = target()
             if inspect.iscoroutine(result):
-                result = asyncio.run(result)
+                with asyncio.Runner() as runner:
+                    if not real_threads:
+                        runner.get_loop().set_default_executor(_InPlace())
+                    result = runner.run(result)
             case.result = result
         except Exception as error:
             differs = None if plan is None else plan.differs(case)
@@ -272,6 +283,23 @@ def _run(
     if differs is not None:
         raise RunsDiffer(differs)
     return case
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+class _InPlace(ThreadPoolExecutor):
+    """Runs what is handed to a thread at once, in the order it is handed."""
+
+    def submit(
+        self, fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> Future[_T]:
+        # An exception is raised where the work is handed: for
+        # `asyncio.to_thread` that is where it is awaited, as with a thread.
+        future: Future[_T] = Future()
+        future.set_result(fn(*args, **kwargs))
+        return future
 
 
 @dataclass(frozen=True)
@@ -337,10 +365,11 @@ _NOT_OWN = object()
 def _stand_in(
     boundary: Boundary, original: Callable[..., object], case: Case
 ) -> Callable[..., object]:
+    answer = original if boundary.answer is None else boundary.answer
     if inspect.isasyncgenfunction(original):
 
         def stream(*args: object, **kwargs: object) -> AsyncIterator[object]:
-            return _stream(boundary, case, args, kwargs)
+            return _stream(boundary, answer, case, args, kwargs)
 
         return stream
 
@@ -348,7 +377,7 @@ def _stand_in(
         failure = _record(case, Call(boundary, args, kwargs))
         if failure is not None:
             return failure.act(*args, **kwargs)
-        return boundary.answer(*args, **kwargs)
+        return answer(*args, **kwargs)
 
     if not inspect.iscoroutinefunction(original):
         return call
@@ -361,14 +390,15 @@ def _stand_in(
 
 async def _stream(
     boundary: Boundary,
+    answer: Callable[..., object],
     case: Case,
     args: tuple[object, ...],
     kwargs: dict[str, object],
 ) -> AsyncIterator[object]:
-    answer = boundary.answer(*args, **kwargs)
-    if not isinstance(answer, AsyncIterable):
+    answered = answer(*args, **kwargs)
+    if not isinstance(answered, AsyncIterable):
         raise TypeError(f"The answer for the stream {boundary} is not async iterable")
-    items = aiter(answer)
+    items = aiter(answered)
     try:
         step = 0
         while True:
