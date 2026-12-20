@@ -17,6 +17,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
+from types import MemberDescriptorType
 from typing import Literal, ParamSpec, TypeVar
 
 
@@ -466,7 +467,7 @@ def _replaced(boundaries: Sequence[Boundary], case: Case) -> Generator[None]:
     # before it as they were.
     with ExitStack() as put_back:
         for boundary in boundaries:
-            held = getattr(boundary.owner, "__dict__", {}).get(boundary.name, _NOT_OWN)
+            held = _held(boundary.owner, boundary.name)
             setattr(boundary.owner, boundary.name, _bound_stand_in(boundary, case))
             put_back.callback(_put_back, boundary, held)
         yield
@@ -482,6 +483,17 @@ def _bound_stand_in(boundary: Boundary, case: Case) -> object:
         # Given the class it is called on, as the method it replaces is.
         return classmethod(_stand_in(boundary, found.__func__, case))
     return _stand_in(boundary, getattr(owner, name), case)
+
+
+def _held(owner: object, name: str) -> object:
+    """What `owner` holds itself under `name`, in its dict or in a slot."""
+    if name in getattr(owner, "__dict__", {}):
+        return vars(owner)[name]
+    if isinstance(
+        inspect.getattr_static(type(owner), name, None), MemberDescriptorType
+    ):
+        return getattr(owner, name, _NOT_OWN)
+    return _NOT_OWN
 
 
 def _put_back(boundary: Boundary, held: object) -> None:
