@@ -14,7 +14,7 @@ from collections.abc import (
 )
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from typing import ParamSpec, TypeVar
 
@@ -103,13 +103,20 @@ class Boundary:
 
 @dataclass(frozen=True)
 class Call:
-    """One call a run made: its boundary, its arguments, and for a stream,
-    which of its steps it was, counted from 0."""
+    """
+    One call a run made: its boundary, its arguments, for a stream which
+    of its steps it was, counted from 0, and the failure it met.
+
+    `failure` is None for a call that was answered. A call that met a
+    failure is one the run failed, whether the code then recovered, such as
+    by a retry, or not.
+    """
 
     boundary: Boundary
     args: tuple[object, ...]
     kwargs: dict[str, object]
     step: int | None = None
+    failure: Failure | None = None
 
     def __str__(self) -> str:
         step = "" if self.step is None else f" step {self.step}"
@@ -444,9 +451,16 @@ async def _stream(
 
 
 def _record(case: Case, call: Call) -> Failure | None:
-    """Record a call, and give the failure it meets if it is one to fail."""
-    case.calls.append(call)
-    at = len(case.calls) - 1
+    """Record a call with the failure it meets, if it is one to fail, and
+    give that failure."""
+    failure = _meets(case, call)
+    case.calls.append(replace(call, failure=failure))
+    return failure
+
+
+def _meets(case: Case, call: Call) -> Failure | None:
+    """The failure the next call of `case`, `call`, meets, if any."""
+    at = len(case.calls)
     for failed_at, failure in (
         (case.failed_at, case.failure),
         (case.then_at, case.then_failure),

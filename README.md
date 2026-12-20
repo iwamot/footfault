@@ -130,7 +130,7 @@ def test_every_failing_call_is_reported_not_raised():
 - **`lasting=True`**: given to `raises` or `returns`, the failure goes on: every later call to the same boundary fails the same way, as a service that has gone away does. It reaches what the code does once its retries are spent. Code that retries without end never ends under one, so give such a boundary no lasting failures.
 - **`before`**: a function `cases` calls ahead of every run, to forget what an earlier run left behind, such as a cache.
 
-Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), and what the code returned (`result`). A call holds its `boundary` and the arguments its answer got (`args`, `kwargs`), and a failure holds its `label` and whether it is `lasting`. A case's `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, so passing the case as an assertion's message tells you which run broke a promise. An exception that escapes the code under test gets the same text as a note.
+Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), and what the code returned (`result`). A call holds its `boundary`, the arguments its answer got (`args`, `kwargs`), and the failure it met (`failure`), which is None for a call that was answered; a failure holds its `label` and whether it is `lasting`. A case's `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, so passing the case as an assertion's message tells you which run broke a promise. An exception that escapes the code under test gets the same text as a note.
 
 `cases` yields each run as soon as it ends, so a test can check state the run left behind, such as an open connection or a file, before the next run starts.
 
@@ -180,7 +180,7 @@ A promise holds on every run, whichever call failed and however. A few habits ma
 
 - **Say what each kind of failure ends in.** "The reply is complete, or it ends with a note" is kept by code that retries when it should give up, because the retry completes the reply. Say which failures are retried, and which note each one ends on.
 - **Check what a run left behind while it is still running.** As `asyncio.run` ends, it closes the async generators left open and waits for the threads it started, so a stream the code never closed looks closed afterwards. Count what is open inside the target, and return the count as its result.
-- **Decide from every call a run failed.** With `second_failures`, a run fails two calls, and a promise that looks only at `case.failure` will not hold. Collect the failures of `failed_call` and `then_call`, and decide from both.
+- **Decide from every call a run failed.** A run can fail more than one call: with `second_failures` a second one, and with a lasting failure every later call to its boundary. A promise that looks only at `case.failure` will not hold. Decide from the calls that met a failure, `[call for call in case.calls if call.failure]`, the last of which met the failure the run ended on. A call that met a failure is not always one the code could not recover from, since a retry can succeed.
 - **Break the code on purpose.** Put in a bug you would expect someone to make (skip a close, catch the wrong exception, give up a retry) and see a promise break. If none does, the promises need another.
 
 ## Keep the runs alike
