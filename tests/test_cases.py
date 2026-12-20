@@ -10,7 +10,15 @@ from types import ModuleType
 
 import pytest
 
-from footfault import Boundary, Case, RunsDiffer, cases, raises, returns
+from footfault import (
+    Boundary,
+    Case,
+    NoBoundaryCalled,
+    RunsDiffer,
+    cases,
+    raises,
+    returns,
+)
 
 
 class Refused(Exception):
@@ -302,6 +310,26 @@ def test_a_run_that_makes_another_call_where_it_was_to_fail_one_stops_the_runs()
     assert str(caught.value) == (
         "Call #0 was to outside.look_up in the run with no call failing,"
         " but to outside.read in the run meant to fail it with Refused()." + ADVICE
+    )
+    assert outside.read() == "real"
+
+
+def test_boundaries_the_code_goes_past_stop_the_runs():
+    # The code took `read` from the module before the runs, as
+    # `from outside import read` does, so replacing it there misses it.
+    outside = module(read=lambda: "real", write=lambda: None)
+    write = Boundary(outside, "write")
+    read = Boundary(outside, "read", failures=[raises(OSError)])
+    taken = outside.read
+
+    with pytest.raises(NoBoundaryCalled) as caught:
+        next(cases(taken, [read, write]))
+
+    assert str(caught.value) == (
+        "The run with no call failing called none of outside.read,"
+        " outside.write. Name each boundary's owner as the code under test"
+        " looks the call up: a function imported with"
+        " `from module import name` is looked up on the importing module."
     )
     assert outside.read() == "real"
 

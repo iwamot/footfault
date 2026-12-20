@@ -179,6 +179,17 @@ class RunsDiffer(Exception):
     """
 
 
+class NoBoundaryCalled(Exception):
+    """
+    The run with no call failing called none of the boundaries.
+
+    It leaves no call to fail, so the runs would test nothing. A boundary
+    replaces the call on the owner it names, and code that looks the call
+    up somewhere else, such as on the module it imported the call into,
+    goes past it.
+    """
+
+
 def cases(
     target: Callable[[], object],
     boundaries: Sequence[Boundary],
@@ -215,7 +226,9 @@ def cases(
 
     Every run must make the same calls in the same order as the run it is
     planned from, up to the call it fails; one that does not would fail
-    some other call, so `cases` raises `RunsDiffer` instead.
+    some other call, so `cases` raises `RunsDiffer` instead. A run with no
+    call failing that calls none of the boundaries leaves nothing to fail,
+    so `cases` raises `NoBoundaryCalled` rather than yield it alone.
 
     Args:
         target (Callable[[], object]): Runs the code under test.
@@ -233,6 +246,8 @@ def cases(
     Raises:
         RunsDiffer: A run made other calls, up to the one it was to fail,
             than the run it was planned from.
+        NoBoundaryCalled: The run with no call failing called none of the
+            boundaries.
         Exception: An exception that escapes `target`, with a note naming
             the case it escaped from.
     """
@@ -241,6 +256,14 @@ def cases(
         return _run(target, boundaries, before, real_threads, case, plan)
 
     happy = run(Case())
+    if not happy.calls:
+        names = ", ".join(str(boundary) for boundary in boundaries)
+        raise NoBoundaryCalled(
+            f"The run with no call failing called none of {names}."
+            " Name each boundary's owner as the code under test looks the"
+            " call up: a function imported with `from module import name`"
+            " is looked up on the importing module."
+        )
     yield happy
     for position, call in enumerate(happy.calls):
         for failure in call.boundary.failures:
