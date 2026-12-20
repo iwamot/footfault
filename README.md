@@ -56,6 +56,7 @@ def test_every_failing_call_is_reported_not_raised():
 
 - **`raises(make)`**: the call raises the exception `make` builds.
 - **`returns(label, make)`**: the call returns what `make` builds, for failures a call reports in what it returns, such as an exit code or an error response.
+- **`lasting=True`**: given to `raises` or `returns`, the failure goes on: every later call to the same boundary fails the same way, as a service that has gone away does. It reaches what the code does once its retries are spent. Code that retries without end never ends under one, so give such a boundary no lasting failures.
 - **`before`**: a function `cases` calls ahead of every run, to forget what an earlier run left behind, such as a cache.
 
 Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), and what the code returned (`result`). Its `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, so passing the case as an assertion's message tells you which run broke a promise. An exception that escapes the code under test gets the same text as a note.
@@ -127,7 +128,7 @@ footfault fails a call by its position: the k-th call the run with no call faili
 
 ## What it does not do
 
-- **Two calls of the run with none failing** are not failed in the same run, and with `second_failures`, a call that only the second failure brings about is answered but not failed.
+- **Two calls of the run with none failing** are not failed in the same run, unless a lasting failure goes on to the later calls to its boundary, and with `second_failures`, a call that only the second failure brings about is answered but not failed.
 - **Concurrent tasks** run in the order the event loop gives them; footfault does not try other orders.
 - **A running event loop.** Async targets are run on a loop of their own, so `cases` cannot be called from inside one.
 
