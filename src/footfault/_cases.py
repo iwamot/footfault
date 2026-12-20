@@ -443,18 +443,18 @@ def _record(case: Case, call: Call) -> Failure | None:
     """Record a call, and give the failure it meets if it is one to fail."""
     case.calls.append(call)
     at = len(case.calls) - 1
-    if at == case.failed_at:
-        return case.failure
-    if at == case.then_at:
-        return case.then_failure
-    if (
-        case.failed_at is not None
-        and case.failure is not None
-        and case.failure.lasting
-        and at > case.failed_at
-        and call.boundary is case.calls[case.failed_at].boundary
+    for failed_at, failure in (
+        (case.failed_at, case.failure),
+        (case.then_at, case.then_failure),
     ):
-        return case.failure
+        if failed_at is None or failure is None:
+            continue
+        if at == failed_at or (
+            failure.lasting
+            and at > failed_at
+            and call.boundary is case.calls[failed_at].boundary
+        ):
+            return failure
     return None
 
 
