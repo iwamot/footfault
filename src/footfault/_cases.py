@@ -261,7 +261,8 @@ def cases(
         target (Callable[[], object]): Runs the code under test.
         boundaries (Sequence[Boundary]): The calls to answer and fail.
         before (Callable[[], object]): Runs ahead of every run, to forget
-            what an earlier run left behind, such as a cache.
+            what an earlier run left behind, such as a cache. Its calls go to
+            the real boundaries: they are not the run's, and none fails.
         second_failures (bool): Also fail, once more, each call a failure
             brought about.
         real_threads (bool): Run work a coroutine hands to a thread on a
@@ -339,8 +340,8 @@ def _run(
     case: Case,
     plan: _Plan | None,
 ) -> Case:
+    before()
     with _replaced(boundaries, case):
-        before()
         try:
             result = target()
             if inspect.iscoroutine(result):
