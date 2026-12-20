@@ -159,7 +159,7 @@ for case in cases(reply, boundaries):
     assert not client.open_streams, case
 ```
 
-A boundary that is an async generator function is a stream: its answer gives an async iterable, and each item taken from it counts as a call that can fail, as does the step that finds the stream has ended. When the stream is closed, or a failure raises from it, the answer is closed too, so an answer can check that the code under test closes what it opens.
+A boundary that is an async generator function is a stream: its answer gives an async iterable, and each item taken from it counts as a call that can fail, as does the step that finds the stream has ended. A step that fails takes its item from the answer first, as a stream whose item is lost on the way does, so `answered` makes no difference there. When the stream is closed, or a failure raises from it, the answer is closed too, so an answer can check that the code under test closes what it opens.
 
 ### Where boundaries can live
 

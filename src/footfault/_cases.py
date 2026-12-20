@@ -542,6 +542,7 @@ async def _stream(
         while True:
             failure = _record(case, Call(boundary, args, kwargs, step))
             step += 1
+            # A failing step takes its item too, as one lost on the way.
             try:
                 item = await anext(items)
             except StopAsyncIteration:

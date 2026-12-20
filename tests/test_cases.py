@@ -436,6 +436,35 @@ def test_a_run_that_makes_another_call_where_it_was_to_fail_one_fails_neither():
     assert failed == []
 
 
+def test_a_failing_step_of_a_stream_takes_its_item_from_the_answer_first():
+    made: list[str] = []
+
+    async def lines() -> AsyncIterator[str]:
+        for line in ("one", "two"):
+            made.append(line)
+            yield line
+
+    outside = module(lines=lines)
+    boundary = Boundary(outside, "lines", failures=[raises(Refused)])
+
+    async def target() -> list[str] | str:
+        try:
+            return [line async for line in outside.lines()]
+        except Refused:
+            return "refused"
+
+    made_by_run = []
+    for _ in cases(target, [boundary], before=made.clear):
+        made_by_run.append(list(made))
+
+    assert made_by_run == [
+        ["one", "two"],
+        ["one"],
+        ["one", "two"],
+        ["one", "two"],
+    ]
+
+
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
     first = Boundary(outside, "read", failures=[raises(TimeoutError)])
