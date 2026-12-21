@@ -14,18 +14,23 @@ from collections.abc import (
     Coroutine,
     Generator,
     Iterator,
+    Mapping,
     Sequence,
 )
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import AsyncExitStack, ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
-from functools import cached_property, wraps
+from functools import WRAPPER_ASSIGNMENTS, cached_property
 from types import (
+    BuiltinFunctionType,
+    BuiltinMethodType,
     ClassMethodDescriptorType,
     FunctionType,
+    GetSetDescriptorType,
     MethodDescriptorType,
     MethodType,
+    ModuleType,
     WrapperDescriptorType,
 )
 from typing import Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
@@ -138,8 +143,8 @@ class Boundary:
     failures: Sequence[Failure] = ()
 
     def __str__(self) -> str:
-        owner = getattr(self.owner, "__name__", type(self.owner).__name__)
-        return f"{owner}.{self.name}"
+        named = _own_text(self.owner, "__name__")
+        return f"{named or type(self.owner).__name__}.{self.name}"
 
 
 @dataclass(frozen=True)
@@ -547,49 +552,126 @@ def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[N
     # class's stand-in once that is in place, and one call would be recorded
     # by both.
     made: set[tuple[str, int]] = set()
-    replacing = [
-        (
-            boundary,
-            _held(boundary.owner, boundary.name),
-            _replacement(boundary, case, made),
-        )
-        for boundary in boundaries
-    ]
-    # Each boundary is set to be put back as soon as it is replaced, so one
-    # that cannot be replaced still leaves those before it as they were.
+    # Looking a call up can change its owner, as a cached property does, and
+    # can fail, so each is set to be put back from then on.
     with ExitStack() as put_back:
-        for boundary, held, stand_in in replacing:
-            try:
-                setattr(boundary.owner, boundary.name, stand_in)
-            except BaseException:
-                # A property can refuse what it has been set to already.
-                if _held(boundary.owner, boundary.name) is stand_in:
-                    _put_back(boundary, held)
-                raise
-            put_back.callback(_put_back, boundary, held)
+        replacing: list[tuple[_Place, object]] = []
+        for boundary in boundaries:
+            place = _Place(boundary.owner, boundary.name)
+            put_back.callback(place.put_back)
+            replacing.append((place, _replacement(boundary, place, case, made)))
+        for place, stand_in in replacing:
+            place.fill(stand_in)
         yield
 
 
+class _Place:
+    """Where a call is held, and what is to be there again after the run."""
+
+    def __init__(self, owner: object, name: str) -> None:
+        self._owner = owner
+        self._name = name
+        self._of_class = isinstance(owner, type)
+        # Its class says where the owner holds it, as for a slot or a
+        # property that can be set. Asked before any call is replaced.
+        self._is_data = _is_data(type(owner), name)
+        self._filled = False
+        self._passed_on = False
+        self._found: object = _MISSING
+        self._held = self._look()
+
+    def _look(self) -> object:
+        """What the owner holds itself, if anything."""
+        if self._is_data:
+            # Not by `getattr`, which can find a call made late in its place.
+            kind = type(self._owner)
+            held = inspect.getattr_static(kind, self._name)
+            try:
+                return type(held).__get__(held, self._owner, kind)
+            except AttributeError:
+                return _MISSING
+        return _own(self._owner).get(self._name, _MISSING)
+
+    def call(self) -> object:
+        """The call as code gets it from the owner."""
+        if self._is_data and self._held is not _MISSING:
+            return self._held
+        self._found = getattr(self._owner, self._name)
+        return self._found
+
+    def fill(self, stand_in: object) -> None:
+        self._filled = True
+        try:
+            setattr(self._owner, self._name, stand_in)
+        except BaseException:
+            # An owner can refuse what it has been set to already.
+            self._filled = self._look() is stand_in
+            self._passed_on = not self._filled and self._gives() is stand_in
+            raise
+        # A proxy sets it on what it stands for, and some owners keep what
+        # they are set to as an item.
+        self._passed_on = not self._is_data and self._look() is not stand_in
+
+    def _gives(self) -> object:
+        try:
+            return getattr(self._owner, self._name)
+        except _NOT_THERE:
+            return _MISSING
+
+    def put_back(self) -> None:
+        if self._held is not _MISSING:
+            if self._filled:
+                setattr(self._owner, self._name, self._held)
+        elif self._passed_on:
+            self._put_back_beyond()
+        elif self._of_class or self._is_data:
+            # The code under test may have deleted the stand-in itself.
+            if self._look() is not _MISSING:
+                delattr(self._owner, self._name)
+        else:
+            # Not by `delattr`, which an owner such as a mock takes to mean
+            # that it no longer has the call.
+            cast("dict[str, object]", _own(self._owner)).pop(self._name, None)
+
+    def _put_back_beyond(self) -> None:
+        """Put back a call where only the owner knows it is held."""
+        with suppress(AttributeError):
+            delattr(self._owner, self._name)
+        # Deleting is enough where the call was found through a class. Where
+        # it was held itself, it is gone, or another shows from behind it.
+        if not _is_same_call(self._gives(), self._found):
+            setattr(self._owner, self._name, self._found)
+
+
+def _is_same_call(one: object, other: object) -> bool:
+    if isinstance(one, MethodType) and isinstance(other, MethodType):
+        return one.__self__ is other.__self__ and one.__func__ is other.__func__
+    return one is other
+
+
 def _replacement(
-    boundary: Boundary, case: Case[object], made: set[tuple[str, int]]
+    boundary: Boundary,
+    place: _Place,
+    case: Case[object],
+    made: set[tuple[str, int]],
 ) -> object:
     """What to hold in place of the call: for a class, what binds as the call
     does; for any other owner, the stand-in itself. `made` gets the stand-ins
     of the run, by the name of the call and their id."""
     owner, name = boundary.owner, boundary.name
     if isinstance(owner, type) and not _is_data(type(owner), name):
-        for holder in (*owner.__mro__, *type(owner).__mro__):
-            if name in vars(holder):
-                held = vars(holder)[name]
-                kind = _BoundData if _takes_what_is_set(held) else _Bound
-                of_metaclass = holder not in owner.__mro__
-                return kind(boundary, held, of_metaclass, case, made)
-    original = getattr(owner, name)
-    if isinstance(original, MethodType):
+        for of_metaclass, holders in ((False, owner), (True, type(owner))):
+            for holder in holders.__mro__:
+                if name in vars(holder):
+                    held = vars(holder)[name]
+                    kind = _BoundData if _takes_what_is_set(held) else _Bound
+                    return kind(boundary, held, of_metaclass, case, made)
+    original = _call(place.call())
+    if _is_method(original):
         # A method stays one, though what it is bound to is not recorded.
         function = _stand_in(boundary, original, case, unrecorded=1)
         made.add((name, id(function)))
-        return MethodType(function, original.__self__)
+        return MethodType(function, cast("MethodType", original).__self__)
     stand_in = _stand_in(boundary, original, case)
     made.add((name, id(stand_in)))
     return stand_in
@@ -719,28 +801,38 @@ def _takes_what_is_set(held: object) -> bool:
     return inspect.isdatadescriptor(held) or isinstance(held, cached_property)
 
 
-def _held(owner: object, name: str) -> object:
-    """What `owner` holds itself under `name`: where its class says, as for a
-    slot or a property that can be set, or in its dict."""
-    if _is_data(type(owner), name):
-        return getattr(owner, name, _NOT_OWN)
-    return getattr(owner, "__dict__", {}).get(name, _NOT_OWN)
-
-
-def _put_back(boundary: Boundary, held: object) -> None:
-    owner, name = boundary.owner, boundary.name
-    if held is not _NOT_OWN:
-        setattr(owner, name, held)
-        return
+def _own(thing: object) -> Mapping[str, object]:
+    """What `thing` holds itself, read past any code of its own."""
     try:
-        delattr(owner, name)
+        held: Mapping[str, object] = object.__getattribute__(thing, "__dict__")
     except AttributeError:
-        # The code under test may have deleted the stand-in itself.
-        if _held(owner, name) is not _NOT_OWN:
-            raise
+        return {}
+    return held
 
 
-_NOT_OWN = object()
+def _own_text(thing: object, name: str) -> str | None:
+    """The text `thing` has under `name`, such as its name, unless only code
+    of its own would give one."""
+    text = inspect.getattr_static(thing, name, None)
+    if isinstance(text, GetSetDescriptorType):
+        text = getattr(thing, name, None)
+    return text if isinstance(text, str) else None
+
+
+def _is_method(call: object) -> bool:
+    """Whether `call` is bound to an instance or a class."""
+    # By its type, since a mock can say that it is of another class.
+    if type(call) is BuiltinMethodType:
+        # A function written in C is bound to its module, or to nothing.
+        return not isinstance(call.__self__, ModuleType | None)
+    return type(call) is MethodType
+
+
+_MISSING = object()
+
+# What reading an attribute that is not there raises. Objects that keep items as
+# attributes often raise as for an item.
+_NOT_THERE = (AttributeError, LookupError)
 
 
 def _stand_in(
@@ -757,11 +849,12 @@ def _stand_in(
     `bound_to` is recorded ahead of the arguments it is called with, and the
     first `unrecorded` of those are not; `original` gets neither.
     """
-    reads_as = (
-        original.__func__
-        if unrecorded and isinstance(original, MethodType)
-        else original
-    )
+    reads_as: object = original
+    if unrecorded and isinstance(original, MethodType):
+        reads_as = original.__func__
+    elif unrecorded and isinstance(original, BuiltinMethodType):
+        held_by = type(original.__self__)
+        reads_as = inspect.getattr_static(held_by, original.__name__, original)
 
     def answer(*args: object, **kwargs: object) -> object:
         if boundary.answer is not None:
@@ -769,8 +862,6 @@ def _stand_in(
         # The original has what it is bound to already.
         return original(*args[len(bound_to) :], **kwargs)
 
-    # Code that reads a call's name or signature finds those of the call.
-    @wraps(reads_as)
     def call(*args: object, **kwargs: object) -> object:
         args = (*bound_to, *args[unrecorded:])
         failure = _record(case, Call(boundary, args, kwargs))
@@ -782,11 +873,9 @@ def _stand_in(
                 return _then(given, failure, args, kwargs)
         return failure.act(*args, **kwargs)
 
-    @wraps(reads_as)
     async def call_async(*args: object, **kwargs: object) -> object:
         return await _resolved(call(*args, **kwargs))
 
-    @wraps(reads_as)
     async def stream(*args: object, **kwargs: object) -> AsyncIterator[object]:
         args = (*bound_to, *args[unrecorded:])
         # The stream ends here, whether taken to its end, closed early, or
@@ -820,22 +909,63 @@ def _stand_in(
 
     # An object whose class makes calling it `async def` is called as a
     # function that is one, and so for a stream.
-    called = (original, type(original).__call__)
-    if any(map(inspect.isasyncgenfunction, called)):
+    if _says(inspect.isasyncgenfunction, original):
         stand_in: Callable[..., object] = stream
-    elif any(map(inspect.iscoroutinefunction, called)):
+    elif _says(inspect.iscoroutinefunction, original):
         stand_in = call_async
     else:
         stand_in = call
+    _read_as(stand_in, reads_as)
     # An object that is called can have methods of its own, such as the
     # `cache_clear` of a cached function, that code calls on the stand-in.
-    for name in dir(original):
-        if not name.startswith("_") and isinstance(
-            inspect.getattr_static(original, name, None), _METHODS
-        ):
-            setattr(stand_in, name, getattr(original, name))
+    for name in _methods(original):
+        setattr(stand_in, name, getattr(original, name))
     return stand_in
 
+
+def _says(kind: Callable[[object], bool], call: object) -> bool:
+    # Asking reads attributes that calling does not, which an object that
+    # makes up its attributes can fail to give.
+    with suppress(*_NOT_THERE):
+        if kind(call):
+            return True
+    return kind(type(call).__call__)
+
+
+def _read_as(stand_in: Callable[..., object], call: object) -> None:
+    """Have code that reads the name or signature of a stand-in find those
+    of the call. Unlike `functools.wraps`, this runs no code of the call."""
+    stand_in.__annotations__ = {}
+    vars(stand_in).update(_own(call))
+    for name in WRAPPER_ASSIGNMENTS:
+        if type(call) in _WRITTEN_AS_ONE:
+            with suppress(AttributeError):
+                setattr(stand_in, name, getattr(call, name))
+        elif (text := _own_text(call, name)) is not None:
+            setattr(stand_in, name, text)
+    vars(stand_in)["__wrapped__"] = call
+
+
+def _methods(call: object) -> Iterator[str]:
+    """The public methods `call` has, as its class says, not as `dir` does,
+    which can run code of its own."""
+    holders = call.__mro__ if isinstance(call, type) else type(call).__mro__
+    for name in {name: None for holder in holders for name in vars(holder)}:
+        if not name.startswith("_") and isinstance(
+            inspect.getattr_static(call, name, None), _METHODS
+        ):
+            yield name
+
+
+# What Python itself gives a name and a signature.
+_WRITTEN_AS_ONE = (
+    FunctionType,
+    BuiltinFunctionType,
+    MethodType,
+    MethodDescriptorType,
+    ClassMethodDescriptorType,
+    WrapperDescriptorType,
+)
 
 _METHODS = (
     FunctionType,

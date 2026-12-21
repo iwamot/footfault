@@ -1,0 +1,477 @@
+"""
+What replacing a call does besides replacing it.
+
+Owners and calls here notice code of their own being run, or keep the call where
+only they know. Each has to be as it was after the runs, however they end, and
+the code under test has to get what it gets without footfault.
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+from collections.abc import Callable, Mapping
+from types import FunctionType, MethodType, ModuleType, SimpleNamespace
+
+import pytest
+
+from footfault import Boundary, cases, raises, returns
+
+
+class Refused(Exception):
+    pass
+
+
+def real(*_: object) -> str:
+    return "real"
+
+
+class Client:
+    def read(self) -> str:
+        return "of the class"
+
+
+class Items(dict[str, object]):
+    """Keeps its attributes as items, and raises as for an item."""
+
+    def __getattr__(self, name: str) -> object:
+        return self[name]
+
+    def __setattr__(self, name: str, value: object) -> None:
+        self[name] = value
+
+    def __delattr__(self, name: str) -> None:
+        del self[name]
+
+
+class Proxy:
+    """Passes everything on to what it stands for."""
+
+    def __init__(self, wrapped: object) -> None:
+        object.__setattr__(self, "wrapped", wrapped)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(vars(self)["wrapped"], name)
+
+    def __setattr__(self, name: str, value: object) -> None:
+        setattr(vars(self)["wrapped"], name, value)
+
+    def __delattr__(self, name: str) -> None:
+        delattr(vars(self)["wrapped"], name)
+
+
+class MakesUp:
+    """Has any attribute until it is deleted, as a mock has."""
+
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("__") or name in vars(self)["deleted"]:
+            raise AttributeError(name)
+        return real
+
+    def __delattr__(self, name: str) -> None:
+        self.deleted.append(name)
+
+
+class Static:
+    read = staticmethod(real)
+
+
+class Slotted:
+    __slots__ = ("read",)
+
+    def __init__(self) -> None:
+        self.read = real
+
+
+class FilledLate:
+    """Gives a call it does not hold yet, as one that is made late does."""
+
+    __slots__ = ("read",)
+
+    def __getattr__(self, name: str) -> object:
+        if name != "read":
+            raise AttributeError(name)
+        return real
+
+
+class Property:
+    def __init__(self) -> None:
+        self.kept: Callable[..., object] = real
+
+    @property
+    def read(self) -> Callable[..., object]:
+        return self.kept
+
+    @read.setter
+    def read(self, read: Callable[..., object]) -> None:
+        self.kept = read
+
+
+class Cached:
+    @functools.cached_property
+    def read(self) -> Callable[..., object]:
+        return lambda: "real"
+
+
+class SetsThenRaises(Client):
+    def __setattr__(self, name: str, value: object) -> None:
+        super().__setattr__(name, value)
+        raise Refused
+
+
+def with_its_own(client: Client) -> Client:
+    vars(client)["read"] = real
+    return client
+
+
+def with_the_method_of_another() -> Client:
+    client = Client()
+    vars(client)["read"] = Client().read
+    return client
+
+
+def with_another_method() -> Client:
+    client = Client()
+    vars(client)["read"] = MethodType(real, client)
+    return client
+
+
+def read_already(cached: Cached) -> Cached:
+    assert callable(cached.read)
+    return cached
+
+
+# Each makes an owner, and what has to be the same before and after.
+OWNERS: dict[str, Callable[[], tuple[object, Callable[[], object]]]] = {}
+
+
+def owner(name: str, make: Callable[[], object]) -> None:
+    def made() -> tuple[object, Callable[[], object]]:
+        it = make()
+        return it, lambda: dict(vars(it))
+
+    OWNERS[name] = made
+
+
+owner("an instance", Client)
+owner("an instance with its own", lambda: with_its_own(Client()))
+owner("an instance with the method of another", with_the_method_of_another)
+owner("an instance with another method", with_another_method)
+owner("a property", Property)
+owner("a cached property", Cached)
+owner("a cached property read already", lambda: read_already(Cached()))
+owner("made up", MakesUp)
+owner("a namespace", lambda: SimpleNamespace(read=real))
+owner("set, then raises", SetsThenRaises)
+
+
+def items() -> tuple[object, Callable[[], object]]:
+    held = Items(read=real)
+    return held, lambda: dict(held)
+
+
+def slotted() -> tuple[object, Callable[[], object]]:
+    held = Slotted()
+    return held, lambda: held.read
+
+
+def filled_late() -> tuple[object, Callable[[], object]]:
+    held = FilledLate()
+
+    def is_filled() -> bool:
+        try:
+            object.__getattribute__(held, "read")
+        except AttributeError:
+            return False
+        return True
+
+    return held, is_filled
+
+
+OWNERS["items"] = items
+OWNERS["a slot filled late"] = filled_late
+OWNERS["a slot"] = slotted
+# What only the owner itself can tell from the call it gives, a proxy hides.
+for wrapped in sorted(OWNERS.keys() - {"a cached property", "made up"}):
+
+    def proxied(wrapped: str = wrapped) -> tuple[object, Callable[[], object]]:
+        it, state = OWNERS[wrapped]()
+        return Proxy(it), state
+
+    OWNERS[f"a proxy of {wrapped}"] = proxied
+
+owner("a class", lambda: type("Holder", (Static,), {}))
+owner("a class with its own", lambda: type("Holder", (), {"read": staticmethod(real)}))
+
+
+@pytest.mark.parametrize("missing", ["", "before", "after"])
+@pytest.mark.parametrize("name", OWNERS)
+def test_an_owner_is_left_as_it_was_however_the_runs_end(name: str, missing: str):
+    held, state = OWNERS[name]()
+    before = state()
+    boundary = Boundary(held, "read", failures=[raises(Refused)])
+    absent = Boundary(ModuleType("outside"), "absent")
+    boundaries = {
+        "": [boundary],
+        "before": [absent, boundary],
+        "after": [boundary, absent],
+    }[missing]
+    given: list[object] = []
+
+    def target() -> None:
+        read: Callable[[], object] = getattr(held, boundary.name)
+        try:
+            given.append(read())
+        except Refused:
+            given.append("refused")
+
+    try:
+        list(cases(target, boundaries))
+    except (AttributeError, Refused):
+        assert given == []
+        assert missing or "then raises" in name
+    else:
+        fresh: Callable[[], object] = getattr(OWNERS[name]()[0], boundary.name)
+        assert given == [fresh(), "refused"]
+
+    assert state() == before
+
+
+class Asked:
+    """Notes every attribute it is asked for, and has none of its own."""
+
+    def __init__(self, asked: list[str]) -> None:
+        self.asked = asked
+
+    def __getattr__(self, name: str) -> object:
+        vars(self)["asked"].append(name)
+        raise KeyError(name)
+
+    def __dir__(self) -> list[str]:
+        raise Refused
+
+    def __eq__(self, other: object) -> bool:
+        raise Refused
+
+    def __hash__(self) -> int:
+        raise Refused
+
+    def __bool__(self) -> bool:
+        raise Refused
+
+    def __repr__(self) -> str:
+        raise Refused
+
+
+class AskedCall(Asked):
+    def __call__(self) -> str:
+        return "real"
+
+
+class AskedAwaited(Asked):
+    async def __call__(self) -> str:
+        return "real"
+
+
+class AskedOwner(Asked):
+    def read(self) -> str:
+        return "real"
+
+
+class ComparesNot(type):
+    def __eq__(cls, other: object) -> bool:
+        raise Refused
+
+    __hash__ = type.__hash__
+
+
+class Compared(metaclass=ComparesNot):
+    def read(self) -> str:
+        return "real"
+
+
+class ComparedToo(Compared):
+    pass
+
+
+class CallsItself(AskedCall):
+    """Says it is a function, as a mock made for one does."""
+
+    @property
+    def __class__(self) -> type:
+        return FunctionType
+
+
+def held_by_an_instance(call: object) -> tuple[object, object]:
+    outside = SimpleNamespace(read=call)
+    return outside, outside
+
+
+def held_by_a_class(call: object) -> tuple[object, object]:
+    holder = type("Holder", (), {"read": call})
+    return holder, holder()
+
+
+def owning_the_call() -> tuple[object, object]:
+    owning = AskedOwner([])
+    return owning, owning
+
+
+# Each makes an owner, and what the code reads the call from.
+PRICKLY: dict[str, Callable[[], tuple[object, object]]] = {
+    "call of an instance": lambda: held_by_an_instance(AskedCall([])),
+    "call of a class": lambda: held_by_a_class(AskedCall([])),
+    "awaited call of an instance": lambda: held_by_an_instance(AskedAwaited([])),
+    "awaited call of a class": lambda: held_by_a_class(AskedAwaited([])),
+    "call that says it is a function": lambda: held_by_an_instance(CallsItself([])),
+    "owner": owning_the_call,
+    "class that does not compare": lambda: (ComparedToo, ComparedToo()),
+}
+
+
+@pytest.mark.parametrize("name", PRICKLY)
+def test_code_that_calling_does_not_run_does_not_get_in_the_way(name: str):
+    held, reached = PRICKLY[name]()
+    boundary = Boundary(held, "read", failures=[raises(Refused), returns("odd", real)])
+
+    async def target() -> object:
+        read: Callable[[], object] = getattr(reached, boundary.name)
+        try:
+            given = read()
+            return await given if inspect.isawaitable(given) else given
+        except Refused:
+            return "refused"
+
+    runs = list(cases(target, [boundary]))
+
+    assert [case.result for case in runs] == ["real", "refused", "real"]
+    assert all(str(case) for case in runs)
+
+
+class Made:
+    """Notes when the call is made, as a client that connects then would."""
+
+    def __init__(self, notes: list[str]) -> None:
+        self.notes = notes
+
+    @functools.cached_property
+    def read(self) -> Callable[[], str]:
+        self.notes.append("made")
+        return lambda: "real"
+
+
+def test_a_call_is_made_when_the_code_reads_it_where_the_class_is_the_owner():
+    notes: list[str] = []
+
+    def target() -> list[str]:
+        notes[:] = ["started"]
+        made = Made(notes)
+        try:
+            made.read()
+            made.read()
+        except Refused:
+            notes.append("refused")
+        return list(notes)
+
+    boundary = Boundary(Made, "read", failures=[raises(Refused)])
+
+    assert [case.result for case in cases(target, [boundary])] == [
+        ["started", "made"],
+        ["started", "made", "refused"],
+        ["started", "made", "refused"],
+    ]
+
+
+def test_a_method_written_in_c_that_an_instance_holds_is_still_bound_to_it():
+    table = type("Table", (dict,), {})(a=1)
+
+    def target() -> tuple[object, ...]:
+        get = table.get
+        return (
+            get("a"),
+            get.__self__ is table,
+            get.__name__,
+            str(inspect.signature(get)),
+            table.get == get,
+        )
+
+    (run,) = cases(target, [Boundary(table, "get")])
+
+    assert run.result == target()
+    assert run.calls[0].args == ("a",)
+
+
+def test_a_call_with_no_annotations_does_not_show_those_of_its_stand_in():
+    outside = SimpleNamespace(read=functools.partial(real))
+
+    def target() -> Mapping[str, object]:
+        outside.read()
+        return inspect.get_annotations(outside.read)
+
+    assert [case.result for case in cases(target, [Boundary(outside, "read")])] == [{}]
+
+
+class Documented:
+    """Reads it."""
+
+    def __call__(self) -> str:
+        return "real"
+
+
+def test_a_call_that_is_an_object_shows_its_documentation():
+    outside = SimpleNamespace(read=Documented())
+
+    def target() -> str | None:
+        outside.read()
+        return inspect.getdoc(outside.read)
+
+    (run,) = cases(target, [Boundary(outside, "read")])
+
+    assert run.result == "Reads it."
+
+
+def test_a_class_whose_stand_in_the_code_deleted_is_left_without_it():
+    holder = type("Holder", (Static,), {})
+    name = "read"
+
+    def target() -> object:
+        read: Callable[[], object] = getattr(holder, name)
+        given = read()
+        delattr(holder, name)
+        return given
+
+    (run,) = cases(target, [Boundary(holder, name)])
+
+    assert run.result == "real"
+    assert name not in vars(holder)
+
+
+class Counted(Property):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads = 0
+
+    @property
+    def read(self) -> Callable[..., object]:
+        self.reads += 1
+        return self.kept
+
+    @read.setter
+    def read(self, read: Callable[..., object]) -> None:
+        self.kept = read
+
+
+def test_a_property_of_an_instance_is_read_once_before_the_code_runs():
+    counted = Counted()
+
+    def target() -> int:
+        reads = counted.reads
+        counted.read()
+        return reads
+
+    (run,) = cases(target, [Boundary(counted, "read")])
+
+    assert run.result == 1
