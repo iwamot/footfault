@@ -295,6 +295,8 @@ def cases(
             boundaries, or none of those that list failures.
         ValueError: Two boundaries name the same call, before anything
             runs.
+        RuntimeError: A run starts while another is going on in the
+            process, before it replaces any call.
         Exception: An exception that escapes `target`, with a note naming
             the case it escaped from.
     """
@@ -309,7 +311,18 @@ def cases(
         seen.add(where)
 
     def run(case: Case, plan: _Plan | None = None) -> Case:
-        return _run(target, boundaries, before, real_threads, case, plan)
+        # Runs that overlap would replace the same calls and put back each
+        # other's stand-ins, so one is refused rather than waited for.
+        if not _RUNNING.acquire(blocking=False):
+            raise RuntimeError(
+                "Another run of `cases` is going on in this process. Runs"
+                " replace calls every part of the process sees, so they go"
+                " one at a time."
+            )
+        try:
+            return _run(target, boundaries, before, real_threads, case, plan)
+        finally:
+            _RUNNING.release()
 
     happy = run(Case())
     # Boundaries that only answer are left out when some list failures.
@@ -604,6 +617,7 @@ def _record(case: Case, call: Call) -> Failure | None:
 
 
 _RECORDING = threading.Lock()
+_RUNNING = threading.Lock()
 
 
 def _meets(case: Case, call: Call) -> Failure | None:

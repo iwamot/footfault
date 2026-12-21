@@ -585,6 +585,30 @@ def test_changing_a_case_leaves_the_runs_still_to_come_as_planned():
     assert planned == [(None, None), (0, None), (0, 1)]
 
 
+def test_a_run_started_while_another_is_going_on_is_refused():
+    outside = module(read=lambda: "real")
+    inner = Boundary(outside, "read", answer=lambda: "inner", failures=[])
+    outer = Boundary(outside, "read", answer=lambda: "outer", failures=[])
+    started: list[str] = []
+
+    def nested() -> str:
+        next(
+            cases(
+                lambda: outside.read(),
+                [inner],
+                before=lambda: started.append("inner"),
+            )
+        )
+        return outside.read()
+
+    with pytest.raises(RuntimeError, match="Another run of `cases`"):
+        list(cases(nested, [outer]))
+
+    assert started == []
+    assert outside.read() == "real"
+    assert [r.result for r in cases(lambda: outside.read(), [inner])] == ["inner"]
+
+
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
     first = Boundary(outside, "read", failures=[raises(TimeoutError)])
