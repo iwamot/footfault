@@ -969,6 +969,26 @@ def test_a_call_a_class_holds_without_binding_it_gets_no_instance(
     assert vars(Holder)[name] is before
 
 
+def test_an_async_before_stops_the_runs_before_the_target_runs():
+    outside = module(read=lambda: "real")
+    ran: list[str] = []
+
+    async def prepare() -> None:
+        ran.append("before")
+
+    preparing = prepare()
+
+    def target() -> str:
+        ran.append("target")
+        return outside.read()
+
+    with pytest.raises(TypeError, match="`before` gave a coroutine"):
+        next(cases(target, [Boundary(outside, "read")], before=lambda: preparing))
+
+    assert ran == []
+    assert inspect.getcoroutinestate(preparing) == inspect.CORO_CLOSED
+
+
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
     first = Boundary(outside, "read", failures=[raises(TimeoutError)])

@@ -328,6 +328,7 @@ def cases(
             boundaries, or none of those that list failures.
         ValueError: Two boundaries name the same call, before anything
             runs.
+        TypeError: `before` gave a coroutine, before the target runs.
         RuntimeError: A run starts while another is going on in the
             process, before it replaces any call.
         Exception: An exception that escapes `target`, with a note naming
@@ -440,7 +441,13 @@ def _run(
             for at in (case.failed_at, case.then_at)
             if at is not None
         }
-    before()
+    prepared = before()
+    if inspect.iscoroutine(prepared):
+        prepared.close()
+        raise TypeError(
+            "`before` gave a coroutine, which nothing runs. Make it a function"
+            " that is not async, or do its work at the start of the target."
+        )
     with _replaced(boundaries, case):
         try:
             result = target()
