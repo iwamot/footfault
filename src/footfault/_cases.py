@@ -20,7 +20,6 @@ from collections.abc import (
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
-from difflib import SequenceMatcher
 from functools import WRAPPER_ASSIGNMENTS, cached_property
 from types import (
     BuiltinFunctionType,
@@ -36,6 +35,7 @@ from types import (
 from typing import Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 _R = TypeVar("_R")
+_K = TypeVar("_K")
 
 
 @dataclass(frozen=True)
@@ -436,17 +436,34 @@ def _brought_about(
 ) -> list[int]:
     """The positions of the calls in `failed` its failure brought about."""
     start = failed_at + 1
-    # Reversed, so that of two alike calls the later one is matched.
-    after = [_key(c) for c in reversed(failed.calls[start:])]
-    expected = [_key(c) for c in reversed(happy.calls[start:])]
-    matched = SequenceMatcher(None, expected, after, autojunk=False)
-    last = len(failed.calls) - 1
-    shared = {
-        last - (block.b + offset)
-        for block in matched.get_matching_blocks()
-        for offset in range(block.size)
-    }
-    return [at for at in range(start, len(failed.calls)) if at not in shared]
+    expected = [_key(call) for call in happy.calls[start:]]
+    after = [_key(call) for call in failed.calls[start:]]
+    return [start + at for at in _left_over(expected, after)]
+
+
+def _left_over(expected: Sequence[_K], after: Sequence[_K]) -> list[int]:
+    """The positions in `after` left over once as many as can be are matched,
+    in order, with `expected`. Of two alike, the later is matched."""
+    left, right = len(expected), len(after)
+    while left and right and expected[left - 1] == after[right - 1]:
+        left, right = left - 1, right - 1
+    # How many can be matched of the first of each.
+    most = [[0] * (right + 1)]
+    for one in expected[:left]:
+        above, row = most[-1], [0]
+        for at, other in enumerate(after[:right]):
+            row.append(above[at] + 1 if one == other else max(above[at + 1], row[at]))
+        most.append(row)
+    over: list[int] = []
+    while right:
+        if left and expected[left - 1] == after[right - 1]:
+            left, right = left - 1, right - 1
+        elif left and most[left - 1][right] == most[left][right]:
+            left -= 1
+        else:
+            right -= 1
+            over.append(right)
+    return over[::-1]
 
 
 def _run(
