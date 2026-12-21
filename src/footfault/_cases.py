@@ -403,7 +403,7 @@ def _run(
         case._planned = {
             at: _key(plan.from_run.calls[at])
             for at in (case.failed_at, case.then_at)
-            if at is not None and at < len(plan.from_run.calls)
+            if at is not None
         }
     before()
     with _replaced(boundaries, case):
@@ -630,8 +630,7 @@ def _meets(case: Case, call: Call) -> Failure | None:
         if failed_at is None or failure is None:
             continue
         if at == failed_at:
-            planned = case._planned.get(at)
-            if planned is None or planned == _key(call):
+            if case._planned[at] == _key(call):
                 return failure
         elif (
             failure.lasting

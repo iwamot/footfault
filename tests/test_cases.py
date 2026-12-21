@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -607,6 +608,68 @@ def test_a_run_started_while_another_is_going_on_is_refused():
     assert started == []
     assert outside.read() == "real"
     assert [r.result for r in cases(lambda: outside.read(), [inner])] == ["inner"]
+
+
+def test_a_failure_made_directly_fails_one_call_and_is_not_answered_first():
+    answered: list[int] = []
+
+    def read(n: int) -> int:
+        answered.append(n)
+        return n
+
+    def refuse(_: int) -> int:
+        raise Refused
+
+    outside = module(read=read)
+    refused = Failure("refused", refuse)
+    boundary = Boundary(outside, "read", failures=[refused])
+
+    def target() -> list[int | str]:
+        given: list[int | str] = []
+        for n in (1, 2):
+            try:
+                given.append(outside.read(n))
+            except Refused:
+                given.append("refused")
+        return given
+
+    answered_by_run = []
+    results = []
+    for case in cases(target, [boundary], before=answered.clear):
+        answered_by_run.append(list(answered))
+        results.append(case.result)
+
+    assert results == [[1, 2], ["refused", 2], [1, "refused"]]
+    assert answered_by_run == [[1, 2], [2], [1]]
+
+
+def test_a_long_run_tells_the_note_a_failure_brought_about_from_its_other_calls():
+    # Hundreds of like calls are still matched with those the run makes anyway.
+    outside = module(read=lambda: "real", note=lambda: "noted")
+    read = Boundary(outside, "read", failures=[raises(Refused)])
+    note = Boundary(outside, "note", failures=[raises(Refused)])
+
+    def target() -> None:
+        failed = False
+        for _ in range(250):
+            try:
+                outside.read()
+            except Refused:
+                failed = True
+        if failed:
+            try:
+                outside.note()
+            except Refused:
+                pass
+
+    runs = itertools.islice(cases(target, [read, note], second_failures=True), 4)
+
+    assert [(r.failed_at, r.then_at) for r in runs] == [
+        (None, None),
+        (0, None),
+        (0, 250),
+        (1, None),
+    ]
 
 
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
