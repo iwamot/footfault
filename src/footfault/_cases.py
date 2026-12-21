@@ -186,6 +186,12 @@ class Case:
         """The call this run failed second; None for a run failing one call."""
         return None if self.then_at is None else self.calls[self.then_at]
 
+    @property
+    def failed_calls(self) -> list[Call]:
+        """Every call that met a failure, in the order made: those this run
+        failed first and second, and those a lasting failure went on to."""
+        return [call for call in self.calls if call.failure is not None]
+
     def __str__(self) -> str:
         if self.failed_at is None or self.failure is None:
             return "no call failing"

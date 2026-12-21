@@ -672,6 +672,38 @@ def test_a_long_run_tells_the_note_a_failure_brought_about_from_its_other_calls(
     ]
 
 
+def test_a_case_gives_every_call_that_met_a_failure():
+    # Reading fails for good, and the note saying so fails as well.
+    outside = module(read=lambda n: n, note=lambda: "noted")
+    gone = raises(Refused, lasting=True)
+    lost = raises(TimeoutError)
+    read = Boundary(outside, "read", failures=[gone])
+    note = Boundary(outside, "note", failures=[lost])
+
+    def target() -> None:
+        try:
+            outside.read(1)
+        except Refused:
+            try:
+                outside.read(2)
+            except Refused:
+                try:
+                    outside.note()
+                except TimeoutError:
+                    pass
+
+    runs = cases(target, [read, note], second_failures=True)
+
+    assert [
+        [(call.boundary, call.args, call.failure) for call in case.failed_calls]
+        for case in runs
+    ] == [
+        [],
+        [(read, (1,), gone), (read, (2,), gone)],
+        [(read, (1,), gone), (read, (2,), gone), (note, (), lost)],
+    ]
+
+
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
     first = Boundary(outside, "read", failures=[raises(TimeoutError)])
