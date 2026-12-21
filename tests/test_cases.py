@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from types import ModuleType
+from typing import assert_type
 
 import pytest
 
@@ -702,6 +703,23 @@ def test_a_case_gives_every_call_that_met_a_failure():
         [(read, (1,), gone), (read, (2,), gone)],
         [(read, (1,), gone), (read, (2,), gone), (note, (), lost)],
     ]
+
+
+def test_a_result_has_the_type_the_target_returns():
+    outside = module(read=lambda: 1)
+    read = Boundary(outside, "read", failures=[])
+
+    def target() -> int:
+        return outside.read()
+
+    async def waited() -> int:
+        return outside.read()
+
+    (plain,) = cases(target, [read])
+    (run_here,) = cases(lambda: asyncio.run(waited()), [read])
+
+    assert assert_type(plain.result, int) == 1
+    assert assert_type(run_here.result, int) == 1
 
 
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
