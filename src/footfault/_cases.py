@@ -295,6 +295,8 @@ def cases(
             boundaries, or none of those that list failures.
         ValueError: Two boundaries name the same call, before anything
             runs.
+        RuntimeError: A run starts while another is going on in the
+            process, before it replaces any call.
         Exception: An exception that escapes `target`, with a note naming
             the case it escaped from.
     """
@@ -309,7 +311,18 @@ def cases(
         seen.add(where)
 
     def run(case: Case, plan: _Plan | None = None) -> Case:
-        return _run(target, boundaries, before, real_threads, case, plan)
+        # Runs that overlap would replace the same calls and put back each
+        # other's stand-ins, so one is refused rather than waited for.
+        if not _RUNNING.acquire(blocking=False):
+            raise RuntimeError(
+                "Another run of `cases` is going on in this process. Runs"
+                " replace calls every part of the process sees, so they go"
+                " one at a time."
+            )
+        try:
+            return _run(target, boundaries, before, real_threads, case, plan)
+        finally:
+            _RUNNING.release()
 
     happy = run(Case())
     # Boundaries that only answer are left out when some list failures.
@@ -325,11 +338,11 @@ def cases(
             " call up: a function imported with `from module import name`"
             " is looked up on the importing module."
         )
-    yield happy
+    yield _shown(happy)
     for position, call in enumerate(happy.calls):
         for failure in call.boundary.failures:
             first = run(Case(position, failure), _Plan(happy, position, failure))
-            yield first
+            yield _shown(first)
             if not second_failures:
                 continue
             after = (
@@ -343,15 +356,23 @@ def cases(
                     # It fails already, as every later call to it does.
                     continue
                 for then_failure in then_boundary.failures:
-                    yield run(
-                        Case(
-                            position,
-                            failure,
-                            then_at=then_at,
-                            then_failure=then_failure,
-                        ),
-                        _Plan(first, then_at, then_failure),
+                    yield _shown(
+                        run(
+                            Case(
+                                position,
+                                failure,
+                                then_at=then_at,
+                                then_failure=then_failure,
+                            ),
+                            _Plan(first, then_at, then_failure),
+                        )
                     )
+
+
+def _shown(case: Case) -> Case:
+    """A copy of `case` to yield, so that what is done to it leaves the runs
+    still to come as they were planned."""
+    return replace(case, calls=list(case.calls))
 
 
 def _brought_about(happy: Case, failed: Case, failed_at: int) -> list[int]:
@@ -596,6 +617,7 @@ def _record(case: Case, call: Call) -> Failure | None:
 
 
 _RECORDING = threading.Lock()
+_RUNNING = threading.Lock()
 
 
 def _meets(case: Case, call: Call) -> Failure | None:
