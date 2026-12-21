@@ -21,8 +21,11 @@ import itertools
 import os
 import sys
 import weakref
+from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import ParamSpec, TypeVar
 
 import pytest
@@ -663,3 +666,204 @@ def test_every_case_is_the_run_with_its_failures_put_in_by_hand():
         assert runs(second_failures=True) == expected, shown
         alone = [run for run in expected if len(run[0]) < 2]
         assert runs(second_failures=False) == alone, shown
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """A call that is made up to `times` times. When it fails each time, the
+    code makes the calls in `recover`, then leaves out the next `skips`."""
+
+    name: str
+    times: int
+    recover: Sequence[str]
+    skips: int
+
+
+# A call by its name, and whether a failure brought it about.
+Made = tuple[str, bool]
+
+
+def attempts_of(choices: Choices) -> list[Attempt]:
+    return [
+        Attempt(
+            choices.of(RECOVERED),
+            choices.of((1, 1, 2)),
+            [choices.of(RECOVERED) for _ in range(choices.of((0, 1, 2)))],
+            choices.of((0, 0, 1, 2)),
+        )
+        for _ in range(choices.of((1, 2, 3, 4)))
+    ]
+
+
+RECOVERED = ("fetch", "store", "notify")
+
+
+def attempted(program: Sequence[Attempt], call: Callable[[str, bool], None]) -> None:
+    skips = 0
+    for step in program:
+        if skips:
+            skips -= 1
+            continue
+        for time in range(step.times):
+            try:
+                call(step.name, time > 0)
+            except Refused:
+                continue
+            break
+        else:
+            for name in step.recover:
+                with contextlib.suppress(Refused):
+                    call(name, True)
+            skips = step.skips
+
+
+def made_by_hand(program: Sequence[Attempt], lasting: bool, *failed: int) -> list[Made]:
+    """The calls made when those at `failed` fail."""
+    made: list[Made] = []
+    gone: set[str] = set()
+
+    def call(name: str, brought_about: bool) -> None:
+        fails = len(made) in failed
+        made.append((name, brought_about))
+        if fails and lasting:
+            gone.add(name)
+        if fails or name in gone:
+            raise Refused
+
+    attempted(program, call)
+    return made
+
+
+def any_taken_for_another(happy: Sequence[Made], after: Sequence[Made]) -> bool:
+    """Whether a call the failure brought about is promised to be taken for one
+    made without it: one the failure left out, or an earlier call alike."""
+    own = Counter(name for name, brought_about in after if not brought_about)
+    left_out = Counter(name for name, _ in happy) - own
+    seen: set[str] = set()
+    for name, brought_about in after:
+        if not brought_about:
+            seen.add(name)
+        elif name in seen or left_out[name]:
+            return True
+    return False
+
+
+def test_a_second_failure_meets_each_call_the_first_brought_about():
+    for number in PROGRAMS:
+        choices = Choices(number)
+        program = attempts_of(choices)
+        lasting = choices.of((True, False))
+        service = SimpleNamespace(**dict.fromkeys(RECOVERED, lambda: None))
+        failures = [raises(Refused, lasting=lasting)]
+        boundaries = [Boundary(service, name, failures=failures) for name in RECOVERED]
+
+        def target(
+            program: Sequence[Attempt] = program, service: object = service
+        ) -> None:
+            attempted(program, lambda called, _: getattr(service, called)())
+
+        runs = [
+            ((case.failed_at, case.then_at), [c.boundary.name for c in case.calls])
+            for case in cases(target, boundaries, second_failures=True)
+        ]
+
+        happy = made_by_hand(program, lasting)
+        for at, (failed, _) in enumerate(happy):
+            first = made_by_hand(program, lasting, at)
+            after = first[at + 1 :]
+            if any_taken_for_another(happy[at + 1 :], after):
+                continue
+            expected = [((at, None), [name for name, _ in first])]
+            for then_at, (then, brought_about) in enumerate(after, at + 1):
+                if brought_about and not (lasting and then == failed):
+                    second = made_by_hand(program, lasting, at, then_at)
+                    expected.append(((at, then_at), [name for name, _ in second]))
+            shown = f"program {number}: {program}, lasting {lasting}, call {at} failing"
+            assert [run for run in runs if run[0][0] == at] == expected, shown
+
+
+def test_the_later_of_two_calls_alike_is_the_one_made_without_the_failure():
+    """With one that lasts, code goes on to calls that fail and are recovered
+    from as well, so a note about it comes before the note always sent."""
+    service = SimpleNamespace(**dict.fromkeys(RECOVERED, lambda: None))
+
+    def target() -> None:
+        for recover in ([], ["notify"]):
+            with contextlib.suppress(Refused):
+                try:
+                    service.fetch()
+                except Refused:
+                    for name in recover:
+                        getattr(service, name)()
+        with contextlib.suppress(Refused):
+            service.notify()
+
+    boundaries = [
+        Boundary(service, name, failures=[raises(Refused, lasting=True)])
+        for name in ("fetch", "notify")
+    ]
+
+    first_failed = [
+        (case.then_at, [call.boundary.name for call in case.calls])
+        for case in cases(target, boundaries, second_failures=True)
+        if case.failed_at == 0
+    ]
+
+    assert first_failed == [
+        (None, ["fetch", "fetch", "notify", "notify"]),
+        (2, ["fetch", "fetch", "notify", "notify"]),
+    ]
+
+
+def left_over(expected: Sequence[str], after: Sequence[str]) -> list[int]:
+    """The positions in `after` not matched, with every way to match tried: the
+    most that can be are, and of those ways, the one that matches the latest."""
+
+    def picked(calls: Sequence[str], at: tuple[int, ...]) -> tuple[str, ...]:
+        return tuple(calls[position] for position in at)
+
+    for size in range(min(len(expected), len(after)), 0, -1):
+        found = {
+            picked(expected, at)
+            for at in itertools.combinations(range(len(expected)), size)
+        }
+        matches = [
+            at
+            for at in itertools.combinations(range(len(after)), size)
+            if picked(after, at) in found
+        ]
+        if matches:
+            latest = max(matches, key=lambda at: at[::-1])
+            return [at for at in range(len(after)) if at not in latest]
+    return list(range(len(after)))
+
+
+ORDERS = [order for size in range(5) for order in itertools.product("ab", repeat=size)]
+
+
+@pytest.mark.parametrize("expected", ORDERS, ids="".join)
+def test_a_second_failure_meets_each_call_left_over(expected: Sequence[str]):
+    service = SimpleNamespace(**dict.fromkeys(("first", "a", "b"), lambda: None))
+    boundaries = [
+        Boundary(service, name, failures=[raises(Refused)])
+        for name in ("first", "a", "b")
+    ]
+    for after in ORDERS:
+
+        def target(after: Sequence[str] = after) -> None:
+            calls = expected
+            try:
+                service.first()
+            except Refused:
+                calls = after
+            for name in calls:
+                with contextlib.suppress(Refused):
+                    getattr(service, name)()
+
+        failed = [
+            case.then_at
+            for case in cases(target, boundaries, second_failures=True)
+            if case.failed_at == 0
+        ]
+
+        assert failed == [None, *(at + 1 for at in left_over(expected, after))], after
