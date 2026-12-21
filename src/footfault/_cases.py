@@ -20,7 +20,6 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import wraps
-from types import MemberDescriptorType
 from typing import Generic, Literal, ParamSpec, TypeVar, cast, overload
 
 _R = TypeVar("_R")
@@ -544,12 +543,11 @@ def _bound_stand_in(boundary: Boundary, case: Case[object]) -> object:
 
 
 def _held(owner: object, name: str) -> object:
-    """What `owner` holds itself under `name`, in its dict or in a slot."""
+    """What `owner` holds itself under `name`: in its dict, or where its class
+    says, as for a slot or a property that can be set."""
     if name in getattr(owner, "__dict__", {}):
         return vars(owner)[name]
-    if isinstance(
-        inspect.getattr_static(type(owner), name, None), MemberDescriptorType
-    ):
+    if inspect.isdatadescriptor(inspect.getattr_static(type(owner), name, None)):
         return getattr(owner, name, _NOT_OWN)
     return _NOT_OWN
 

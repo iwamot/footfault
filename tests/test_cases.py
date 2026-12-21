@@ -7,7 +7,7 @@ import inspect
 import itertools
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from types import ModuleType
 from typing import Literal, assert_type
@@ -836,6 +836,36 @@ def test_a_replaced_call_reads_as_the_call_it_replaces(held_by: str):
     (run,) = cases(described, boundaries)
 
     assert run.result == unreplaced
+
+
+class Settable:
+    """A client whose call is a property that can be set."""
+
+    def __init__(self) -> None:
+        self._read = lambda: "real"
+
+    @property
+    def read(self) -> Callable[[], str]:
+        return self._read
+
+    @read.setter
+    def read(self, read: Callable[[], str]) -> None:
+        self._read = read
+
+
+def test_a_call_an_instance_gives_by_a_property_is_put_back():
+    client = Settable()
+    held = client.read
+    boundary = Boundary(client, "read", failures=[raises(Refused)])
+
+    def target() -> str:
+        try:
+            return client.read()
+        except Refused:
+            return "refused"
+
+    assert [r.result for r in cases(target, [boundary])] == ["real", "refused"]
+    assert client.read is held
 
 
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
