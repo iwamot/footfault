@@ -738,18 +738,25 @@ def test_a_call_a_cached_property_has_not_given_cannot_be_deleted():
     assert [(case.result, len(case.calls)) for case in runs] == [(["real"], 2)]
 
 
-class Keeping(Base):
-    """Does not let go of what it was given."""
+class KeepsAll(type):
+    """Does not let its classes go of what they were given."""
 
-    def __delattr__(self, name: str) -> None:
+    def __delattr__(cls, name: str) -> None:
         raise AttributeError(f"{name} is kept")
 
 
-def test_a_call_that_cannot_be_put_back_says_so():
-    keeping = Keeping()
+class Kept(metaclass=KeepsAll):
+    def method(self) -> str:
+        return "real"
 
+
+class StillKept(Kept):
+    pass
+
+
+def test_a_call_that_cannot_be_put_back_says_so():
     with pytest.raises(AttributeError, match="method is kept"):
-        next(cases(lambda: keeping.method(), [Boundary(keeping, "method")]))
+        next(cases(lambda: StillKept().method(), [Boundary(StillKept, "method")]))
 
 
 class Watched:
