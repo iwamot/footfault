@@ -16,10 +16,11 @@ from collections.abc import (
     Sequence,
 )
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import wraps
+from types import ClassMethodDescriptorType
 from typing import Generic, Literal, ParamSpec, TypeVar, cast, overload
 
 _R = TypeVar("_R")
@@ -541,26 +542,58 @@ def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[N
     # that cannot be replaced still leaves those before it as they were.
     with ExitStack() as put_back:
         for boundary, held, stand_in in replacing:
-            setattr(boundary.owner, boundary.name, stand_in)
+            try:
+                setattr(boundary.owner, boundary.name, stand_in)
+            except BaseException:
+                # A property can refuse what it has been set to already.
+                if _held(boundary.owner, boundary.name) is stand_in:
+                    _put_back(boundary, held)
+                raise
             put_back.callback(_put_back, boundary, held)
         yield
 
 
 def _bound_stand_in(boundary: Boundary, case: Case[object]) -> object:
-    """The stand-in, bound as the call it replaces is bound."""
+    """The stand-in, reached through its owner as the call it replaces is."""
     owner, name = boundary.owner, boundary.name
-    if not isinstance(owner, type):
-        return _stand_in(boundary, getattr(owner, name), case)
-    found = inspect.getattr_static(owner, name)
-    if isinstance(found, classmethod):
-        # Given the class it is called on, as the method it replaces is.
-        return classmethod(_stand_in(boundary, found.__func__, case))
-    stand_in = _stand_in(boundary, getattr(owner, name), case)
-    # A function takes the instance it is called on, but a call such as a
-    # builtin, a class, or an object that is called does not.
-    if isinstance(found, staticmethod) or not hasattr(type(found), "__get__"):
-        return staticmethod(stand_in)
-    return stand_in
+    if isinstance(owner, type):
+        for holder in owner.__mro__:
+            if name in vars(holder):
+                return _Bound(boundary, vars(holder)[name], case)
+    # What an instance gives is bound already, as is what a class finds in its
+    # metaclass.
+    return _stand_in(boundary, getattr(owner, name), case)
+
+
+class _Bound:
+    """
+    Stands in for a call a class holds.
+
+    The call is left to bind itself, whatever it is reached through, so it
+    is called just as it would be if it were not replaced.
+    """
+
+    def __init__(self, boundary: Boundary, held: object, case: Case[object]) -> None:
+        self._boundary = boundary
+        self._held = held
+        self._case = case
+
+    def __get__(self, instance: object, owner: type) -> Callable[..., object]:
+        held = self._held
+        bind = getattr(type(held), "__get__", None)
+        original = held if bind is None else bind(held, instance, owner)
+        # What the call is bound to is recorded, and given to an answer, as
+        # the first of its arguments. A builtin, a class, or an object that
+        # is called is bound to nothing, as a static method is.
+        if isinstance(held, classmethod | ClassMethodDescriptorType):
+            bound_to: tuple[object, ...] = (owner,)
+        elif instance is None or bind is None or isinstance(held, staticmethod):
+            bound_to = ()
+        else:
+            bound_to = (instance,)
+        return _stand_in(
+            self._boundary, cast(Callable[..., object], original), self._case, bound_to
+        )
 
 
 def _held(owner: object, name: str) -> object:
@@ -584,20 +617,29 @@ _NOT_OWN = object()
 
 
 def _stand_in(
-    boundary: Boundary, original: Callable[..., object], case: Case[object]
+    boundary: Boundary,
+    original: Callable[..., object],
+    case: Case[object],
+    bound_to: tuple[object, ...] = (),
 ) -> Callable[..., object]:
-    answer = original if boundary.answer is None else boundary.answer
+    def answer(*args: object, **kwargs: object) -> object:
+        if boundary.answer is not None:
+            return boundary.answer(*args, **kwargs)
+        # The original has what it is bound to already.
+        return original(*args[len(bound_to) :], **kwargs)
+
     if inspect.isasyncgenfunction(original):
 
         @wraps(original)
         def stream(*args: object, **kwargs: object) -> AsyncIterator[object]:
-            return _stream(boundary, answer, case, args, kwargs)
+            return _stream(boundary, answer, case, (*bound_to, *args), kwargs)
 
         return stream
 
     # Code that reads a call's name or signature finds those of the call.
     @wraps(original)
     def call(*args: object, **kwargs: object) -> object:
+        args = (*bound_to, *args)
         failure = _record(case, Call(boundary, args, kwargs))
         if failure is None:
             return answer(*args, **kwargs)
@@ -644,7 +686,14 @@ async def _stream(
     if not isinstance(answered, AsyncIterable):
         raise TypeError(f"The answer for the stream {boundary} is not async iterable")
     items = aiter(answered)
-    try:
+    # The stream ends here, whether taken to its end, closed early, or failed,
+    # and the answer ends with it, as the real stream would: first the
+    # iterator it gave, then the answer itself where that is another object.
+    async with AsyncExitStack() as closing:
+        for opened in (items,) if items is answered else (answered, items):
+            close = getattr(opened, "aclose", None)
+            if close is not None:
+                closing.push_async_callback(close)
         step = 0
         while True:
             failure = _record(case, Call(boundary, args, kwargs, step))
@@ -662,12 +711,6 @@ async def _stream(
                 yield item
             if ended:
                 return
-    finally:
-        # The stream ends here, whether taken to its end, closed early, or
-        # failed, and the answer ends with it, as the real stream would.
-        close = getattr(items, "aclose", None)
-        if close is not None:
-            await close()
 
 
 def _record(case: Case[object], call: Call) -> Failure | None:
