@@ -932,6 +932,43 @@ def test_a_call_two_boundaries_can_reach_is_made_once_to_the_nearer(
     assert "read" not in vars(Child)
 
 
+class Shout:
+    """A call that is an object."""
+
+    def __call__(self, *said: str) -> str:
+        return "!".join((*said, ""))
+
+
+class Holder:
+    """Holds calls that do not take the instance they are called on."""
+
+    builtin = len
+    kind = str
+    held = Shout()
+
+
+@pytest.mark.parametrize(
+    ("name", "result"), [("builtin", 2), ("kind", "hi"), ("held", "hi!")]
+)
+def test_a_call_a_class_holds_without_binding_it_gets_no_instance(
+    name: str, result: object
+):
+    before = vars(Holder)[name]
+    boundary = Boundary(Holder, name, failures=[raises(Refused)])
+
+    def target() -> object:
+        try:
+            return getattr(Holder(), name)("hi")
+        except Refused:
+            return "refused"
+
+    runs = list(cases(target, [boundary]))
+
+    assert [run.result for run in runs] == [result, "refused"]
+    assert runs[0].calls[0].args == ("hi",)
+    assert vars(Holder)[name] is before
+
+
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
     first = Boundary(outside, "read", failures=[raises(TimeoutError)])

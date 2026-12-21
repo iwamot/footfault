@@ -542,13 +542,18 @@ def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[N
 def _bound_stand_in(boundary: Boundary, case: Case[object]) -> object:
     """The stand-in, bound as the call it replaces is bound."""
     owner, name = boundary.owner, boundary.name
-    found = inspect.getattr_static(owner, name) if isinstance(owner, type) else None
-    if isinstance(found, staticmethod):
-        return staticmethod(_stand_in(boundary, getattr(owner, name), case))
+    if not isinstance(owner, type):
+        return _stand_in(boundary, getattr(owner, name), case)
+    found = inspect.getattr_static(owner, name)
     if isinstance(found, classmethod):
         # Given the class it is called on, as the method it replaces is.
         return classmethod(_stand_in(boundary, found.__func__, case))
-    return _stand_in(boundary, getattr(owner, name), case)
+    stand_in = _stand_in(boundary, getattr(owner, name), case)
+    # A function takes the instance it is called on, but a call such as a
+    # builtin, a class, or an object that is called does not.
+    if isinstance(found, staticmethod) or not hasattr(type(found), "__get__"):
+        return staticmethod(stand_in)
+    return stand_in
 
 
 def _held(owner: object, name: str) -> object:
