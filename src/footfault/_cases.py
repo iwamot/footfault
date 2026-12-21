@@ -10,6 +10,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Coroutine,
     Generator,
     Iterator,
     Sequence,
@@ -18,8 +19,11 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
+from functools import wraps
 from types import MemberDescriptorType
-from typing import Literal, ParamSpec, TypeVar
+from typing import Generic, Literal, ParamSpec, TypeVar, cast, overload
+
+_R = TypeVar("_R")
 
 
 @dataclass(frozen=True)
@@ -154,7 +158,7 @@ class Call:
 
 
 @dataclass
-class Case:
+class Case(Generic[_R]):
     """
     One run: the calls it made, which failed and how, and its result.
 
@@ -167,7 +171,9 @@ class Case:
     failed_at: int | None = None
     failure: Failure | None = None
     calls: list[Call] = field(default_factory=list)
-    result: object = None
+    # What the target returned, once its run has ended; a case is yielded only
+    # then.
+    result: _R = field(default_factory=lambda: cast("_R", None))
     then_at: int | None = None
     then_failure: Failure | None = None
     # The call the run it is planned from made at each position it fails, so
@@ -233,6 +239,28 @@ class NoBoundaryCalled(Exception):
     """
 
 
+@overload
+def cases(
+    target: Callable[[], Coroutine[object, object, _R]],
+    boundaries: Sequence[Boundary],
+    *,
+    before: Callable[[], object] = ...,
+    second_failures: bool | Literal["all"] = ...,
+    real_threads: bool = ...,
+) -> Iterator[Case[_R]]: ...
+
+
+@overload
+def cases(
+    target: Callable[[], _R],
+    boundaries: Sequence[Boundary],
+    *,
+    before: Callable[[], object] = ...,
+    second_failures: bool | Literal["all"] = ...,
+    real_threads: bool = ...,
+) -> Iterator[Case[_R]]: ...
+
+
 def cases(
     target: Callable[[], object],
     boundaries: Sequence[Boundary],
@@ -240,7 +268,7 @@ def cases(
     before: Callable[[], object] = lambda: None,
     second_failures: bool | Literal["all"] = False,
     real_threads: bool = False,
-) -> Iterator[Case]:
+) -> Iterator[Case[object]]:
     """
     Run `target` with no call failing, then once per call and failure.
 
@@ -316,7 +344,7 @@ def cases(
             raise ValueError(f"{boundary} is given as a boundary more than once.")
         seen.add(where)
 
-    def run(case: Case, plan: _Plan | None = None) -> Case:
+    def run(case: Case[object], plan: _Plan | None = None) -> Case[object]:
         # Runs that overlap would replace the same calls and put back each
         # other's stand-ins, so one is refused rather than waited for.
         if not _RUNNING.acquire(blocking=False):
@@ -375,13 +403,15 @@ def cases(
                     )
 
 
-def _shown(case: Case) -> Case:
+def _shown(case: Case[_R]) -> Case[_R]:
     """A copy of `case` to yield, so that what is done to it leaves the runs
     still to come as they were planned."""
     return replace(case, calls=list(case.calls))
 
 
-def _brought_about(happy: Case, failed: Case, failed_at: int) -> list[int]:
+def _brought_about(
+    happy: Case[object], failed: Case[object], failed_at: int
+) -> list[int]:
     """The positions of the calls in `failed` its failure brought about."""
     start = failed_at + 1
     # Reversed, so that of two alike calls the later one is matched.
@@ -402,9 +432,9 @@ def _run(
     boundaries: Sequence[Boundary],
     before: Callable[[], object],
     real_threads: bool,
-    case: Case,
+    case: Case[object],
     plan: _Plan | None,
-) -> Case:
+) -> Case[object]:
     if plan is not None:
         case._planned = {
             at: _key(plan.from_run.calls[at])
@@ -456,11 +486,11 @@ class _OneAtATime(ThreadPoolExecutor):
 class _Plan:
     """A run to make: `failure` fails call `at` of the run `from_run`."""
 
-    from_run: Case
+    from_run: Case[object]
     at: int
     failure: Failure
 
-    def differs(self, case: Case) -> str | None:
+    def differs(self, case: Case[object]) -> str | None:
         """Say how `case` strayed from the plan, up to the call it fails."""
         meant = f"the run meant to fail it with {self.failure.label}"
         for at, call in enumerate(self.from_run.calls[: self.at + 1]):
@@ -485,7 +515,7 @@ def _key(call: Call) -> tuple[Boundary, int | None]:
 
 
 @contextmanager
-def _replaced(boundaries: Sequence[Boundary], case: Case) -> Generator[None]:
+def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[None]:
     # What the owner holds itself is put back as it was held, so a
     # staticmethod stays one. A method found through an instance's class is
     # put back by removing the stand-in, so the instance is left as it was
@@ -501,7 +531,7 @@ def _replaced(boundaries: Sequence[Boundary], case: Case) -> Generator[None]:
         yield
 
 
-def _bound_stand_in(boundary: Boundary, case: Case) -> object:
+def _bound_stand_in(boundary: Boundary, case: Case[object]) -> object:
     """The stand-in, bound as the call it replaces is bound."""
     owner, name = boundary.owner, boundary.name
     found = inspect.getattr_static(owner, name) if isinstance(owner, type) else None
@@ -535,16 +565,19 @@ _NOT_OWN = object()
 
 
 def _stand_in(
-    boundary: Boundary, original: Callable[..., object], case: Case
+    boundary: Boundary, original: Callable[..., object], case: Case[object]
 ) -> Callable[..., object]:
     answer = original if boundary.answer is None else boundary.answer
     if inspect.isasyncgenfunction(original):
 
+        @wraps(original)
         def stream(*args: object, **kwargs: object) -> AsyncIterator[object]:
             return _stream(boundary, answer, case, args, kwargs)
 
         return stream
 
+    # Code that reads a call's name or signature finds those of the call.
+    @wraps(original)
     def call(*args: object, **kwargs: object) -> object:
         failure = _record(case, Call(boundary, args, kwargs))
         if failure is None:
@@ -558,6 +591,7 @@ def _stand_in(
     if not inspect.iscoroutinefunction(original):
         return call
 
+    @wraps(original)
     async def call_async(*args: object, **kwargs: object) -> object:
         return await _resolved(call(*args, **kwargs))
 
@@ -578,7 +612,7 @@ async def _then(
 async def _stream(
     boundary: Boundary,
     answer: Callable[..., object],
-    case: Case,
+    case: Case[object],
     args: tuple[object, ...],
     kwargs: dict[str, object],
 ) -> AsyncIterator[object]:
@@ -612,7 +646,7 @@ async def _stream(
             await close()
 
 
-def _record(case: Case, call: Call) -> Failure | None:
+def _record(case: Case[object], call: Call) -> Failure | None:
     """Record a call with the failure it meets, if it is one to fail, and
     give that failure."""
     # Calls made from threads at once still each take their own position.
@@ -626,7 +660,7 @@ _RECORDING = threading.Lock()
 _RUNNING = threading.Lock()
 
 
-def _meets(case: Case, call: Call) -> Failure | None:
+def _meets(case: Case[object], call: Call) -> Failure | None:
     """The failure the next call of `case`, `call`, meets, if any."""
     at = len(case.calls)
     for failed_at, failure in (

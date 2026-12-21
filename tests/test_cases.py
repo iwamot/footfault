@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import itertools
 import threading
 import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from types import ModuleType
+from typing import Literal, assert_type
 
 import pytest
 
@@ -702,6 +704,138 @@ def test_a_case_gives_every_call_that_met_a_failure():
         [(read, (1,), gone), (read, (2,), gone)],
         [(read, (1,), gone), (read, (2,), gone), (note, (), lost)],
     ]
+
+
+def test_a_result_has_the_type_the_target_returns():
+    outside = module(read=lambda: 1)
+    read = Boundary(outside, "read", failures=[])
+
+    def target() -> int:
+        return outside.read()
+
+    async def waited() -> int:
+        return outside.read()
+
+    (plain,) = cases(target, [read])
+    (run_here,) = cases(lambda: asyncio.run(waited()), [read])
+
+    assert assert_type(plain.result, int) == 1
+    assert assert_type(run_here.result, int) == 1
+
+
+Plan = tuple[tuple[int, str], ...]
+
+
+def expected_runs(row: tuple[str, ...], *, second: bool) -> dict[Plan, object]:
+    """What each run of a fixed row of calls gives, by the failures planned.
+
+    Worked out from what is promised alone: each call is failed in each way,
+    a lasting failure goes on to the later calls to its boundary, and a second
+    failure goes to each later call the first does not fail already.
+    """
+
+    def met(plan: Plan, at: int) -> str:
+        for failed_at, way in plan:
+            goes_on = way == "gone" and failed_at < at and row[failed_at] == row[at]
+            if failed_at == at or goes_on:
+                return way
+        return "ok"
+
+    ways = ("once", "gone")
+    ones: list[Plan] = [((at, way),) for at in range(len(row)) for way in ways]
+    twos: list[Plan] = [
+        (*one, (at, way))
+        for one in ones
+        for at in range(one[0][0] + 1, len(row))
+        if met(one, at) == "ok"
+        for way in ways
+    ]
+    plans: list[Plan] = [(), *ones, *(twos if second else [])]
+    return {plan: tuple(met(plan, at) for at in range(len(row))) for plan in plans}
+
+
+@pytest.mark.parametrize("second_failures", [False, True, "all"])
+def test_every_short_row_of_calls_is_failed_in_every_way_promised(
+    second_failures: bool | Literal["all"],
+):
+    outside = module(a=lambda: "ok", b=lambda: "ok")
+    failures = [
+        returns("once", lambda: "once"),
+        returns("gone", lambda: "gone", lasting=True),
+    ]
+    boundaries = [Boundary(outside, name, failures=failures) for name in "ab"]
+
+    for length in range(1, 6):
+        for row in itertools.product("ab", repeat=length):
+            runs = [
+                (
+                    tuple(
+                        (at, failure.label)
+                        for at, failure in (
+                            (case.failed_at, case.failure),
+                            (case.then_at, case.then_failure),
+                        )
+                        if at is not None and failure is not None
+                    ),
+                    case.result,
+                )
+                for case in cases(
+                    lambda row=row: tuple(getattr(outside, name)() for name in row),
+                    boundaries,
+                    second_failures=second_failures,
+                )
+            ]
+
+            # The row is the same whatever fails, so no call is brought about
+            # by a failure, and only "all" fails a second one.
+            expected = expected_runs(row, second=second_failures == "all")
+            assert len(runs) == len(expected), row
+            assert dict(runs) == expected, row
+
+
+class Tools:
+    """Calls of every kind, for code that reads their signatures."""
+
+    def method(self, key: str) -> str:
+        """Read by method."""
+        return key
+
+    async def awaited(self, key: str) -> str:
+        """Read by awaiting."""
+        return key
+
+    async def streamed(self, key: str) -> AsyncIterator[str]:
+        """Read as a stream."""
+        yield key
+
+    @staticmethod
+    def static(key: str, *, limit: int = 1) -> str:
+        """Read without an instance."""
+        return key * limit
+
+    @classmethod
+    def of_class(cls, key: str) -> str:
+        """Read by the class."""
+        return key
+
+
+@pytest.mark.parametrize("held_by", ["class", "instance"])
+def test_a_replaced_call_reads_as_the_call_it_replaces(held_by: str):
+    tools = Tools()
+    names = ["method", "awaited", "streamed", "static", "of_class"]
+    owner = Tools if held_by == "class" else tools
+
+    def described() -> list[tuple[str, str | None, str]]:
+        tools.method("a")
+        calls = [getattr(tools, name) for name in names]
+        return [(c.__name__, c.__doc__, str(inspect.signature(c))) for c in calls]
+
+    unreplaced = described()
+    boundaries = [Boundary(owner, name, failures=[]) for name in names]
+
+    (run,) = cases(described, boundaries)
+
+    assert run.result == unreplaced
 
 
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
