@@ -889,6 +889,49 @@ def test_an_awaited_object_fails_where_it_is_awaited():
     assert [r.result for r in cases(target, [boundary])] == ["real", "refused"]
 
 
+class Parent:
+    def read(self) -> str:
+        return "real"
+
+
+class Child(Parent):
+    pass
+
+
+@pytest.mark.parametrize("nearer", ["instance", "subclass"])
+@pytest.mark.parametrize("nearer_first", [True, False])
+def test_a_call_two_boundaries_can_reach_is_made_once_to_the_nearer(
+    nearer: str, nearer_first: bool
+):
+    child, parent = Child(), Parent()
+    wide = Boundary(Parent, "read", failures=[raises(Refused)])
+    near = Boundary(
+        child if nearer == "instance" else Child, "read", failures=[raises(Refused)]
+    )
+
+    def read(owner: Parent) -> str:
+        try:
+            return owner.read()
+        except Refused:
+            return "refused"
+
+    runs = list(
+        cases(
+            lambda: [read(child), read(parent)],
+            [near, wide] if nearer_first else [wide, near],
+        )
+    )
+
+    assert [call.boundary for call in runs[0].calls] == [near, wide]
+    assert [run.result for run in runs] == [
+        ["real", "real"],
+        ["refused", "real"],
+        ["real", "refused"],
+    ]
+    assert "read" not in vars(child)
+    assert "read" not in vars(Child)
+
+
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
     first = Boundary(outside, "read", failures=[raises(TimeoutError)])
@@ -982,6 +1025,26 @@ def test_a_boundary_that_cannot_be_replaced_leaves_the_others_as_they_were():
         list(cases(lambda: outside.read(), [read, misspelt]))
 
     assert outside.read() == "real"
+
+
+class Fixed:
+    """A client that takes no attribute of its own."""
+
+    __slots__ = ()
+
+    def read(self) -> str:
+        return "fixed"
+
+
+def test_a_boundary_whose_owner_refuses_it_leaves_the_others_as_they_were():
+    outside = module(read=lambda: "real")
+    held = outside.read
+    boundaries = [Boundary(outside, "read"), Boundary(Fixed(), "read")]
+
+    with pytest.raises(AttributeError):
+        next(cases(lambda: outside.read(), boundaries))
+
+    assert outside.read is held
 
 
 def test_a_stream_closes_its_answer_when_it_is_closed_or_fails():

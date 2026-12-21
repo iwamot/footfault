@@ -519,13 +519,22 @@ def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[N
     # staticmethod stays one. A method found through an instance's class is
     # put back by removing the stand-in, so the instance is left as it was
     # rather than holding a bound method of its own.
+    # Every call is looked up before any is replaced: an instance finds its
+    # class's stand-in once that is in place, and one call would be recorded
+    # by both.
+    replacing = [
+        (
+            boundary,
+            _held(boundary.owner, boundary.name),
+            _bound_stand_in(boundary, case),
+        )
+        for boundary in boundaries
+    ]
     # Each boundary is set to be put back as soon as it is replaced, so one
-    # that cannot be replaced, such as a misspelt name, still leaves those
-    # before it as they were.
+    # that cannot be replaced still leaves those before it as they were.
     with ExitStack() as put_back:
-        for boundary in boundaries:
-            held = _held(boundary.owner, boundary.name)
-            setattr(boundary.owner, boundary.name, _bound_stand_in(boundary, case))
+        for boundary, held, stand_in in replacing:
+            setattr(boundary.owner, boundary.name, stand_in)
             put_back.callback(_put_back, boundary, held)
         yield
 
