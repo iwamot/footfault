@@ -868,6 +868,27 @@ def test_a_call_an_instance_gives_by_a_property_is_put_back():
     assert client.read is held
 
 
+class Awaited:
+    """A call that is an object, awaited like a function."""
+
+    async def __call__(self) -> str:
+        return "real"
+
+
+def test_an_awaited_object_fails_where_it_is_awaited():
+    outside = module(read=Awaited())
+    boundary = Boundary(outside, "read", failures=[raises(Refused)])
+
+    async def target() -> str:
+        reading = outside.read()
+        try:
+            return await reading
+        except Refused:
+            return "refused"
+
+    assert [r.result for r in cases(target, [boundary])] == ["real", "refused"]
+
+
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
     first = Boundary(outside, "read", failures=[raises(TimeoutError)])

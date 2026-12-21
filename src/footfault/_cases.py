@@ -586,7 +586,12 @@ def _stand_in(
                 return _then(given, failure, args, kwargs)
         return failure.act(*args, **kwargs)
 
-    if not inspect.iscoroutinefunction(original):
+    # An object whose class makes calling it `async def` fails where it is
+    # awaited, as a function does.
+    if not any(
+        inspect.iscoroutinefunction(called)
+        for called in (original, type(original).__call__)
+    ):
         return call
 
     @wraps(original)
