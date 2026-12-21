@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import itertools
 import threading
 import time
@@ -790,6 +791,51 @@ def test_every_short_row_of_calls_is_failed_in_every_way_promised(
             expected = expected_runs(row, second=second_failures == "all")
             assert len(runs) == len(expected), row
             assert dict(runs) == expected, row
+
+
+class Tools:
+    """Calls of every kind, for code that reads their signatures."""
+
+    def method(self, key: str) -> str:
+        """Read by method."""
+        return key
+
+    async def awaited(self, key: str) -> str:
+        """Read by awaiting."""
+        return key
+
+    async def streamed(self, key: str) -> AsyncIterator[str]:
+        """Read as a stream."""
+        yield key
+
+    @staticmethod
+    def static(key: str, *, limit: int = 1) -> str:
+        """Read without an instance."""
+        return key * limit
+
+    @classmethod
+    def of_class(cls, key: str) -> str:
+        """Read by the class."""
+        return key
+
+
+@pytest.mark.parametrize("held_by", ["class", "instance"])
+def test_a_replaced_call_reads_as_the_call_it_replaces(held_by: str):
+    tools = Tools()
+    names = ["method", "awaited", "streamed", "static", "of_class"]
+    owner = Tools if held_by == "class" else tools
+
+    def described() -> list[tuple[str, str | None, str]]:
+        tools.method("a")
+        calls = [getattr(tools, name) for name in names]
+        return [(c.__name__, c.__doc__, str(inspect.signature(c))) for c in calls]
+
+    unreplaced = described()
+    boundaries = [Boundary(owner, name, failures=[]) for name in names]
+
+    (run,) = cases(described, boundaries)
+
+    assert run.result == unreplaced
 
 
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():

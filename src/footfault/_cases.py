@@ -19,6 +19,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
+from functools import wraps
 from types import MemberDescriptorType
 from typing import Generic, Literal, ParamSpec, TypeVar, cast, overload
 
@@ -569,11 +570,14 @@ def _stand_in(
     answer = original if boundary.answer is None else boundary.answer
     if inspect.isasyncgenfunction(original):
 
+        @wraps(original)
         def stream(*args: object, **kwargs: object) -> AsyncIterator[object]:
             return _stream(boundary, answer, case, args, kwargs)
 
         return stream
 
+    # Code that reads a call's name or signature finds those of the call.
+    @wraps(original)
     def call(*args: object, **kwargs: object) -> object:
         failure = _record(case, Call(boundary, args, kwargs))
         if failure is None:
@@ -587,6 +591,7 @@ def _stand_in(
     if not inspect.iscoroutinefunction(original):
         return call
 
+    @wraps(original)
     async def call_async(*args: object, **kwargs: object) -> object:
         return await _resolved(call(*args, **kwargs))
 
