@@ -325,11 +325,11 @@ def cases(
             " call up: a function imported with `from module import name`"
             " is looked up on the importing module."
         )
-    yield happy
+    yield _shown(happy)
     for position, call in enumerate(happy.calls):
         for failure in call.boundary.failures:
             first = run(Case(position, failure), _Plan(happy, position, failure))
-            yield first
+            yield _shown(first)
             if not second_failures:
                 continue
             after = (
@@ -343,15 +343,23 @@ def cases(
                     # It fails already, as every later call to it does.
                     continue
                 for then_failure in then_boundary.failures:
-                    yield run(
-                        Case(
-                            position,
-                            failure,
-                            then_at=then_at,
-                            then_failure=then_failure,
-                        ),
-                        _Plan(first, then_at, then_failure),
+                    yield _shown(
+                        run(
+                            Case(
+                                position,
+                                failure,
+                                then_at=then_at,
+                                then_failure=then_failure,
+                            ),
+                            _Plan(first, then_at, then_failure),
+                        )
                     )
+
+
+def _shown(case: Case) -> Case:
+    """A copy of `case` to yield, so that what is done to it leaves the runs
+    still to come as they were planned."""
+    return replace(case, calls=list(case.calls))
 
 
 def _brought_about(happy: Case, failed: Case, failed_at: int) -> list[int]:

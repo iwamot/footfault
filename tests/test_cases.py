@@ -562,6 +562,29 @@ def test_a_call_holds_the_arguments_themselves_as_the_code_leaves_them():
     assert run.calls[0].args == ({"status": "done"},)
 
 
+def test_changing_a_case_leaves_the_runs_still_to_come_as_planned():
+    outside = module(read=lambda: "real", note=lambda: "noted")
+    read = Boundary(outside, "read", failures=[raises(Refused)])
+    note = Boundary(outside, "note", failures=[raises(Refused)])
+
+    def target() -> str:
+        try:
+            return outside.read()
+        except Refused:
+            try:
+                return outside.note()
+            except Refused:
+                return "refused"
+
+    planned = []
+    for case in cases(target, [read, note], second_failures=True):
+        planned.append((case.failed_at, case.then_at))
+        case.calls.clear()
+        case.failed_at = None
+
+    assert planned == [(None, None), (0, None), (0, 1)]
+
+
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
     first = Boundary(outside, "read", failures=[raises(TimeoutError)])
