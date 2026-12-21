@@ -328,6 +328,7 @@ def cases(
             boundaries, or none of those that list failures.
         ValueError: Two boundaries name the same call, before anything
             runs.
+        TypeError: `before` gave a coroutine, before the target runs.
         RuntimeError: A run starts while another is going on in the
             process, before it replaces any call.
         Exception: An exception that escapes `target`, with a note naming
@@ -440,7 +441,13 @@ def _run(
             for at in (case.failed_at, case.then_at)
             if at is not None
         }
-    before()
+    prepared = before()
+    if inspect.iscoroutine(prepared):
+        prepared.close()
+        raise TypeError(
+            "`before` gave a coroutine, which nothing runs. Make it a function"
+            " that is not async, or do its work at the start of the target."
+        )
     with _replaced(boundaries, case):
         try:
             result = target()
@@ -519,13 +526,22 @@ def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[N
     # staticmethod stays one. A method found through an instance's class is
     # put back by removing the stand-in, so the instance is left as it was
     # rather than holding a bound method of its own.
+    # Every call is looked up before any is replaced: an instance finds its
+    # class's stand-in once that is in place, and one call would be recorded
+    # by both.
+    replacing = [
+        (
+            boundary,
+            _held(boundary.owner, boundary.name),
+            _bound_stand_in(boundary, case),
+        )
+        for boundary in boundaries
+    ]
     # Each boundary is set to be put back as soon as it is replaced, so one
-    # that cannot be replaced, such as a misspelt name, still leaves those
-    # before it as they were.
+    # that cannot be replaced still leaves those before it as they were.
     with ExitStack() as put_back:
-        for boundary in boundaries:
-            held = _held(boundary.owner, boundary.name)
-            setattr(boundary.owner, boundary.name, _bound_stand_in(boundary, case))
+        for boundary, held, stand_in in replacing:
+            setattr(boundary.owner, boundary.name, stand_in)
             put_back.callback(_put_back, boundary, held)
         yield
 
@@ -533,13 +549,18 @@ def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[N
 def _bound_stand_in(boundary: Boundary, case: Case[object]) -> object:
     """The stand-in, bound as the call it replaces is bound."""
     owner, name = boundary.owner, boundary.name
-    found = inspect.getattr_static(owner, name) if isinstance(owner, type) else None
-    if isinstance(found, staticmethod):
-        return staticmethod(_stand_in(boundary, getattr(owner, name), case))
+    if not isinstance(owner, type):
+        return _stand_in(boundary, getattr(owner, name), case)
+    found = inspect.getattr_static(owner, name)
     if isinstance(found, classmethod):
         # Given the class it is called on, as the method it replaces is.
         return classmethod(_stand_in(boundary, found.__func__, case))
-    return _stand_in(boundary, getattr(owner, name), case)
+    stand_in = _stand_in(boundary, getattr(owner, name), case)
+    # A function takes the instance it is called on, but a call such as a
+    # builtin, a class, or an object that is called does not.
+    if isinstance(found, staticmethod) or not hasattr(type(found), "__get__"):
+        return staticmethod(stand_in)
+    return stand_in
 
 
 def _held(owner: object, name: str) -> object:
