@@ -98,6 +98,7 @@ def raises(
     """
 
     def act(*_: object, **__: object) -> object:
+        __tracebackhide__ = True
         raise make()
 
     return Failure(_named(repr(make()), answered), act, lasting, answered)
@@ -210,6 +211,14 @@ class Case(Generic[_R]):
     _planned: dict[int, tuple[Boundary, int | None]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _boundaries: Sequence[Boundary] = field(
+        default=(), init=False, repr=False, compare=False
+    )
+    # What calling an answer raised as it could not take the arguments, which
+    # the code under test may have caught.
+    _misfits: list[TypeError] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
     # How the code waits for what each call gave, by its position, where the
     # call does nothing until then, in this run and in the one it is planned
     # from.
@@ -235,6 +244,29 @@ class Case(Generic[_R]):
         """Every call that met a failure, in the order made: those this run
         failed first and second, and those a lasting failure went on to."""
         return [call for call in self.calls if call.failure is not None]
+
+    def failed(self, boundary: Boundary | str) -> list[Call]:
+        """
+        The calls to one boundary that met a failure, in the order made.
+
+        Args:
+            boundary (Boundary | str): The boundary, or its name, which finds
+                the calls to every boundary of that name.
+
+        Returns:
+            list[Call]: The calls; empty when none of them failed.
+
+        Raises:
+            ValueError: No boundary given to `cases` is that one, or has that
+                name.
+        """
+        if not any(boundary in (each, each.name) for each in self._boundaries):
+            raise ValueError(f"No boundary given to `cases` is {boundary}.")
+        return [
+            call
+            for call in self.failed_calls
+            if boundary in (call.boundary, call.boundary.name)
+        ]
 
     def __str__(self) -> str:
         if self.failed_at is None or self.failure is None:
@@ -367,7 +399,9 @@ def cases(
             boundaries, or none of those that list failures.
         ValueError: Two boundaries name the same call, or one names
             `object.__new__`, before anything runs.
-        TypeError: `before` gave a coroutine, before the target runs.
+        TypeError: `before` gave a coroutine, before the target runs, or an
+            answer does not take the arguments of a call, whether or not the
+            code under test caught what that raised.
         RuntimeError: A run starts while another is going on in the
             process, before it replaces any call.
         Exception: An exception that escapes `target`, with a note naming
@@ -416,6 +450,7 @@ def _cases(
     real_threads: bool,
     started: list[bool],
 ) -> Generator[Case[object]]:
+    __tracebackhide__ = True
     started.append(True)
     seen: set[tuple[int, str]] = set()
     for boundary in boundaries:
@@ -436,6 +471,7 @@ def _cases(
             )
 
     def run(case: Case[object], plan: _Plan | None = None) -> Case[object]:
+        __tracebackhide__ = True
         # Runs that overlap would replace the same calls and put back each
         # other's stand-ins, so one is refused rather than waited for.
         if not _RUNNING.acquire(blocking=False):
@@ -552,7 +588,9 @@ def _refuse_in_a_loop(coroutine: Coroutine[object, object, object]) -> None:
 def _shown(case: Case[_R]) -> Case[_R]:
     """A copy of `case` to yield, so that what is done to it leaves the runs
     still to come as they were planned."""
-    return replace(case, calls=list(case.calls))
+    shown = replace(case, calls=list(case.calls))
+    shown._boundaries = case._boundaries
+    return shown
 
 
 def _brought_about(
@@ -605,6 +643,8 @@ def _run(
     case: Case[object],
     plan: _Plan | None,
 ) -> Case[object]:
+    __tracebackhide__ = True
+    case._boundaries = boundaries
     if plan is not None:
         case._planned = {
             at: _key(plan.from_run.calls[at])
@@ -635,7 +675,12 @@ def _run(
                         runner.get_loop().set_default_executor(_OneAtATime())
                     result = runner.run(result)
             case.result = result
+            if case._misfits:
+                raise case._misfits[0]
         except (Exception, asyncio.CancelledError, SystemExit) as error:
+            if case._misfits and error is not case._misfits[0]:
+                case._misfits[0].add_note(f"footfault: {case}")
+                raise case._misfits[0] from None
             differs = None if plan is None else plan.differs(case)
             if differs is not None:
                 raise RunsDiffer(differs) from error
@@ -1077,12 +1122,20 @@ def _stand_in(
         signed_as = inspect.getattr_static(held_by, original.__name__, original)
 
     def answer(*args: object, **kwargs: object) -> object:
+        __tracebackhide__ = True
         if boundary.answer is not None:
-            return boundary.answer(*args, **kwargs)
+            try:
+                return boundary.answer(*args, **kwargs)
+            except TypeError as error:
+                if not _takes(boundary.answer, args, kwargs):
+                    error.add_note(_misfit(boundary))
+                    case._misfits.append(error)
+                raise
         # The original has what it is bound to already.
         return original(*args[len(bound_to) :], **kwargs)
 
     def call(*args: object, **kwargs: object) -> object:
+        __tracebackhide__ = True
         args = (*bound_to, *args[unrecorded:])
         at = _record(case, Call(boundary, args, kwargs))
         failure = case.calls[at].failure
@@ -1103,9 +1156,15 @@ def _stand_in(
             return given
         if waits is None:
             return failure.act(*args, **kwargs)
-        return _failing_later(waits, given, lambda: failure.act(*args, **kwargs))
+
+        def act() -> object:
+            __tracebackhide__ = True
+            return failure.act(*args, **kwargs)
+
+        return _failing_later(waits, given, act)
 
     async def call_async(*args: object, **kwargs: object) -> object:
+        __tracebackhide__ = True
         args = (*bound_to, *args[unrecorded:])
         failure = case.calls[_record(case, Call(boundary, args, kwargs))].failure
         if failure is None or failure.answered:
@@ -1120,6 +1179,7 @@ def _stand_in(
         async def stream(
             *args: object, **kwargs: object
         ) -> AsyncGenerator[object, object]:
+            __tracebackhide__ = True
             args = (*bound, *args[skipped:])
             # The stream ends here, whether taken to its end, closed early, or
             # failed, and the answer ends with it, as the real stream would:
@@ -1164,6 +1224,7 @@ def _stand_in(
         def iterate(
             *args: object, **kwargs: object
         ) -> Generator[object, object, object]:
+            __tracebackhide__ = True
             args = (*bound, *args[skipped:])
             with ExitStack() as closing:
                 answered = give(*args, **kwargs)
@@ -1238,6 +1299,34 @@ def _stand_in(
     for name in _methods(original):
         setattr(stand_in, name, getattr(original, name))
     return stand_in
+
+
+def _takes(
+    call: Callable[..., object], args: tuple[object, ...], kwargs: dict[str, object]
+) -> bool:
+    """Whether `call` can be called with the arguments, as far as it says."""
+    try:
+        signature = inspect.signature(call)
+    except (TypeError, ValueError):
+        return True
+    try:
+        signature.bind(*args, **kwargs)
+    except TypeError:
+        return False
+    return True
+
+
+def _misfit(boundary: Boundary) -> str:
+    said = (
+        f"footfault: the answer of {boundary} does not take the arguments the call"
+        " was made with."
+    )
+    if isinstance(boundary.owner, type):
+        said += (
+            " With a class as the owner, they start with the instance, or the"
+            " class for a class method."
+        )
+    return said
 
 
 def _says(kind: Callable[[object], bool], call: object) -> bool:
@@ -1362,6 +1451,7 @@ def _failing_later(waits: _Wait, given: object, act: Callable[[], object]) -> ob
 
 async def _then(given: Awaitable[object] | None, act: Callable[[], object]) -> object:
     """Wait for the answer to be given, if any, then fail in its place."""
+    __tracebackhide__ = True
     if given is not None:
         await given
     return await _resolved(act())
@@ -1381,6 +1471,7 @@ class _Entered:
         self._within = ExitStack[bool | None]()
 
     def __enter__(self) -> object:
+        __tracebackhide__ = True
         if self._given is not None:
             with self._given:
                 pass
@@ -1411,6 +1502,7 @@ class _EnteredAsync:
         self._within = AsyncExitStack[bool | None]()
 
     async def __aenter__(self) -> object:
+        __tracebackhide__ = True
         if self._given is not None:
             async with self._given:
                 pass
@@ -1442,6 +1534,7 @@ class _Either(_EnteredAsync, Coroutine[object, object, object]):
         self._failing = failing
 
     async def __aenter__(self) -> object:
+        __tracebackhide__ = True
         self.close()
         return await super().__aenter__()
 
@@ -1531,4 +1624,5 @@ def _meets(case: Case[object], call: Call) -> Failure | None:
 
 
 async def _resolved(value: object) -> object:
+    __tracebackhide__ = True
     return await value if inspect.isawaitable(value) else value
