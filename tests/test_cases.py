@@ -6,9 +6,11 @@ import asyncio
 import functools
 import inspect
 import itertools
+import linecache
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+import warnings
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import replace
 from types import ModuleType
 from typing import Literal, assert_type, cast
@@ -493,6 +495,71 @@ def test_a_name_the_owner_lacks_names_the_boundary(name: str, note: str):
         next(cases(lambda: Hiding().read(), [Boundary(Hiding, name)]))
 
     assert caught.value.__notes__ == [note]
+
+
+def test_cases_that_are_never_taken_warn_where_they_were_made():
+    outside = module(read=lambda: "real")
+    boundaries = [Boundary(outside, "read", failures=[raises(OSError)])]
+
+    with pytest.warns(RuntimeWarning, match="never taken, so nothing ran") as caught:
+        cases(outside.read, boundaries)
+
+    (warning,) = caught
+    assert warning.filename == __file__
+    assert linecache.getline(__file__, warning.lineno).strip() == (
+        "cases(outside.read, boundaries)"
+    )
+
+
+@pytest.mark.filterwarnings("error")
+def test_cases_that_are_left_after_the_first_do_not_warn():
+    outside = module(read=lambda: "real")
+    runs = cases(lambda: outside.read(), [Boundary(outside, "read")])
+
+    with warnings.catch_warnings(record=True) as caught:
+        assert next(runs).result == "real"
+        del runs
+
+    assert caught == []
+
+
+def test_a_target_that_gives_a_generator_is_told_to_take_its_items():
+    outside = module(read=lambda: "real")
+    boundary = Boundary(outside, "read", failures=[raises(OSError)])
+
+    def lines() -> Iterator[str]:
+        yield outside.read()
+
+    async def lines_async() -> AsyncIterator[str]:
+        yield outside.read()
+
+    said = [
+        "The run with no call failing called none of outside.read. The target"
+        " gave a generator, which runs nothing until its items are taken: take"
+        f" them in the target, as `{taking}` does."
+        for taking in ("list(...)", "[... async for ...]")
+    ]
+    for target, expected in zip((lines, lines_async), said, strict=True):
+        with pytest.raises(NoBoundaryCalled) as caught:
+            next(cases(target, [boundary]))
+        assert str(caught.value) == expected
+
+
+def test_an_owner_given_as_text_is_told_to_be_the_object():
+    with pytest.raises(AttributeError) as caught:
+        next(cases(lambda: None, [Boundary("subprocess", "run")]))
+
+    assert caught.value.__notes__ == [
+        (
+            "footfault: looking up str.run. Its owner is given as text: give the"
+            " object itself, such as the module `subprocess`."
+        )
+    ]
+
+
+def test_no_boundary_at_all_leaves_nothing_to_fail():
+    with pytest.raises(NoBoundaryCalled, match=r"^No boundary is given, so there is"):
+        next(cases(lambda: None, []))
 
 
 def test_what_before_raises_names_the_run_it_was_to_start():
