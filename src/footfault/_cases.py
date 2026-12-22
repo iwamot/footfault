@@ -6,6 +6,8 @@ import asyncio
 import inspect
 import itertools
 import threading
+import warnings
+import weakref
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -370,8 +372,51 @@ def cases(
             process, before it replaces any call.
         Exception: An exception that escapes `target`, with a note naming
             the case it escaped from.
-    """
 
+    Warns:
+        RuntimeWarning: The cases are dropped with none of them taken, so
+            nothing ran, as when a test calls `cases` without looping over
+            what it gives.
+    """
+    started: list[bool] = []
+    runs = _cases(target, boundaries, before, second_failures, real_threads, started)
+    weakref.finalize(runs, _warn_unless, started, *_called_from()).atexit = False
+    return runs
+
+
+def _called_from() -> tuple[str, int]:
+    """The file and line `cases` is called from. A frame kept by `cases` itself
+    would keep the runs from going as soon as they are dropped."""
+    frame = inspect.currentframe()
+    for _ in range(2):
+        frame = frame and frame.f_back
+    return (
+        ("<unknown>", 0)
+        if frame is None
+        else (frame.f_code.co_filename, frame.f_lineno)
+    )
+
+
+def _warn_unless(started: list[bool], filename: str, line: int) -> None:
+    if not started:
+        warnings.warn_explicit(
+            "The cases of `cases` were never taken, so nothing ran: loop over"
+            " them, as `for case in cases(...)` does.",
+            RuntimeWarning,
+            filename,
+            line,
+        )
+
+
+def _cases(
+    target: Callable[[], object],
+    boundaries: Sequence[Boundary],
+    before: Callable[[], object],
+    second_failures: bool | Literal["all"],
+    real_threads: bool,
+    started: list[bool],
+) -> Generator[Case[object]]:
+    started.append(True)
     seen: set[tuple[int, str]] = set()
     for boundary in boundaries:
         # The later of two would replace the earlier, which no run would
@@ -410,11 +455,13 @@ def cases(
     looked_for = failing or list(boundaries)
     called = {call.boundary for call in happy.calls}
     if not called & set(looked_for):
+        if not boundaries:
+            raise NoBoundaryCalled("No boundary is given, so there is no call to fail.")
         missed = looked_for if happy.calls else boundaries
         names = ", ".join(str(boundary) for boundary in missed)
         raise NoBoundaryCalled(
             f"The run with no call failing called none of {names}."
-            + _why_missed(target, missed)
+            + _why_missed(target, missed, happy.result)
         )
     yield _shown(happy)
     for position, call in enumerate(happy.calls):
@@ -447,9 +494,17 @@ def cases(
                     )
 
 
-def _why_missed(target: Callable[[], object], missed: Sequence[Boundary]) -> str:
+def _why_missed(
+    target: Callable[[], object], missed: Sequence[Boundary], result: object
+) -> str:
     """What to change, for the likely reasons the run did not call any of
     `missed`."""
+    if inspect.isgenerator(result) or inspect.isasyncgen(result):
+        taking = "list(...)" if inspect.isgenerator(result) else "[... async for ...]"
+        return (
+            " The target gave a generator, which runs nothing until its items"
+            f" are taken: take them in the target, as `{taking}` does."
+        )
     for boundary in missed:
         held = inspect.getattr_static(boundary.owner, boundary.name, None)
         if _function_of(target) is _function_of(held):
@@ -645,9 +700,14 @@ def _key(call: Call) -> tuple[Boundary, int | None]:
     return (call.boundary, call.step)
 
 
-def _mangled(boundary: Boundary) -> str:
+def _misnamed(boundary: Boundary) -> str:
     name = boundary.name
     owner = boundary.owner
+    if isinstance(owner, str):
+        return (
+            ". Its owner is given as text: give the object itself, such as the"
+            f" module `{owner}`."
+        )
     if not name.startswith("__") or name.endswith("__"):
         return ""
     kind = owner if isinstance(owner, type) else type(owner)
@@ -677,7 +737,9 @@ def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[N
             try:
                 stand_in = _replacement(boundary, place, case, made)
             except AttributeError as error:
-                error.add_note(f"footfault: looking up {boundary}" + _mangled(boundary))
+                error.add_note(
+                    f"footfault: looking up {boundary}" + _misnamed(boundary)
+                )
                 raise
             replacing.append((place, stand_in))
         for place, stand_in in replacing:
