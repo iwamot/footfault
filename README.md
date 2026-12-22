@@ -146,6 +146,16 @@ for case in cases(reply, boundaries, second_failures=True):
 
 Such a case also holds the second call it failed (`then_at`, `then_failure`, `then_call`), and its `str` names both, such as `call #2 to subprocess.run failing with exit 1, then call #3 to subprocess.run failing with exit 1`.
 
+### Calls that work later
+
+Some calls do nothing until the code uses what they give, and they fail there rather than as they are called:
+
+- **A generator function**, async or not, is a stream: each item taken from it counts as a call that can fail, as does the step that finds the stream has ended. Its answer gives an iterable, or for an async one an async iterable. A step that fails takes its item from the answer first, as a stream whose item is lost on the way does, so `answered` makes no difference there. When the stream is closed, or a failure raises from it, the answer is closed too, so an answer can check that the code under test closes what it opens.
+- **A function under `contextlib.contextmanager` or `asynccontextmanager`**, such as httpx's `stream`, fails as the code enters what it gives. With `answered=True`, what it gives is entered and left first. When `returns` builds something that can be entered, the code gets what entering that gives, and otherwise what `returns` builds.
+- **A function that gives a coroutine**, such as an `async def` under a plain decorator, fails where the coroutine is awaited.
+
+footfault learns what a function gives from the run the failure is planned from. An object of a library's own class that waits to be entered looks like any other, so its call fails as it is made: name a call it makes, such as the client's `send`, to fail it later.
+
 ### Async code
 
 A boundary that is an `async def` gets a stand-in that is one too, and its answer may be a plain value or an awaitable. A target that returns a coroutine is run on a new event loop, so `cases` is called from a test that is not itself async. The loop is asyncio's: to run the target on another, such as trio's, start it in the target, as `lambda: trio.run(reply)` does.
@@ -159,9 +169,6 @@ for case in cases(reply, boundaries):
     assert not client.open_streams, case
 ```
 
-A function that is not itself async but gives a coroutine, as one under a plain decorator does, fails where the coroutine is awaited, and one that gives an async generator fails as the stream below does. footfault learns which it gives from the run the failure is planned from.
-
-A boundary that is an async generator function is a stream: its answer gives an async iterable, and each item taken from it counts as a call that can fail, as does the step that finds the stream has ended. A step that fails takes its item from the answer first, as a stream whose item is lost on the way does, so `answered` makes no difference there. When the stream is closed, or a failure raises from it, the answer is closed too, so an answer can check that the code under test closes what it opens.
 
 ### Where boundaries can live
 
