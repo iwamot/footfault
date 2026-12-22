@@ -13,6 +13,7 @@ from collections.abc import (
     Callable,
     Coroutine,
     Generator,
+    Hashable,
     Iterator,
     Mapping,
     Sequence,
@@ -29,13 +30,14 @@ from types import (
     GetSetDescriptorType,
     MethodDescriptorType,
     MethodType,
+    MethodWrapperType,
     ModuleType,
     WrapperDescriptorType,
 )
 from typing import Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 _R = TypeVar("_R")
-_K = TypeVar("_K")
+_K = TypeVar("_K", bound=Hashable)
 
 
 @dataclass(frozen=True)
@@ -425,6 +427,19 @@ def cases(
                     )
 
 
+def _refuse_in_a_loop(coroutine: Coroutine[object, object, object]) -> None:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    coroutine.close()
+    raise RuntimeError(
+        "The target gave a coroutine while an event loop is running, and"
+        " `cases` runs it on a loop of its own. Call `cases` from a test that"
+        " is not async."
+    )
+
+
 def _shown(case: Case[_R]) -> Case[_R]:
     """A copy of `case` to yield, so that what is done to it leaves the runs
     still to come as they were planned."""
@@ -447,23 +462,30 @@ def _left_over(expected: Sequence[_K], after: Sequence[_K]) -> list[int]:
     left, right = len(expected), len(after)
     while left and right and expected[left - 1] == after[right - 1]:
         left, right = left - 1, right - 1
+    # Only calls that both made can be matched, so the others are left out of
+    # the matching, which then takes time for the rest only.
+    shared = set(expected[:left]) & set(after[:right])
+    expected = [call for call in expected[:left] if call in shared]
+    kept = [at for at in range(right) if after[at] in shared]
+    over = set(range(right)) - set(kept)
     # How many can be matched of the first of each.
-    most = [[0] * (right + 1)]
-    for one in expected[:left]:
+    most = [[0] * (len(kept) + 1)]
+    for one in expected:
         above, row = most[-1], [0]
-        for at, other in enumerate(after[:right]):
-            row.append(above[at] + 1 if one == other else max(above[at + 1], row[at]))
+        for at, other in enumerate(kept):
+            matched = one == after[other]
+            row.append(above[at] + 1 if matched else max(above[at + 1], row[at]))
         most.append(row)
-    over: list[int] = []
+    left, right = len(expected), len(kept)
     while right:
-        if left and expected[left - 1] == after[right - 1]:
+        if left and expected[left - 1] == after[kept[right - 1]]:
             left, right = left - 1, right - 1
         elif left and most[left - 1][right] == most[left][right]:
             left -= 1
         else:
             right -= 1
-            over.append(right)
-    return over[::-1]
+            over.add(kept[right])
+    return sorted(over)
 
 
 def _run(
@@ -491,6 +513,7 @@ def _run(
         try:
             result = target()
             if inspect.iscoroutine(result):
+                _refuse_in_a_loop(result)
                 with asyncio.Runner() as runner:
                     if not real_threads:
                         runner.get_loop().set_default_executor(_OneAtATime())
@@ -620,10 +643,16 @@ class _Place:
         self._filled = True
         try:
             setattr(self._owner, self._name, stand_in)
-        except BaseException:
+        except BaseException as error:
             # An owner can refuse what it has been set to already.
             self._filled = self._look() is stand_in
             self._passed_on = not self._filled and self._gives() is stand_in
+            if not (self._filled or self._passed_on or self._of_class):
+                error.add_note(
+                    f"footfault: {type(self._owner).__name__} instances do not"
+                    f" take a stand-in for {self._name}. Name the class as the"
+                    " owner instead."
+                )
             raise
         # A proxy sets it on what it stands for, and some owners keep what
         # they are set to as an item.
@@ -750,22 +779,28 @@ class _Bound:
         ):
             return MethodType(self._standing_for(given.__func__), given.__self__)
         if isinstance(held, ClassMethodDescriptorType):
-            return MethodType(self._standing_for(held), owner)
+            return MethodType(self._standing_for(held, named_as=given), owner)
         # A builtin, a class, or an object that is called is bound to nothing,
         # as a static method is.
         if instance is None or bind is None or isinstance(held, staticmethod):
             return self._standing_for(given)
         if isinstance(held, MethodDescriptorType | WrapperDescriptorType):
-            return MethodType(self._standing_for(held), instance)
+            return MethodType(self._standing_for(held, named_as=given), instance)
         return self._standing_for(given, instance)
 
     def _standing_for(
-        self, original: object, *bound_to: object
+        self, original: object, *bound_to: object, named_as: object = None
     ) -> Callable[..., object]:
-        key = (id(original), *map(id, bound_to))
+        # A call written in C is named after the class it is got from.
+        named_by = getattr(named_as, "__self__", None)
+        key = (id(original), *map(id, bound_to), id(named_by))
         if key not in self._stand_ins:
             stand_in = _stand_in(
-                self._boundary, _call(original), self._case, bound_to=bound_to
+                self._boundary,
+                _call(original),
+                self._case,
+                bound_to=bound_to,
+                named_as=named_as,
             )
             # Kept with what it stands for, so that neither id is another's.
             self._stand_ins[key] = (original, stand_in)
@@ -839,9 +874,10 @@ def _own_text(thing: object, name: str) -> str | None:
 def _is_method(call: object) -> bool:
     """Whether `call` is bound to an instance or a class."""
     # By its type, since a mock can say that it is of another class.
-    if type(call) is BuiltinMethodType:
+    if type(call) in (BuiltinMethodType, MethodWrapperType):
         # A function written in C is bound to its module, or to nothing.
-        return not isinstance(call.__self__, ModuleType | None)
+        bound = cast("BuiltinMethodType", call).__self__
+        return not isinstance(bound, ModuleType | None)
     return type(call) is MethodType
 
 
@@ -859,6 +895,7 @@ def _stand_in(
     *,
     bound_to: tuple[object, ...] = (),
     unrecorded: int = 0,
+    named_as: object = None,
 ) -> Callable[..., object]:
     """
     A function to call in place of `original`.
@@ -867,11 +904,14 @@ def _stand_in(
     first `unrecorded` of those are not; `original` gets neither.
     """
     reads_as: object = original
+    signed_as = original
     if unrecorded and isinstance(original, MethodType):
-        reads_as = original.__func__
-    elif unrecorded and isinstance(original, BuiltinMethodType):
-        held_by = type(original.__self__)
-        reads_as = inspect.getattr_static(held_by, original.__name__, original)
+        reads_as = signed_as = original.__func__
+    elif unrecorded and isinstance(original, BuiltinMethodType | MethodWrapperType):
+        # What a class holds, which takes what it is bound to as well.
+        bound = original.__self__
+        held_by = bound if isinstance(bound, type) else type(bound)
+        signed_as = inspect.getattr_static(held_by, original.__name__, original)
 
     def answer(*args: object, **kwargs: object) -> object:
         if boundary.answer is not None:
@@ -924,15 +964,25 @@ def _stand_in(
                 if ended:
                     return
 
-    # An object whose class makes calling it `async def` is called as a
-    # function that is one, and so for a stream.
+    # An object whose class makes calling it `async def` is not one itself,
+    # so neither is its stand-in, which gives what calling the object would.
+    def awaited_later(*args: object, **kwargs: object) -> object:
+        return call_async(*args, **kwargs)
+
+    def streamed_later(*args: object, **kwargs: object) -> object:
+        return stream(*args, **kwargs)
+
     if _says(inspect.isasyncgenfunction, original):
         stand_in: Callable[..., object] = stream
+    elif inspect.isasyncgenfunction(type(original).__call__):
+        stand_in = streamed_later
     elif _says(inspect.iscoroutinefunction, original):
         stand_in = call_async
+    elif inspect.iscoroutinefunction(type(original).__call__):
+        stand_in = awaited_later
     else:
         stand_in = call
-    _read_as(stand_in, reads_as)
+    _read_as(stand_in, reads_as if named_as is None else named_as, signed_as)
     # An object that is called can have methods of its own, such as the
     # `cache_clear` of a cached function, that code calls on the stand-in.
     for name in _methods(original):
@@ -944,23 +994,27 @@ def _says(kind: Callable[[object], bool], call: object) -> bool:
     # Asking reads attributes that calling does not, which an object that
     # makes up its attributes can fail to give.
     with suppress(*_NOT_THERE):
-        if kind(call):
-            return True
-    return kind(type(call).__call__)
+        return kind(call)
+    return False
 
 
-def _read_as(stand_in: Callable[..., object], call: object) -> None:
+def _read_as(stand_in: Callable[..., object], call: object, signed_as: object) -> None:
     """Have code that reads the name or signature of a stand-in find those
-    of the call. Unlike `functools.wraps`, this runs no code of the call."""
+    of the call, and the signature of `signed_as`. Unlike `functools.wraps`,
+    this gives up what the call cannot give, or gives that is no name."""
     stand_in.__annotations__ = {}
     vars(stand_in).update(_own(call))
     for name in WRAPPER_ASSIGNMENTS:
-        if type(call) in _WRITTEN_AS_ONE:
-            with suppress(AttributeError):
-                setattr(stand_in, name, getattr(call, name))
-        elif (text := _own_text(call, name)) is not None:
-            setattr(stand_in, name, text)
-    vars(stand_in)["__wrapped__"] = call
+        try:
+            given = getattr(call, name)
+        except _NOT_THERE:
+            continue
+        if type(call) in _WRITTEN_AS_ONE or isinstance(given, str):
+            setattr(stand_in, name, given)
+    if type(call) is BuiltinFunctionType:
+        # Bound to its module, or to nothing, which binds no stand-in.
+        vars(stand_in)["__self__"] = call.__self__
+    vars(stand_in)["__wrapped__"] = signed_as
 
 
 def _methods(call: object) -> Iterator[str]:

@@ -8,9 +8,11 @@ the code under test has to get what it gets without footfault.
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import functools
 import inspect
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Coroutine, Mapping
 from types import FunctionType, MethodType, ModuleType, SimpleNamespace
 
 import pytest
@@ -230,9 +232,12 @@ def test_an_owner_is_left_as_it_was_however_the_runs_end(name: str, missing: str
 
     try:
         list(cases(target, boundaries))
-    except (AttributeError, Refused):
+    except (AttributeError, Refused) as error:
         assert given == []
         assert missing or "then raises" in name
+        # It did take the stand-in, so naming the class would change nothing.
+        notes = getattr(error, "__notes__", [])
+        assert not any("Name the class" in note for note in notes)
     else:
         fresh: Callable[[], object] = getattr(OWNERS[name]()[0], boundary.name)
         assert given == [fresh(), "refused"]
@@ -475,3 +480,63 @@ def test_a_property_of_an_instance_is_read_once_before_the_code_runs():
     (run,) = cases(target, [Boundary(counted, "read")])
 
     assert run.result == 1
+
+
+@dataclasses.dataclass(frozen=True)
+class Frozen:
+    def read(self) -> str:
+        return "real"
+
+
+def test_an_instance_that_refuses_the_stand_in_says_to_name_its_class():
+    frozen = Frozen()
+
+    with pytest.raises(dataclasses.FrozenInstanceError) as refused:
+        next(cases(frozen.read, [Boundary(frozen, "read")]))
+
+    assert refused.value.__notes__ == [
+        (
+            "footfault: Frozen instances do not take a stand-in for read. Name"
+            " the class as the owner instead."
+        )
+    ]
+    by_class = cases(lambda: frozen.read(), [Boundary(Frozen, "read")])
+    assert [case.result for case in by_class] == ["real"]
+
+
+def test_a_coroutine_from_a_target_run_in_an_event_loop_is_refused():
+    outside = SimpleNamespace(read=real)
+    given: list[Coroutine[object, object, object]] = []
+
+    async def read() -> object:
+        return outside.read()
+
+    def target() -> Coroutine[object, object, object]:
+        given.append(read())
+        return given[-1]
+
+    async def test() -> None:
+        with pytest.raises(RuntimeError, match="test that is not async"):
+            next(cases(target, [Boundary(outside, "read")]))
+
+    asyncio.run(test())
+
+    # Closed, rather than left to be warned about as never awaited.
+    assert [inspect.getcoroutinestate(made) for made in given] == ["CORO_CLOSED"]
+
+
+class RefusesAll(type):
+    def __setattr__(cls, name: str, value: object) -> None:
+        raise AttributeError(f"{name} is fixed")
+
+
+class Fixed(metaclass=RefusesAll):
+    def read(self) -> str:
+        return "real"
+
+
+def test_a_class_that_refuses_the_stand_in_is_not_told_to_name_itself():
+    with pytest.raises(AttributeError, match="read is fixed") as refused:
+        next(cases(lambda: Fixed().read(), [Boundary(Fixed, "read")]))
+
+    assert not hasattr(refused.value, "__notes__")
