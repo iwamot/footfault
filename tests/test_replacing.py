@@ -218,6 +218,62 @@ def test_a_replaced_call_differs_from_the_real_one_only_where_it_fails(
     assert target() == real
 
 
+# Read by name, as code that is given any call reads it.
+READS = ("__name__", "__qualname__", "__module__", "__doc__", "__self__")
+
+
+def reading(call: Callable[..., object], reached: object) -> list[object]:
+    """What code that reads a call, rather than calls it, finds. A stand-in is
+    a function, so it has a name where some calls have none."""
+    read: list[object] = []
+    for look in (
+        *(functools.partial(getattr, call, name) for name in READS),
+        lambda: str(inspect.signature(call)),
+        lambda: inspect.iscoroutinefunction(call),
+    ):
+        try:
+            given = look()
+            read.append("what it is reached from" if given is reached else given)
+        except (AttributeError, TypeError, ValueError) as error:
+            read.append(type(error))
+    return read
+
+
+@pytest.mark.parametrize(
+    ("owner", "name", "reached", "args"),
+    [
+        *CALLS,
+        *(
+            (reached, name, reached, args)
+            for _, name, reached, args in CALLS
+            if not isinstance(reached, type)
+        ),
+    ],
+    ids=str,
+)
+def test_a_replaced_call_reads_as_the_real_one(
+    owner: object, name: str, reached: object, args: tuple[object, ...]
+):
+    def target() -> list[object]:
+        read = reading(getattr(reached, name), reached)
+        asyncio.run(outcome(getattr(reached, name), args))
+        return read
+
+    real = target()
+
+    (happy,) = cases(target, [Boundary(owner, name)])
+
+    assert [
+        seen if isinstance(expected, type) else expected
+        for seen, expected in zip(happy.result, real, strict=True)
+    ] == happy.result
+    assert all(
+        seen == expected
+        for seen, expected in zip(happy.result, real, strict=True)
+        if not isinstance(expected, type)
+    )
+
+
 BASE, DERIVED = Base(), Derived()
 
 
