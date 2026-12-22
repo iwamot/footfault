@@ -514,13 +514,19 @@ class Streams:
         yield "b"
 
 
+@pytest.mark.parametrize("wrapped", [0, 1, 2])
 @pytest.mark.parametrize("held_by", ["class", "module"])
-def test_each_step_of_a_stream_an_object_gives_fails_on_its_own(held_by: str):
+def test_each_step_of_a_stream_an_object_gives_fails_on_its_own(
+    held_by: str, wrapped: int
+):
     name = "events"
     owner: object = (
         type("Holder", (), {}) if held_by == "class" else ModuleType("outside")
     )
-    setattr(owner, name, Streams())
+    events: Callable[[], object] = Streams()
+    for _ in range(wrapped):
+        events = functools.partial(events)
+    setattr(owner, name, staticmethod(events) if held_by == "class" else events)
 
     async def target() -> list[str]:
         read: list[str] = []

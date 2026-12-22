@@ -21,7 +21,7 @@ from collections.abc import (
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
-from functools import WRAPPER_ASSIGNMENTS, cached_property
+from functools import WRAPPER_ASSIGNMENTS, cached_property, partial
 from types import (
     BuiltinFunctionType,
     BuiltinMethodType,
@@ -38,6 +38,8 @@ from typing import Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overloa
 
 _R = TypeVar("_R")
 _K = TypeVar("_K", bound=Hashable)
+# Py_TPFLAGS_IMMUTABLETYPE: a type whose attributes cannot be set.
+_IMMUTABLE_TYPE = 1 << 8
 
 
 @dataclass(frozen=True)
@@ -392,9 +394,7 @@ def cases(
         names = ", ".join(str(boundary) for boundary in missed)
         raise NoBoundaryCalled(
             f"The run with no call failing called none of {names}."
-            " Name each boundary's owner as the code under test looks the"
-            " call up: a function imported with `from module import name`"
-            " is looked up on the importing module."
+            + _why_missed(target, missed)
         )
     yield _shown(happy)
     for position, call in enumerate(happy.calls):
@@ -425,6 +425,40 @@ def cases(
                             _Plan(first, then_at, then_failure),
                         )
                     )
+
+
+def _why_missed(target: Callable[[], object], missed: Sequence[Boundary]) -> str:
+    """What to change, for the likely reasons the run did not call any of
+    `missed`."""
+    for boundary in missed:
+        held = inspect.getattr_static(boundary.owner, boundary.name, None)
+        if _function_of(target) is _function_of(held):
+            return (
+                f" The target is {boundary} itself, got before the run"
+                " replaced it: have the target look it up as it runs, as"
+                f" `lambda: owner.{boundary.name}()` does."
+            )
+        name = boundary.name
+        if (
+            name.startswith("__")
+            and name.endswith("__")
+            and not isinstance(boundary.owner, type | ModuleType)
+        ):
+            return (
+                f" Python looks `{name}` up on the class of an object it"
+                f" calls it for, so name `{type(boundary.owner).__name__}` as"
+                " the owner."
+            )
+    return (
+        " Name each boundary's owner as the code under test looks the call"
+        " up: a function imported with `from module import name` is looked up"
+        " on the importing module."
+    )
+
+
+def _function_of(call: object) -> object:
+    """The function under a method, a class method or a static method."""
+    return getattr(call, "__func__", call)
 
 
 def _refuse_in_a_loop(coroutine: Coroutine[object, object, object]) -> None:
@@ -502,7 +536,13 @@ def _run(
             for at in (case.failed_at, case.then_at)
             if at is not None
         }
-    prepared = before()
+    try:
+        prepared = before()
+    except Exception as error:
+        # The run has made no calls yet: it is named by those it is to fail.
+        named = case if plan is None else replace(case, calls=plan.from_run.calls)
+        error.add_note(f"footfault: in `before`, ahead of the run with {named}")
+        raise
     if inspect.iscoroutine(prepared):
         prepared.close()
         raise TypeError(
@@ -565,7 +605,9 @@ class _Plan:
             if at == len(case.calls):
                 said = f"{meant} ended after {at} calls"
             elif _key(case.calls[at]) != _key(call):
-                said = f"to {case.calls[at]} in {meant}"
+                made = case.calls[at]
+                other = " another boundary named" if str(made) == str(call) else ""
+                said = f"to{other} {made} in {meant}"
             else:
                 continue
             return (
@@ -580,6 +622,18 @@ class _Plan:
 
 def _key(call: Call) -> tuple[Boundary, int | None]:
     return (call.boundary, call.step)
+
+
+def _mangled(boundary: Boundary) -> str:
+    name = boundary.name
+    owner = boundary.owner
+    if not name.startswith("__") or name.endswith("__"):
+        return ""
+    kind = owner if isinstance(owner, type) else type(owner)
+    return (
+        f". A name that starts with two underscores is kept as"
+        f" `_{kind.__name__.lstrip('_')}{name}`, so name that."
+    )
 
 
 @contextmanager
@@ -599,7 +653,12 @@ def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[N
         for boundary in boundaries:
             place = _Place(boundary.owner, boundary.name)
             put_back.callback(place.put_back)
-            replacing.append((place, _replacement(boundary, place, case, made)))
+            try:
+                stand_in = _replacement(boundary, place, case, made)
+            except AttributeError as error:
+                error.add_note(f"footfault: looking up {boundary}" + _mangled(boundary))
+                raise
+            replacing.append((place, stand_in))
         for place, stand_in in replacing:
             place.fill(stand_in)
         yield
@@ -647,16 +706,32 @@ class _Place:
             # An owner can refuse what it has been set to already.
             self._filled = self._look() is stand_in
             self._passed_on = not self._filled and self._gives() is stand_in
-            if not (self._filled or self._passed_on or self._of_class):
-                error.add_note(
-                    f"footfault: {type(self._owner).__name__} instances do not"
-                    f" take a stand-in for {self._name}. Name the class as the"
-                    " owner instead."
-                )
+            if not (self._filled or self._passed_on):
+                note = self._refused()
+                if note:
+                    error.add_note(note)
             raise
         # A proxy sets it on what it stands for, and some owners keep what
         # they are set to as an item.
         self._passed_on = not self._is_data and self._look() is not stand_in
+
+    def _refused(self) -> str:
+        """What to name instead, for an owner that refused the stand-in."""
+        kind = cast("type", self._owner) if self._of_class else type(self._owner)
+        if kind.__flags__ & _IMMUTABLE_TYPE:
+            return (
+                f"footfault: Python lets no one change {kind.__qualname__}, so"
+                f" {self._name} cannot be replaced on it or its instances."
+                " Have the code under test use a subclass made for the test and"
+                " name that as the owner, or replace a call the code reaches it"
+                " through, such as what makes it."
+            )
+        if self._of_class:
+            return ""
+        return (
+            f"footfault: {kind.__name__} instances do not take a stand-in for"
+            f" {self._name}. Name the class as the owner instead."
+        )
 
     def _gives(self) -> object:
         try:
@@ -690,8 +765,13 @@ class _Place:
 
 
 def _is_same_call(one: object, other: object) -> bool:
-    if isinstance(one, MethodType) and isinstance(other, MethodType):
+    """Whether `one` and `other` are the same call, without asking either:
+    a method is got anew each time, bound to the same object."""
+    if type(one) is MethodType and type(other) is MethodType:
         return one.__self__ is other.__self__ and one.__func__ is other.__func__
+    if type(one) is type(other) and type(one) in (BuiltinMethodType, MethodWrapperType):
+        method, same = cast("BuiltinMethodType", one), cast("BuiltinMethodType", other)
+        return method.__self__ is same.__self__ and method.__name__ == same.__name__
     return one is other
 
 
@@ -972,13 +1052,18 @@ def _stand_in(
     def streamed_later(*args: object, **kwargs: object) -> object:
         return stream(*args, **kwargs)
 
+    # What a partial calls is what it gives, so it is looked at instead.
+    called = original
+    while type(called) is partial:
+        called = called.func
+    calling = type(called).__call__
     if _says(inspect.isasyncgenfunction, original):
         stand_in: Callable[..., object] = stream
-    elif inspect.isasyncgenfunction(type(original).__call__):
+    elif inspect.isasyncgenfunction(calling):
         stand_in = streamed_later
     elif _says(inspect.iscoroutinefunction, original):
         stand_in = call_async
-    elif inspect.iscoroutinefunction(type(original).__call__):
+    elif inspect.iscoroutinefunction(calling):
         stand_in = awaited_later
     else:
         stand_in = call

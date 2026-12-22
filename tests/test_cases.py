@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import itertools
 import threading
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from types import ModuleType
-from typing import Literal, assert_type
+from typing import Literal, assert_type, cast
 
 import pytest
 
@@ -392,6 +393,142 @@ def test_a_run_that_makes_another_call_where_it_was_to_fail_one_stops_the_runs()
     assert outside.read() == "real"
 
 
+LOOK_UP = (
+    "Name each boundary's owner as the code under test looks the call up: a"
+    " function imported with `from module import name` is looked up on the"
+    " importing module."
+)
+
+
+def test_a_run_that_calls_another_boundary_of_the_same_name_says_it_is_another():
+    # Two objects alike, each the owner of one boundary; the target picks
+    # one by how many runs have gone.
+    first, second = module(read=lambda: "real"), module(read=lambda: "real")
+    boundaries = [
+        Boundary(first, "read", failures=[raises(Refused)]),
+        Boundary(second, "read"),
+    ]
+    picked = itertools.cycle([first, second])
+
+    def target() -> str:
+        return next(picked).read()
+
+    runs = cases(target, boundaries)
+    next(runs)
+
+    with pytest.raises(RunsDiffer) as caught:
+        next(runs)
+
+    assert str(caught.value) == (
+        "Call #0 was to outside.read in the run with no call failing, but to"
+        " another boundary named outside.read in the run meant to fail it with"
+        " Refused()." + ADVICE
+    )
+
+
+class Answering:
+    def __call__(self) -> str:
+        return "real"
+
+
+@pytest.mark.parametrize(
+    ("of_class", "name", "advice"),
+    [
+        (
+            False,
+            "__call__",
+            (
+                "Python looks `__call__` up on the class of an object it calls"
+                " it for, so name `Answering` as the owner."
+            ),
+        ),
+        (True, "__call__", LOOK_UP),
+        (False, "__hidden", LOOK_UP),
+        (False, "unused", LOOK_UP),
+    ],
+)
+def test_only_a_special_method_named_on_an_instance_is_told_to_name_its_class(
+    of_class: bool, name: str, advice: str
+):
+    called = Answering()
+    owner = Answering if of_class else called
+    boundary = Boundary(owner, name, failures=[raises(Refused)])
+    vars(called).update({"__hidden": called, "unused": called})
+
+    # Got before the runs, so none of them reaches a stand-in.
+    taken = Answering.__call__
+
+    with pytest.raises(NoBoundaryCalled) as caught:
+        next(cases(lambda: taken(called), [boundary]))
+
+    assert str(caught.value) == (
+        f"The run with no call failing called none of Answering.{name}. {advice}"
+    )
+
+
+class Hiding:
+    def __read(self) -> str:
+        return "real"
+
+    def read(self) -> str:
+        return self.__read()
+
+
+@pytest.mark.parametrize(
+    ("name", "note"),
+    [
+        ("absent", "footfault: looking up Hiding.absent"),
+        ("__absent__", "footfault: looking up Hiding.__absent__"),
+        (
+            "__read",
+            (
+                "footfault: looking up Hiding.__read. A name that starts with"
+                " two underscores is kept as `_Hiding__read`, so name that."
+            ),
+        ),
+    ],
+)
+def test_a_name_the_owner_lacks_names_the_boundary(name: str, note: str):
+    with pytest.raises(AttributeError) as caught:
+        next(cases(lambda: Hiding().read(), [Boundary(Hiding, name)]))
+
+    assert caught.value.__notes__ == [note]
+
+
+def test_what_before_raises_names_the_run_it_was_to_start():
+    outside = module(read=lambda: "real")
+    boundary = Boundary(outside, "read", failures=[raises(Refused)])
+
+    def target() -> str:
+        try:
+            return outside.read()
+        except Refused:
+            return outside.read()
+
+    named = [
+        "no call failing",
+        "call #0 to outside.read failing with Refused()",
+        (
+            "call #0 to outside.read failing with Refused(), then call #1 to"
+            " outside.read failing with Refused()"
+        ),
+    ]
+    for failing, run in enumerate(named):
+        made = [0]
+
+        def before(made: list[int] = made, failing: int = failing) -> None:
+            if made[0] == failing:
+                raise OSError
+            made[0] += 1
+
+        with pytest.raises(OSError) as caught:
+            list(cases(target, [boundary], before=before, second_failures=True))
+
+        assert caught.value.__notes__ == [
+            f"footfault: in `before`, ahead of the run with {run}"
+        ]
+
+
 def test_boundaries_the_code_goes_past_stop_the_runs():
     # The code took `read` from the module before the runs, as
     # `from outside import read` does, so replacing it there misses it.
@@ -401,15 +538,27 @@ def test_boundaries_the_code_goes_past_stop_the_runs():
     taken = outside.read
 
     with pytest.raises(NoBoundaryCalled) as caught:
-        next(cases(taken, [read, write]))
+        next(cases(lambda: taken(), [read, write]))
 
     assert str(caught.value) == (
         "The run with no call failing called none of outside.read,"
-        " outside.write. Name each boundary's owner as the code under test"
-        " looks the call up: a function imported with"
-        " `from module import name` is looked up on the importing module."
+        " outside.write. " + LOOK_UP
     )
     assert outside.read() == "real"
+
+
+def test_a_target_that_is_the_call_itself_is_told_to_look_it_up_as_it_runs():
+    outside = module(read=lambda: "real")
+    read = Boundary(outside, "read", failures=[raises(OSError)])
+
+    with pytest.raises(NoBoundaryCalled) as caught:
+        next(cases(outside.read, [read]))
+
+    assert str(caught.value) == (
+        "The run with no call failing called none of outside.read. The target"
+        " is outside.read itself, got before the run replaced it: have the"
+        " target look it up as it runs, as `lambda: owner.read()` does."
+    )
 
 
 def test_an_answer_that_raises_gives_its_own_exception_in_place_of_the_failure():
@@ -875,14 +1024,18 @@ class Awaited:
         return "real"
 
 
-def test_an_awaited_object_fails_where_it_is_awaited():
-    outside = module(read=Awaited())
+@pytest.mark.parametrize("wrapped", [0, 1, 2])
+def test_an_awaited_object_fails_where_it_is_awaited(wrapped: int):
+    read: Callable[[], object] = Awaited()
+    for _ in range(wrapped):
+        read = functools.partial(read)
+    outside = module(read=read)
     boundary = Boundary(outside, "read", failures=[raises(Refused)])
 
     async def target() -> str:
         reading = outside.read()
         try:
-            return await reading
+            return await cast("Awaitable[str]", reading)
         except Refused:
             return "refused"
 

@@ -12,6 +12,7 @@ import asyncio
 import dataclasses
 import functools
 import inspect
+import sqlite3
 from collections.abc import Callable, Coroutine, Mapping
 from types import FunctionType, MethodType, ModuleType, SimpleNamespace
 
@@ -141,12 +142,36 @@ def with_another_method() -> Client:
     return client
 
 
+def with_the_c_method_of_another() -> Table:
+    table = Table()
+    vars(table)["read"] = Table().copy
+    return table
+
+
+def with_another_c_method() -> Table:
+    table = Table()
+    vars(table)["read"] = table.keys
+    return table
+
+
 def read_already(cached: Cached) -> Cached:
     assert callable(cached.read)
     return cached
 
 
 # Each makes an owner, and what has to be the same before and after.
+class Table(dict[str, object]):
+    """Gives a method written in C, bound anew each time it is read."""
+
+    read = dict.copy
+
+
+class Sized(dict[str, object]):
+    """Gives a slot of a type written in C, bound anew each time it is read."""
+
+    read = dict.__len__
+
+
 OWNERS: dict[str, Callable[[], tuple[object, Callable[[], object]]]] = {}
 
 
@@ -168,6 +193,10 @@ owner("a cached property read already", lambda: read_already(Cached()))
 owner("made up", MakesUp)
 owner("a namespace", lambda: SimpleNamespace(read=real))
 owner("set, then raises", SetsThenRaises)
+owner("a method written in C", Table)
+owner("a slot written in C", Sized)
+owner("a method written in C of another", with_the_c_method_of_another)
+owner("another method written in C", with_another_c_method)
 
 
 def items() -> tuple[object, Callable[[], object]]:
@@ -502,6 +531,48 @@ def test_an_instance_that_refuses_the_stand_in_says_to_name_its_class():
     ]
     by_class = cases(lambda: frozen.read(), [Boundary(Frozen, "read")])
     assert [case.result for case in by_class] == ["real"]
+
+
+class Connection(sqlite3.Connection):
+    """A subclass made for the test, which Python lets the test change."""
+
+
+@pytest.mark.parametrize("by_class", [False, True])
+def test_a_type_no_one_can_change_says_to_use_a_subclass(by_class: bool):
+    connection = sqlite3.connect(":memory:")
+    owner = type(connection) if by_class else connection
+
+    with pytest.raises((AttributeError, TypeError)) as refused:
+        next(
+            cases(lambda: connection.execute("select 1"), [Boundary(owner, "execute")])
+        )
+    connection.close()
+
+    assert refused.value.__notes__ == [
+        (
+            "footfault: Python lets no one change Connection, so execute cannot"
+            " be replaced on it or its instances. Have the code under test use a"
+            " subclass made for the test and name that as the owner, or replace"
+            " a call the code reaches it through, such as what makes it."
+        )
+    ]
+
+
+def test_a_subclass_of_a_type_no_one_can_change_can_be_the_owner():
+    connection = sqlite3.connect(":memory:", factory=Connection)
+    failure = raises(sqlite3.OperationalError)
+
+    def target() -> object:
+        try:
+            return connection.execute("select 1").fetchone()
+        except sqlite3.OperationalError:
+            return "failed"
+
+    runs = cases(target, [Boundary(Connection, "execute", failures=[failure])])
+
+    assert [case.result for case in runs] == [(1,), "failed"]
+    assert "execute" not in vars(Connection)
+    connection.close()
 
 
 def test_a_coroutine_from_a_target_run_in_an_event_loop_is_refused():

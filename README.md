@@ -165,6 +165,13 @@ A boundary that is an async generator function is a stream: its answer gives an 
 
 The owner of a boundary can be a module, a class, or an instance, and footfault puts back what it replaced when each run ends. A stand-in is for the run it was made in: code that keeps one, such as in a cache or in work that outlives the run, goes on calling it afterwards, with that run's failures, so clear such a cache in `before` and end such work in the target. An instance is asked for the call before the target runs, so a property or a cached property that gives it is read then: name the class to have it read when the code reads it. Name the owner the code under test looks the call up on: a function imported with `from module import name` is looked up on the importing module, not on `module`. Give each call one boundary: two for the same call raise `ValueError` before anything runs. So does a boundary on the `__new__` a class has from `object`, which Python does not let a class go back to: name `__init__` instead. Runs replace calls the whole process sees, so a run started while another is going on, from a thread or from inside the code under test, raises `RuntimeError`; tests run in parallel go in processes of their own. When the run with no call failing calls none of the boundaries, or none of those that list failures when some do, there is nothing to fail, so `cases` raises `NoBoundaryCalled` rather than pass a test that ran the code once.
 
+Some owners cannot be given a stand-in, or are not the one the code reaches:
+
+- **An instance that refuses it**, such as a frozen dataclass or a pydantic model: name its class.
+- **A type Python lets no one change**, such as `sqlite3.Connection`: have the code use a subclass made for the test, and name that. `sqlite3.connect` takes one as `factory`.
+- **A class made for each object**, as boto3 makes one for each client: name the client the code uses, or a call every client goes through, such as `botocore.client.BaseClient._make_api_call`, whose answer then sees every operation.
+- **A call made in a process the code starts**, such as through a `ProcessPoolExecutor`: the stand-in is only in the process running `cases`, so fail the call that starts the work instead.
+
 To answer calls with state, such as a chat service that remembers which messages are open, write a fake that keeps the state, and make its methods the boundaries, with no answer of their own. A fake that subclasses the real client keeps the type checker satisfied and leaves the client's own logic between the calls running for real. Where a real counterpart can run in the test's process, such as a local HTTP server, answer with it, and fail the calls on their way to it.
 
 ```python
