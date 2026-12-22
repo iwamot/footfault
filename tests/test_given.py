@@ -4,10 +4,18 @@ async one does, whatever the code does with what it is given."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import functools
 import itertools
-from collections.abc import AsyncIterator, Callable, Coroutine, Generator
+import types
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Coroutine,
+    Generator,
+)
 from types import SimpleNamespace, TracebackType
 from typing import Self
 
@@ -46,9 +54,9 @@ class Service:
         await asyncio.sleep(0)
         return text
 
-    async def _read(self) -> AsyncIterator[int]:
+    async def _read(self, count: int) -> AsyncIterator[int]:
         try:
-            for item in range(2):
+            for item in range(count):
                 self.reached.append(item)
                 yield item
         finally:
@@ -89,7 +97,7 @@ async def read_twice(api: SimpleNamespace) -> object:
     read: list[object] = []
     for _ in range(2):
         try:
-            items = api.read()
+            items = api.read(2)
         except Refused:
             read.append("refused as it is called")
             continue
@@ -102,7 +110,7 @@ async def read_twice(api: SimpleNamespace) -> object:
 
 
 async def left_early(api: SimpleNamespace) -> object:
-    items = api.read()
+    items = api.read(2)
     try:
         return await anext(items)
     except Refused:
@@ -177,7 +185,7 @@ def test_a_function_that_makes_calls_before_it_gives_a_stream_fails_as_it_is_cal
 
     def read_signed() -> object:
         api.sign()
-        return api.read()
+        return api.read(2)
 
     api.read_signed = read_signed
 
@@ -297,6 +305,404 @@ def test_a_request_whose_answer_is_lost_can_be_cancelled():
 
     assert runs == ["real", asyncio.CancelledError]
     assert log == ["sent", "sent"]
+
+
+class Lines:
+    """Reads lines, by a generator held in each of the ways code holds one."""
+
+    def __init__(self, held: str) -> None:
+        self.log: list[object] = []
+        ways: dict[str, Callable[[], object]] = {
+            "function": self._lines,
+            "partial": functools.partial(functools.partial(self._lines)),
+            "object": Calling(self._lines),
+            "decorated": wrapped(self._lines),
+        }
+        self.api = SimpleNamespace(lines=ways[held])
+
+    def _lines(self) -> Generator[str, object, str]:
+        try:
+            for line in "ab":
+                self.log.append((yield line))
+        finally:
+            self.log.append("closed")
+        return "whole"
+
+
+class Calling:
+    def __init__(self, lines: Callable[[], Generator[str, object, str]]) -> None:
+        self._lines = lines
+
+    def __call__(self) -> Generator[str, object, str]:
+        yield from self._lines()
+        return "whole"
+
+
+HELD = ["function", "partial", "object", "decorated"]
+
+
+@pytest.mark.parametrize("answered", [False, True])
+@pytest.mark.parametrize("held", HELD)
+def test_each_step_of_a_generator_fails_on_its_own(held: str, answered: bool):
+    lines = Lines(held)
+
+    def target() -> object:
+        read: list[object] = []
+        try:
+            given = lines.api.lines()
+        except Refused:
+            return "refused as it is called"
+        try:
+            read.extend(iter(given))
+        except Refused:
+            read.append("refused")
+        return read
+
+    def one_by_one() -> object:
+        read: list[object] = []
+        given = lines.api.lines()
+        while True:
+            try:
+                read.append(next(given))
+            except StopIteration as end:
+                return [*read, end.value]
+            except Refused:
+                return [*read, "refused"]
+
+    boundary = Boundary(lines.api, "lines", failures=[refused(answered=answered)])
+    runs = [
+        (case.result, [call.step for call in case.calls], lines.log[-1])
+        for case in cases(one_by_one, [boundary], before=lines.log.clear)
+    ]
+
+    assert runs == [
+        (["a", "b", "whole"], [0, 1, 2], "closed"),
+        (["refused"], [0], "closed"),
+        (["a", "refused"], [0, 1], "closed"),
+        (["a", "b", "refused"], [0, 1, 2], "closed"),
+    ]
+    assert "refused as it is called" not in [
+        case.result for case in cases(target, [boundary])
+    ]
+
+
+@pytest.mark.parametrize("lasting", [False, True])
+def test_a_generator_gives_what_a_failure_returns_and_lasts_from_there(lasting: bool):
+    lines = Lines("decorated")
+    boundary = Boundary(lines.api, "lines", failures=[bad(lasting=lasting)])
+
+    def target() -> object:
+        return [list(lines.api.lines()) for _ in range(2)]
+
+    runs = [case.result for case in cases(target, [boundary])]
+
+    later = ["bad", "bad", "bad"] if lasting else ["a", "b"]
+    ended = ["a", "b", "bad"]
+    assert runs[:4] == [
+        [["a", "b"], ["a", "b"]],
+        [["bad", *(["bad", "bad"] if lasting else ["b"])], later],
+        [["a", "bad", *(["bad"] if lasting else [])], later],
+        [ended, later],
+    ]
+
+
+@pytest.mark.parametrize("held", ["function", "decorated"])
+def test_a_generator_gets_what_the_code_sends_it(held: str):
+    lines = Lines(held)
+
+    def target() -> object:
+        given = lines.api.lines()
+        return [next(given), given.send("sent"), next(given, "ended")]
+
+    (run,) = cases(target, [Boundary(lines.api, "lines")])
+
+    assert run.result == ["a", "b", "ended"]
+    assert lines.log == ["sent", None, "closed"]
+
+
+def test_an_answer_that_takes_nothing_sent_goes_on():
+    async def letters() -> AsyncIterator[str]:
+        for letter in "ab":
+            yield letter
+
+    class Plain:
+        """An async iterator that is no generator."""
+
+        def __init__(self) -> None:
+            self._items = letters()
+
+        def __aiter__(self) -> Self:
+            return self
+
+        async def __anext__(self) -> str:
+            return await anext(self._items)
+
+    lines = Lines("function")
+    api = SimpleNamespace(read=letters)
+
+    def target() -> object:
+        given = lines.api.lines()
+        return [next(given), given.send("sent")]
+
+    async def reading() -> object:
+        given = api.read()
+        return [await anext(given), await given.asend("sent")]
+
+    (run,) = cases(target, [Boundary(lines.api, "lines", answer=lambda: "ab")])
+    (later,) = cases(reading, [Boundary(api, "read", answer=Plain)])
+    assert run.result == later.result == ["a", "b"]
+
+
+def test_a_generator_that_is_kept_elsewhere_is_closed_and_keeps_its_arguments():
+    kept: list[Generator[str]] = []
+
+    def count(start: str, *, end: str) -> Generator[str]:
+        yield start
+        yield end
+
+    def keep(start: str, *, end: str) -> Generator[str]:
+        kept.append(count(start, end=end))
+        return kept[-1]
+
+    api = SimpleNamespace(count=keep)
+
+    def target() -> object:
+        given = api.count("a", end="b")
+        first = next(given)
+        given.close()
+        return first
+
+    (run,) = cases(target, [Boundary(api, "count")])
+
+    assert (run.result, next(kept[0], "ended")) == ("a", "ended")
+    (call,) = run.calls
+    assert (call.args, call.kwargs, call.step) == (("a",), {"end": "b"}, 0)
+
+
+def test_a_coroutine_written_as_a_generator_fails_where_it_is_awaited():
+    @types.coroutine
+    def old() -> Generator[object, None, str]:
+        yield from asyncio.sleep(0).__await__()
+        return "real"
+
+    api = SimpleNamespace(old=wrapped(old))
+
+    async def target() -> object:
+        return await api.old()
+
+    (run,) = cases(target, [Boundary(api, "old")])
+
+    assert (run.result, [call.step for call in run.calls]) == ("real", [None])
+
+
+def test_an_async_generator_gets_what_the_code_sends_it():
+    log: list[object] = []
+
+    async def read() -> AsyncGenerator[str, object]:
+        log.append((yield "a"))
+        yield "b"
+
+    api = SimpleNamespace(read=read)
+
+    async def target() -> object:
+        given = api.read()
+        return [await anext(given), await given.asend("sent")]
+
+    (run,) = cases(target, [Boundary(api, "read")])
+
+    assert (run.result, log) == (["a", "b"], ["sent"])
+
+
+@pytest.mark.parametrize("held", HELD)
+def test_a_generator_left_early_closes_its_answer(held: str):
+    lines = Lines(held)
+
+    def target() -> object:
+        given = lines.api.lines()
+        first = next(given)
+        given.close()
+        return first, list(lines.log)
+
+    (run,) = cases(target, [Boundary(lines.api, "lines")])
+
+    assert run.result == ("a", ["closed"])
+
+
+def test_an_answer_for_a_generator_is_any_iterable():
+    lines = Lines("function")
+
+    def target() -> list[str]:
+        return list(lines.api.lines())
+
+    (run,) = cases(target, [Boundary(lines.api, "lines", answer=lambda: ["c"])])
+    assert run.result == ["c"]
+    with pytest.raises(TypeError, match="the generator SimpleNamespace.lines is not"):
+        next(cases(target, [Boundary(lines.api, "lines", answer=lambda: None)]))
+
+
+class Connecting:
+    """Opens a connection as it is entered, in a `with` or an `async with`."""
+
+    def __init__(self) -> None:
+        self.log: list[str] = []
+        self.api = SimpleNamespace(
+            connect=self._connect, connect_async=self._connect_async
+        )
+
+    @contextlib.contextmanager
+    def _connect(self) -> Generator[str]:
+        self.log.append("opened")
+        try:
+            yield "real"
+        finally:
+            self.log.append("closed")
+
+    @contextlib.asynccontextmanager
+    async def _connect_async(self) -> AsyncGenerator[str]:
+        with self._connect() as connection:
+            await asyncio.sleep(0)
+            yield connection
+
+
+@contextlib.contextmanager
+def lent(log: list[str]) -> Generator[str]:
+    log.append("lent")
+    yield "instead"
+    log.append("back")
+
+
+@contextlib.asynccontextmanager
+async def lent_async(log: list[str]) -> AsyncGenerator[str]:
+    with lent(log) as instead:
+        yield instead
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("name", ["connect", "connect_async"])
+@pytest.mark.parametrize("lasting", [False, True])
+@pytest.mark.parametrize("answered", [False, True])
+@pytest.mark.parametrize("how", ["raises", "returns", "returns one to enter"])
+def test_what_is_entered_later_fails_as_it_is_entered(
+    how: str, answered: bool, lasting: bool, name: str
+):
+    connecting = Connecting()
+    log = connecting.log
+    lend = lent if name == "connect" else lent_async
+    failure = {
+        "raises": lambda: refused(answered=answered, lasting=lasting),
+        "returns": lambda: bad(answered=answered, lasting=lasting),
+        "returns one to enter": lambda: returns(
+            "lent", lambda: lend(log), answered=answered, lasting=lasting
+        ),
+    }[how]()
+    fails, leaves = {
+        "raises": ("refused", []),
+        "returns": ("bad", []),
+        "returns one to enter": ("instead", ["lent", "back"]),
+    }[how]
+
+    async def target() -> list[object]:
+        got: list[object] = []
+        for _ in range(2):
+            given = getattr(connecting.api, name)()
+            try:
+                if name == "connect":
+                    with given as connection:
+                        got.append(connection)
+                else:
+                    async with given as connection:
+                        got.append(connection)
+            except Refused:
+                got.append("refused")
+        return got
+
+    boundary = Boundary(connecting.api, name, failures=[failure])
+    runs = [
+        (case.result, list(log)) for case in cases(target, [boundary], before=log.clear)
+    ]
+
+    real = ["opened", "closed"]
+    failed = [*(real if answered else []), *leaves]
+    assert runs == [
+        (["real", "real"], real * 2),
+        ([fails, fails], failed * 2) if lasting else ([fails, "real"], failed + real),
+        (["real", fails], real + failed),
+    ]
+
+
+def test_what_is_entered_in_place_of_an_answer_can_keep_an_exception_in():
+    connecting = Connecting()
+    instead = returns("quiet", lambda: contextlib.suppress(KeyError))
+
+    def target() -> str:
+        with connecting.api.connect():
+            raise KeyError
+        return "went on"
+
+    runs = cases(target, [Boundary(connecting.api, "connect", failures=[instead])])
+
+    with pytest.raises(KeyError):
+        next(runs)
+
+    def keeping() -> str:
+        try:
+            return target()
+        except KeyError:
+            return "raised"
+
+    runs = cases(keeping, [Boundary(connecting.api, "connect", failures=[instead])])
+    assert [case.result for case in runs] == ["raised", "went on"]
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("answered", [False, True])
+def test_a_request_fails_where_it_is_awaited(answered: bool):
+    log: list[str] = []
+    api = SimpleNamespace(get=lambda: Request(log))
+
+    async def target() -> object:
+        got = await asyncio.gather(api.get(), api.get(), return_exceptions=True)
+        return [repr(each) for each in got]
+
+    boundary = Boundary(api, "get", failures=[refused(answered=answered)])
+    runs = [
+        (case.result, len(log)) for case in cases(target, [boundary], before=log.clear)
+    ]
+
+    sent = 2 if answered else 1
+    assert runs == [
+        (["'real'", "'real'"], 2),
+        (["Refused()", "'real'"], sent),
+        (["'real'", "Refused()"], sent),
+    ]
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_a_future_whose_answer_is_lost_is_still_a_future(answered: bool):
+    async def target() -> object:
+        try:
+            given = api.start()
+        except Refused:
+            return "refused as it is called"
+        done: list[bool] = []
+        given.add_done_callback(lambda future: done.append(future.done()))
+        (got,) = await asyncio.gather(given, return_exceptions=True)
+        await asyncio.sleep(0)
+        return repr(got), done
+
+    def start() -> asyncio.Future[str]:
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        future.set_result("real")
+        return future
+
+    api = SimpleNamespace(start=start)
+    boundary = Boundary(api, "start", failures=[refused(answered=answered)])
+
+    assert [case.result for case in cases(target, [boundary])] == [
+        ("'real'", [True]),
+        # The work of a future starts with the call, which so can fail itself.
+        ("Refused()", [True]) if answered else "refused as it is called",
+    ]
 
 
 class Counter:

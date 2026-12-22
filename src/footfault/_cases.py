@@ -9,12 +9,12 @@ import threading
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
-    AsyncIterator,
     Awaitable,
     Callable,
     Coroutine,
     Generator,
     Hashable,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -22,9 +22,10 @@ from collections.abc import (
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import (
     AbstractAsyncContextManager,
+    AbstractContextManager,
     AsyncExitStack,
     ExitStack,
-    aclosing,
+    asynccontextmanager,
     contextmanager,
     suppress,
 )
@@ -46,6 +47,7 @@ from types import (
 from typing import Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 _R = TypeVar("_R")
+_Wait = Literal["await", "enter", "enter async", "either", "future"]
 _K = TypeVar("_K", bound=Hashable)
 # Py_TPFLAGS_IMMUTABLETYPE: a type whose attributes cannot be set.
 _IMMUTABLE_TYPE = 1 << 8
@@ -206,13 +208,14 @@ class Case(Generic[_R]):
     _planned: dict[int, tuple[Boundary, int | None]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
-    # The positions of the calls to a function that is not async but gave a
-    # coroutine, in this run and in the one it is planned from.
-    _gave_coroutine: set[int] = field(
-        default_factory=set, init=False, repr=False, compare=False
+    # How the code waits for what each call gave, by its position, where the
+    # call does nothing until then, in this run and in the one it is planned
+    # from.
+    _waits: dict[int, _Wait] = field(
+        default_factory=dict, init=False, repr=False, compare=False
     )
-    _planned_coroutine: set[int] = field(
-        default_factory=set, init=False, repr=False, compare=False
+    _planned_waits: dict[int, _Wait] = field(
+        default_factory=dict, init=False, repr=False, compare=False
     )
 
     @property
@@ -553,7 +556,7 @@ def _run(
             for at in (case.failed_at, case.then_at)
             if at is not None
         }
-        case._planned_coroutine = plan.from_run._gave_coroutine
+        case._planned_waits = plan.from_run._waits
     try:
         prepared = before()
     except Exception as error:
@@ -1021,24 +1024,24 @@ def _stand_in(
         args = (*bound_to, *args[unrecorded:])
         at = _record(case, Call(boundary, args, kwargs))
         failure = case.calls[at].failure
-        if failure is None:
-            given = answer(*args, **kwargs)
-            if inspect.isasyncgen(given) and _taken_back(case, at):
-                return steps(lambda: given, args, kwargs)
-        elif failure.answered:
-            given = answer(*args, **kwargs)
-            if not inspect.isawaitable(given):
-                return failure.act(*args, **kwargs)
-            entered = isinstance(given, AbstractAsyncContextManager)
-            failing = _then(given, failure, args, kwargs)
-            given = _Entered(given, failing, failure.act) if entered else failing
-        elif _fails_awaited(case, at):
-            given = _resolved_later(failure, args, kwargs)
+        if failure is not None and not failure.answered:
+            given = None
+            waits = _planned_wait(case, at)
         else:
+            given = answer(*args, **kwargs)
+            waits = _waits_for(given)
+        if failure is None:
+            if inspect.isasyncgen(given) and _taken_back(case, at):
+                return streaming(lambda *_, **__: given)(*args, **kwargs)
+            if _is_generator(given) and _taken_back(case, at):
+                return iterating(lambda *_, **__: given)(*args, **kwargs)
+        if waits is not None and _does_nothing_yet(given):
+            case._waits[at] = waits
+        if failure is None:
+            return given
+        if waits is None:
             return failure.act(*args, **kwargs)
-        if inspect.iscoroutine(given):
-            case._gave_coroutine.add(at)
-        return given
+        return _failing_later(waits, given, lambda: failure.act(*args, **kwargs))
 
     async def call_async(*args: object, **kwargs: object) -> object:
         args = (*bound_to, *args[unrecorded:])
@@ -1049,46 +1052,93 @@ def _stand_in(
                 return given
         return await _resolved(failure.act(*args, **kwargs))
 
-    async def steps(
-        give: Callable[[], object], args: tuple[object, ...], kwargs: dict[str, object]
-    ) -> AsyncGenerator[object]:
-        # The stream ends here, whether taken to its end, closed early, or
-        # failed, and the answer ends with it, as the real stream would: first
-        # the iterator it gave, then the answer itself where that is another.
-        async with AsyncExitStack() as closing:
-            answered = give()
-            if not isinstance(answered, AsyncIterable):
-                raise TypeError(
-                    f"The answer for the stream {boundary} is not async iterable"
-                )
-            _close_with(closing, answered)
-            items = aiter(answered)
-            if items is not answered:
-                _close_with(closing, items)
-            for step in itertools.count():
-                at = _record(case, Call(boundary, args, kwargs, step))
-                failure = case.calls[at].failure
-                # A failing step takes its item too, as one lost on the way.
-                try:
-                    item = await anext(items)
-                except StopAsyncIteration:
-                    ended = True
-                else:
-                    ended = False
-                if failure is not None:
-                    yield await _resolved(failure.act(*args, **kwargs))
-                elif not ended:
-                    yield item
-                if ended:
-                    return
+    def streaming(
+        give: Callable[..., object], bound: tuple[object, ...] = (), skipped: int = 0
+    ) -> Callable[..., AsyncGenerator[object, object]]:
+        async def stream(
+            *args: object, **kwargs: object
+        ) -> AsyncGenerator[object, object]:
+            args = (*bound, *args[skipped:])
+            # The stream ends here, whether taken to its end, closed early, or
+            # failed, and the answer ends with it, as the real stream would:
+            # first the iterator it gave, then the answer itself where that is
+            # another.
+            async with AsyncExitStack() as closing:
+                answered = give(*args, **kwargs)
+                if not isinstance(answered, AsyncIterable):
+                    raise TypeError(
+                        f"The answer for the stream {boundary} is not async iterable"
+                    )
+                _close_with(closing, answered)
+                items = aiter(answered)
+                if items is not answered:
+                    _close_with(closing, items)
+                sent: object = None
+                for step in itertools.count():
+                    at = _record(case, Call(boundary, args, kwargs, step))
+                    failure = case.calls[at].failure
+                    # A failing step takes its item too, as one lost on the way.
+                    try:
+                        if sent is not None and isinstance(items, AsyncGenerator):
+                            item = await items.asend(sent)
+                        else:
+                            item = await anext(items)
+                    except StopAsyncIteration:
+                        ended = True
+                    else:
+                        ended = False
+                    if failure is not None:
+                        sent = yield await _resolved(failure.act(*args, **kwargs))
+                    elif not ended:
+                        sent = yield item
+                    if ended:
+                        return
 
-    async def stream(*args: object, **kwargs: object) -> AsyncIterator[object]:
-        args = (*bound_to, *args[unrecorded:])
-        async with aclosing(
-            steps(lambda: answer(*args, **kwargs), args, kwargs)
-        ) as items:
-            async for item in items:
-                yield item
+        return stream
+
+    def iterating(
+        give: Callable[..., object], bound: tuple[object, ...] = (), skipped: int = 0
+    ) -> Callable[..., Generator[object, object, object]]:
+        def iterate(
+            *args: object, **kwargs: object
+        ) -> Generator[object, object, object]:
+            args = (*bound, *args[skipped:])
+            with ExitStack() as closing:
+                answered = give(*args, **kwargs)
+                if not isinstance(answered, Iterable):
+                    raise TypeError(
+                        f"The answer for the generator {boundary} is not iterable"
+                    )
+                items = iter(answered)
+                if isinstance(items, Generator):
+                    closing.callback(items.close)
+                sent: object = None
+                for step in itertools.count():
+                    at = _record(case, Call(boundary, args, kwargs, step))
+                    failure = case.calls[at].failure
+                    value: object = None
+                    try:
+                        if sent is not None and isinstance(items, Generator):
+                            item = items.send(sent)
+                        else:
+                            item = next(items)
+                    except StopIteration as end:
+                        ended = True
+                        value = end.value
+                    else:
+                        ended = False
+                    if failure is not None:
+                        sent = yield failure.act(*args, **kwargs)
+                    elif not ended:
+                        sent = yield item
+                    if ended:
+                        return value
+            return None
+
+        return iterate
+
+    stream = streaming(answer, bound_to, unrecorded)
+    iterate = iterating(answer, bound_to, unrecorded)
 
     # An object whose class makes calling it `async def` is not one itself,
     # so neither is its stand-in, which gives what calling the object would.
@@ -1097,6 +1147,9 @@ def _stand_in(
 
     def streamed_later(*args: object, **kwargs: object) -> object:
         return stream(*args, **kwargs)
+
+    def iterated_later(*args: object, **kwargs: object) -> object:
+        return iterate(*args, **kwargs)
 
     # What a partial calls is what it gives, so it is looked at instead.
     called = original
@@ -1111,6 +1164,10 @@ def _stand_in(
         stand_in = call_async
     elif inspect.iscoroutinefunction(calling):
         stand_in = awaited_later
+    elif _says(inspect.isgeneratorfunction, original):
+        stand_in = iterate
+    elif inspect.isgeneratorfunction(calling):
+        stand_in = iterated_later
     else:
         stand_in = call
     _read_as(stand_in, reads_as if named_as is None else named_as, signed_as)
@@ -1184,30 +1241,147 @@ def _close_with(closing: AsyncExitStack, opened: object) -> None:
         closing.push_async_callback(close)
 
 
-async def _then(
-    given: Awaitable[object],
-    failure: Failure,
-    args: tuple[object, ...],
-    kwargs: dict[str, object],
-) -> object:
-    """Wait for the answer to be given, then fail in its place."""
-    await given
-    return await _resolved(failure.act(*args, **kwargs))
+@contextmanager
+def _sync_context() -> Generator[None]:
+    yield
 
 
-class _Entered(Coroutine[object, object, object]):
-    """What fails in place of `given`, which code can either await or enter,
-    as it can a request of aiohttp. `failing` is what to await."""
+@asynccontextmanager
+async def _async_context() -> AsyncGenerator[None]:
+    yield
+
+
+# What a function under `contextmanager` gives runs nothing until it is entered.
+_CONTEXT = type(_sync_context())
+_ASYNC_CONTEXT = type(_async_context())
+
+
+def _is_generator(given: object) -> bool:
+    # A generator can also be a coroutine of the old kind, which is awaited.
+    return inspect.isgenerator(given) and not inspect.isawaitable(given)
+
+
+def _waits_for(given: object) -> _Wait | None:
+    """How code waits for `given`, if it does."""
+    if type(given) is _CONTEXT:
+        return "enter"
+    if type(given) is _ASYNC_CONTEXT:
+        return "enter async"
+    if not inspect.isawaitable(given):
+        return None
+    if asyncio.isfuture(given):
+        return "future"
+    return "either" if isinstance(given, AbstractAsyncContextManager) else "await"
+
+
+def _does_nothing_yet(given: object) -> bool:
+    """Whether what a call gave leaves all its work until the code waits, as
+    a future, say, does not. None stands for what a failed call would give."""
+    return (
+        given is None
+        or isinstance(given, Coroutine)
+        or type(given) in (_CONTEXT, _ASYNC_CONTEXT)
+    )
+
+
+def _failing_later(waits: _Wait, given: object, act: Callable[[], object]) -> object:
+    """What fails with `act` once the code waits for it, after `given`, the
+    answer, where there is one."""
+    if waits == "enter":
+        return _Entered(cast("AbstractContextManager[object] | None", given), act)
+    entered = cast("AbstractAsyncContextManager[object] | None", given)
+    if waits == "enter async":
+        return _EnteredAsync(entered, act)
+    failing = _then(cast("Awaitable[object] | None", given), act)
+    if waits == "either":
+        return _Either(entered, act, failing)
+    return asyncio.ensure_future(failing) if waits == "future" else failing
+
+
+async def _then(given: Awaitable[object] | None, act: Callable[[], object]) -> object:
+    """Wait for the answer to be given, if any, then fail in its place."""
+    if given is not None:
+        await given
+    return await _resolved(act())
+
+
+class _Entered:
+    """Fails as it is entered. Where the failure gives something to enter in
+    its place, that is entered."""
 
     def __init__(
         self,
-        given: AbstractAsyncContextManager[object],
-        failing: Coroutine[object, object, object],
-        act: Callable[..., object],
+        given: AbstractContextManager[object] | None,
+        act: Callable[[], object],
     ) -> None:
         self._given = given
-        self._failing = failing
         self._act = act
+        self._within = ExitStack[bool | None]()
+
+    def __enter__(self) -> object:
+        if self._given is not None:
+            with self._given:
+                pass
+        instead = self._act()
+        if isinstance(instead, AbstractContextManager):
+            return self._within.enter_context(instead)
+        return instead
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        raised: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
+        return self._within.__exit__(kind, raised, traceback)
+
+
+class _EnteredAsync:
+    """What `_Entered` is, for `async with`."""
+
+    def __init__(
+        self,
+        given: AbstractAsyncContextManager[object] | None,
+        act: Callable[[], object],
+    ) -> None:
+        self._given = given
+        self._act = act
+        self._within = AsyncExitStack[bool | None]()
+
+    async def __aenter__(self) -> object:
+        if self._given is not None:
+            async with self._given:
+                pass
+        instead = await _resolved(self._act())
+        if isinstance(instead, AbstractAsyncContextManager):
+            return await self._within.enter_async_context(instead)
+        return instead
+
+    async def __aexit__(
+        self,
+        kind: type[BaseException] | None,
+        raised: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool | None:
+        return await self._within.__aexit__(kind, raised, traceback)
+
+
+class _Either(_EnteredAsync, Coroutine[object, object, object]):
+    """Fails as it is awaited or entered, as code can do either with a request
+    of aiohttp. `failing` is what to await."""
+
+    def __init__(
+        self,
+        given: AbstractAsyncContextManager[object] | None,
+        act: Callable[[], object],
+        failing: Coroutine[object, object, object],
+    ) -> None:
+        super().__init__(given, act)
+        self._failing = failing
+
+    async def __aenter__(self) -> object:
+        self.close()
+        return await super().__aenter__()
 
     def send(self, value: object, /) -> object:
         return self._failing.send(value)
@@ -1229,21 +1403,6 @@ class _Entered(Coroutine[object, object, object]):
     def __await__(self) -> Generator[object, object, object]:
         return self._failing.__await__()
 
-    async def __aenter__(self) -> object:
-        self.close()
-        async with self._given:
-            pass
-        return await _resolved(self._act())
-
-    async def __aexit__(self, *raised: object) -> None:
-        """What was entered is left already."""
-
-
-async def _resolved_later(
-    failure: Failure, args: tuple[object, ...], kwargs: dict[str, object]
-) -> object:
-    return await _resolved(failure.act(*args, **kwargs))
-
 
 def _taken_back(case: Case[object], at: int) -> bool:
     """Take back the call recorded at `at`, which gave a stream, so that the
@@ -1256,17 +1415,19 @@ def _taken_back(case: Case[object], at: int) -> bool:
     return True
 
 
-def _fails_awaited(case: Case[object], at: int) -> bool:
-    """Whether the failure the call at `at` met strikes where what it gives
-    is awaited, as it gave a coroutine in the run this one is planned from.
-    A call a lasting failure goes on to fails as the one it began with did."""
-    return any(
-        began in case._planned_coroutine
-        and began <= at
-        and case.calls[began].boundary is case.calls[at].boundary
-        for began in (case.failed_at, case.then_at)
-        if began is not None
-    )
+def _planned_wait(case: Case[object], at: int) -> _Wait | None:
+    """How code waits for what the call at `at`, which met a failure, gives,
+    from the run this one is planned from. A call a lasting failure goes on to
+    fails as the one it began with did."""
+    for began in (case.then_at, case.failed_at):
+        if (
+            began is not None
+            and began in case._planned_waits
+            and began <= at
+            and case.calls[began].boundary is case.calls[at].boundary
+        ):
+            return case._planned_waits[began]
+    return None
 
 
 def _record(case: Case[object], call: Call) -> int:
