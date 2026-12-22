@@ -148,7 +148,7 @@ Such a case also holds the second call it failed (`then_at`, `then_failure`, `th
 
 ### Async code
 
-A boundary that is an `async def` gets a stand-in that is one too, and its answer may be a plain value or an awaitable. A target that returns a coroutine is run on a new event loop, so `cases` is called from a test that is not itself async.
+A boundary that is an `async def` gets a stand-in that is one too, and its answer may be a plain value or an awaitable. A target that returns a coroutine is run on a new event loop, so `cases` is called from a test that is not itself async. The loop is asyncio's: to run the target on another, such as trio's, start it in the target, as `lambda: trio.run(reply)` does.
 
 ```python
 async def reply() -> None:
@@ -159,6 +159,8 @@ for case in cases(reply, boundaries):
     assert not client.open_streams, case
 ```
 
+A function that is not itself async but gives a coroutine, as one under a plain decorator does, fails where the coroutine is awaited, and one that gives an async generator fails as the stream below does. footfault learns which it gives from the run the failure is planned from.
+
 A boundary that is an async generator function is a stream: its answer gives an async iterable, and each item taken from it counts as a call that can fail, as does the step that finds the stream has ended. A step that fails takes its item from the answer first, as a stream whose item is lost on the way does, so `answered` makes no difference there. When the stream is closed, or a failure raises from it, the answer is closed too, so an answer can check that the code under test closes what it opens.
 
 ### Where boundaries can live
@@ -167,6 +169,7 @@ The owner of a boundary can be a module, a class, or an instance, and footfault 
 
 Some owners cannot be given a stand-in, or are not the one the code reaches:
 
+- **An instance the code copies or pickles**: name its class. A copy of the instance takes the stand-in along, still bound to the one it was copied from.
 - **An instance that refuses it**, such as a frozen dataclass or a pydantic model: name its class.
 - **A type Python lets no one change**, such as `sqlite3.Connection`: have the code use a subclass made for the test, and name that. `sqlite3.connect` takes one as `factory`.
 - **A class made for each object**, as boto3 makes one for each client: name the client the code uses, or a call every client goes through, such as `botocore.client.BaseClient._make_api_call`, whose answer then sees every operation.
