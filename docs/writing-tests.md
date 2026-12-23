@@ -26,9 +26,11 @@ boundaries = [
     Boundary(slack, name, failures=[raises(TimeoutError)])
     for name in ("chat_postMessage", "chat_update", "reactions_add")
 ]
-for case in cases(lambda: reply(slack), boundaries, before=slack.reset):
+for case in cases(lambda: reply(slack), boundaries, before=restores(slack)):
     assert not slack.reactions
 ```
+
+`restores(slack)` puts the fake back as it is now ahead of each run, so that no run sees what another left in it. Give it all the fakes: `restores(slack, bucket)`. A cache that the code keeps, or a file, is for [a function of your own](reference.md#restoresthing-more).
 
 Keep as much of the real client as you can, so that its own code runs too: subclass it, or give it a fake transport, as in the [HTTP example](examples.md#an-http-client-that-retries). With a method of the fake for each thing the service does, the output says which of them failed. A real thing that can run in the test, such as a file in a temporary directory or a local HTTP server, needs no fake: name the call that reaches it, and leave out `answer`.
 

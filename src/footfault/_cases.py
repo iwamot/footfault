@@ -516,7 +516,8 @@ def cases(
         target (Callable[[], object]): Runs the code under test.
         boundaries (Sequence[Boundary]): The calls to answer and fail.
         before (Callable[[], object]): Runs ahead of every run, to forget
-            what an earlier run left behind, such as a cache. Its calls go to
+            what an earlier run left behind, such as a cache; `restores`
+            makes one that puts fakes back as they were. Its calls go to
             the real boundaries: they are not the run's, and none fails.
         second_failures (bool | Literal["all"]): Also fail, once more,
             each call a failure brought about; with "all", each call after

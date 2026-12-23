@@ -22,7 +22,7 @@ It needs Python 3.11 or later and nothing else, and works with pytest, unittest,
 In the test, a `Boundary` is an outside call with the ways it can fail, and `cases` runs the code, its target, once with nothing failing and then once for each failure. After each run, `case.result` is what the target returned.
 
 ```python
-from footfault import Boundary, cases, raises
+from footfault import Boundary, cases, raises, restores
 
 
 class Bucket:
@@ -50,7 +50,7 @@ def test_publish_leaves_all_or_nothing():
     for case in cases(
         lambda: publish(bucket),
         [Boundary(bucket, "put", failures=[raises(OSError)])],
-        before=bucket.objects.clear,
+        before=restores(bucket),
     ):
         assert bucket.objects == ({"a", "b"} if case.result else set())
 ```
@@ -124,7 +124,7 @@ def test_every_failing_call_is_reported_not_raised():
 
 An exception that needs arguments is given as a function: `raises(lambda: httpx.ReadTimeout("timed out"))`. For a call that does part of its work, such as a file written halfway, [write a failure of your own](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#write-a-failure-of-your-own).
 
-**`cases(target, boundaries, before=)`** calls `target` once per run and yields a `case` after each, the run with nothing failing first. `before` is called ahead of each run, to reset what the last one left. If `target` returns a coroutine, `cases` runs it, so the test itself is a plain function.
+**`cases(target, boundaries, before=)`** calls `target` once per run and yields a `case` after each, the run with nothing failing first. `before` is called ahead of each run, to reset what the last one left: `restores(bucket)` makes one that puts a fake back as it was. If `target` returns a coroutine, `cases` runs it, so the test itself is a plain function.
 
 **The promise** is what you assert in the loop, on `case.result` (what `target` returned) and on what the run left behind. An exception that `target` lets out ends the test, naming the run. Where raising is right, catch it in `target` and return it:
 
