@@ -12,6 +12,8 @@ A boundary names an outside call by where the code looks it up: `Boundary(owner,
 
 ## Choose the owner
 
+To see which outside calls the code makes, run it with no boundary where that is safe: `next(cases(target, []))` raises `NoBoundaryCalled`, which lists the files, programs, and connections it used.
+
 The owner is the module, class, or instance through which the code reaches the call:
 
 | The code does | Boundary |

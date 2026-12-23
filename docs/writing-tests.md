@@ -236,7 +236,7 @@ Put the `with` in the loop itself. In a helper that yields the cases, it cannot 
 
 ## Check that the test can fail
 
-A passing test does not show whether a path was reached. Three checks do:
+A passing test does not show whether a path was reached. Four checks do:
 
 - **Run pytest with `-v`.** It ends with what each passing test tried. A boundary with `x0` was never failed:
 
@@ -245,4 +245,12 @@ A passing test does not show whether a path was reached. Three checks do:
   ```
 
 - **Look at what gets failed.** `print(next(cases(target, boundaries)).explain())` lists the calls that are failed, and the boundaries that were not called. One that is called only after a failure, such as a clean-up, needs `second_failures=True`.
+- **Look for calls you left out.** The same text lists the files, programs, and connections that the code used and no boundary names. Each can fail too:
+
+  ```text
+  not among the boundaries: Path.open('/backups/shop.dump') at backup.py:14 in dump
+  not among the boundaries: os.remove('/backups/shop.dump') at backup.py:22 in compress
+  ```
+
+  Add those whose failure matters to a promise. Calls that a stand-in answers without going outside are not listed.
 - **Break the code on purpose.** Take out a clean-up, catch the wrong exception, report success after the last retry. If the test still passes, it needs another promise, another failure, or `second_failures`.
