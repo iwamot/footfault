@@ -13,6 +13,7 @@ from footfault._cases import (
     raises,
     returns,
 )
+from footfault._restores import restores
 
 try:
     from footfault._version import __version__
@@ -29,5 +30,6 @@ __all__ = [
     "__version__",
     "cases",
     "raises",
+    "restores",
     "returns",
 ]

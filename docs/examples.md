@@ -212,7 +212,7 @@ The model's answer is a stream, which fails at each item. What is still open is 
 import asyncio
 from contextlib import aclosing
 
-from footfault import Boundary, cases, raises
+from footfault import Boundary, cases, raises, restores
 
 
 async def reply(model, chat, question):
@@ -270,10 +270,8 @@ def test_the_user_sees_the_whole_answer_or_that_it_broke_off():
             await reply(model, chat, "What is it?")
         return model.open
 
-    def reset():
-        chat.messages.clear()
-
-    for case in cases(target, boundaries, before=reset, second_failures=True):
+    before = restores(model, chat)
+    for case in cases(target, boundaries, before=before, second_failures=True):
         whole = chat.messages == ["It is tea."]
         assert whole or chat.messages[-1].endswith("[broken off]")
         assert case.result == 0

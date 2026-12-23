@@ -10,7 +10,7 @@ Yields a [`Case`](#case) after each run of `target`.
 |---|---|
 | `target` | A function of no arguments that runs the code under test. A coroutine it returns is run on a new asyncio event loop. |
 | `boundaries` | The outside calls to answer and fail. The same call twice raises `ValueError`. |
-| `before` | A plain function called ahead of each run. The boundaries are not replaced yet, so its calls are real, and are not counted. |
+| `before` | A plain function called ahead of each run, to put back what the last one changed. [`restores`](#restoresthing-more) makes one for fakes. The boundaries are not replaced yet, so its calls are real, and are not counted. |
 | `second_failures` | `True`: also fail, one at a time, the calls a failure brought about. `"all"`: every call after the first failure. |
 | `real_threads` | Let work that async code hands to a thread run alongside the event loop. |
 
@@ -30,6 +30,34 @@ Yields a [`Case`](#case) after each run of `target`.
 | `RuntimeError` | Another run is going on in the process. |
 
 A call to `cases` that is never looped over runs nothing, and gives a `RuntimeWarning`.
+
+## `restores(thing, *more)`
+
+Gives a function for `before` that puts fakes back as they are now:
+
+```python
+for case in cases(target, boundaries, before=restores(slack, bucket)):
+    ...
+```
+
+It puts back the items of a list, dict, set, deque, or bytearray, and the attributes of any other object. The same goes for what those hold in turn, such as a list in an attribute, or a fake in a fake. Every object stays the one it is, so the code sees the change through its own references.
+
+- **Make the fake in the test**, and call `restores` before anything changes it. A fake that several tests share is put back as the test before left it. So is a cache that the code keeps for the life of the process: empty it instead, as below.
+- **Clients, loggers, and other objects of a library's classes** stay as they are, and so do those of most of Python's own classes. Give such an object itself to have it put back.
+- **An iterator or an open file** cannot go back to where it was, and raises `TypeError`. In the fake, keep a list and a position in it instead of `iter([...])`.
+- **What a case holds of a fake is put back too.** If `target` returns `slack.posts`, copy it: `list(slack.posts)`.
+
+For caches, files, and anything else, write a function, and call what `restores` gives in it:
+
+```python
+put_back = restores(slack)
+
+
+def before():
+    put_back()
+    app.names = {}
+    lookup.cache_clear()
+```
 
 ## `Boundary(owner, name, answer=None, failures=())`
 
