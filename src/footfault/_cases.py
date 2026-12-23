@@ -91,11 +91,7 @@ class Failure:
     when: Callable[..., object] | None = None
 
     def __str__(self) -> str:
-        return self.label
-
-
-def _named(label: str, answered: bool) -> str:
-    return f"{label} after answering" if answered else label
+        return f"{self.label} after answering" if self.answered else self.label
 
 
 def raises(
@@ -140,7 +136,7 @@ def raises(
                 f" {make.__name__}(...))`."
             )
         raise
-    return Failure(_named(label, answered), act, lasting, answered, when)
+    return Failure(label, act, lasting, answered, when)
 
 
 def returns(
@@ -171,7 +167,7 @@ def returns(
     Returns:
         Failure: The failure.
     """
-    return Failure(_named(label, answered), _Builds(make), lasting, answered, when)
+    return Failure(label, _Builds(make), lasting, answered, when)
 
 
 @dataclass(frozen=True, eq=False)
@@ -262,7 +258,7 @@ class Call:
         return f"{self.boundary}({_shown_arguments(self)}){step}"
 
     def __repr__(self) -> str:
-        met = "" if self.failure is None else f" failing with {self.failure.label}"
+        met = "" if self.failure is None else f" failing with {self.failure}"
         return f"<Call to {self}{met}>"
 
 
@@ -421,7 +417,7 @@ def _named_run(case: Case[_R], named: Callable[[Call], str] | None = None) -> st
 
 def _failing(at: int, call: str, failure: Failure) -> str:
     lasting = " from then on" if failure.lasting else ""
-    return f"call #{at} to {call} failing with {failure.label}{lasting}"
+    return f"call #{at} to {call} failing with {failure}{lasting}"
 
 
 class RunsDiffer(Exception):
@@ -1237,7 +1233,7 @@ class _Plan:
 
     def differs(self, case: Case[object]) -> str | None:
         """Say how `case` strayed from the plan, up to the call it fails."""
-        meant = f"the run meant to fail it with {self.failure.label}"
+        meant = f"the run meant to fail it with {self.failure}"
         for at, call in enumerate(self.from_run.calls[: self.at + 1]):
             if at == len(case.calls):
                 said = f"{meant} ended after {at} calls"
@@ -1866,7 +1862,7 @@ def _failed(
     except Exception as error:
         if isinstance(failure.act, _Builds):
             error.add_note(
-                f"footfault: raised by the `make` of `returns` for {failure.label!r},"
+                f"footfault: raised by the `make` of `returns` for {str(failure)!r},"
                 " which is to build what the call returns. For a call that raises,"
                 " use `raises`."
             )

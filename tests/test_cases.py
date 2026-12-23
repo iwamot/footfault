@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import inspect
 import itertools
@@ -1807,6 +1808,36 @@ def test_an_answered_failure_does_what_was_asked_before_failing():
             ["hi", "hi", "hi"],
         ),
     ]
+
+
+@pytest.mark.parametrize(
+    "make", [raises, lambda make, **how: returns("503", make, **how)]
+)
+@pytest.mark.parametrize(
+    ("lasting", "answered"), list(itertools.product([False, True], repeat=2))
+)
+@pytest.mark.parametrize("made", list(itertools.product([False, True], repeat=2)))
+def test_a_failure_changed_with_replace_is_told_like_one_made_that_way(
+    make: Callable[..., Failure],
+    made: tuple[bool, bool],
+    lasting: bool,
+    answered: bool,
+):
+    def told(failure: Failure) -> list[str]:
+        outside = module(send=lambda: "ok")
+
+        def target() -> None:
+            with contextlib.suppress(TimeoutError):
+                outside.send()
+
+        send = Boundary(outside, "send", failures=[failure])
+        return [str(case) for case in cases(target, [send])]
+
+    first = make(TimeoutError, lasting=made[0], answered=made[1])
+
+    changed = replace(first, lasting=lasting, answered=answered)
+
+    assert told(changed) == told(make(TimeoutError, lasting=lasting, answered=answered))
 
 
 def test_an_answered_failure_of_an_async_call_waits_for_its_answer():
