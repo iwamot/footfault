@@ -48,9 +48,13 @@ def whole(result):
     return done == (["a", "b"] if result else [])
 
 """
-SECOND = "footfault: call #1 to SimpleNamespace.put failing with OSError()"
-ALSO = "footfault: call #1 to SimpleNamespace.put failing with TimeoutError()"
-MADE = "footfault: call #1 was made at test_it.py:15 in publish"
+SECOND = "footfault: call #1 to SimpleNamespace.put('b') failing with OSError()"
+ALSO = "footfault: call #1 to SimpleNamespace.put('b') failing with TimeoutError()"
+THEN = [
+    "footfault: call #1 was made at test_it.py:15 in publish",
+    "footfault: after that: no more calls",
+    "footfault: the target returned False",
+]
 
 # A test, and the notes pytest shows of it.
 SHOWN = {
@@ -60,7 +64,7 @@ def test_it():
     for case in runs():
         assert whole(case.result)
 """,
-        [SECOND, MADE],
+        [SECOND, *THEN],
     ),
     "with the case as the message": (
         """
@@ -68,7 +72,7 @@ def test_it():
     for case in runs():
         assert whole(case.result), case
 """,
-        [MADE],
+        THEN,
     ),
     "with the case first in the message": (
         """
@@ -76,7 +80,7 @@ def test_it():
     for case in runs():
         assert whole(case.result), (case, done)
 """,
-        [MADE],
+        THEN,
     ),
     "with none failing": (
         """
@@ -85,7 +89,7 @@ def test_it():
     happy = next(taken)
     assert not whole(happy.result)
 """,
-        ["footfault: no call failing"],
+        ["footfault: no call failing", "footfault: the target returned True"],
     ),
     "another error": (
         """
@@ -93,7 +97,7 @@ def test_it():
     for case in runs():
         {True: 1}[whole(case.result)]
 """,
-        [SECOND, MADE],
+        [SECOND, *THEN],
     ),
     "after leaving the loop": (
         """
@@ -103,7 +107,7 @@ def test_it():
             break
     assert done == []
 """,
-        [SECOND, MADE],
+        [SECOND, *THEN],
     ),
     "subtests": (
         """
@@ -112,7 +116,7 @@ def test_it(subtests):
         with subtests.test():
             assert whole(case.result)
 """,
-        [SECOND, MADE, ALSO, MADE],
+        [SECOND, *THEN, ALSO, *THEN],
     ),
     "unittest": (
         """
@@ -121,7 +125,7 @@ class TestIt(unittest.TestCase):
         for case in runs():
             self.assertTrue(whole(case.result))
 """,
-        [SECOND, MADE],
+        [SECOND, *THEN],
     ),
     "an error that cannot say what it is": (
         """
@@ -135,7 +139,7 @@ def test_it():
         if not whole(case.result):
             raise Broken
 """,
-        [SECOND, MADE],
+        [SECOND, *THEN],
     ),
     "from a directory that is gone": (
         """
@@ -145,7 +149,7 @@ def test_it(tmp_path, monkeypatch):
     for case in runs():
         assert whole(case.result)
 """,
-        [SECOND, MADE],
+        [SECOND, *THEN],
     ),
     "after every case": (
         """
@@ -164,8 +168,9 @@ def test_it():
         pass
 """,
         [
-            "footfault: call #0 to SimpleNamespace.put failing with KeyError()",
+            "footfault: call #0 to SimpleNamespace.put('a') failing with KeyError()",
             "footfault: call #0 was made at test_it.py:14 in publish",
+            "footfault: after that: no more calls",
         ],
     ),
     "a test's own failure in a run": (
@@ -181,8 +186,9 @@ def test_it():
         pass
 """,
         [
-            "footfault: call #0 to SimpleNamespace.put failing with OSError()",
+            "footfault: call #0 to SimpleNamespace.put('a') failing with OSError()",
             "footfault: call #0 was made at test_it.py:33 in refusing",
+            "footfault: after that: no more calls",
         ],
     ),
     "a run in a directory that is gone": (
@@ -195,8 +201,9 @@ def test_it(tmp_path, monkeypatch):
         pass
 """,
         [
-            "footfault: call #0 to SimpleNamespace.put failing with KeyError()",
+            "footfault: call #0 to SimpleNamespace.put('a') failing with KeyError()",
             "footfault: call #0 was made at {here}/test_it.py:14 in publish",
+            "footfault: after that: no more calls",
         ],
     ),
     "a later test": (
@@ -229,6 +236,83 @@ def test_a_failing_test_shows_the_case_it_looks_at(
     assert re.findall(r"^E +(footfault: .*)$", shown.stdout.str(), re.MULTILINE) == (
         [note.format(here=pytester.path) for note in notes]
     )
+
+
+def tried(pytester: pytest.Pytester, *options: str) -> list[str]:
+    shown = pytester.runpytest_inprocess(*options)
+    return [line for line in shown.stdout.lines if ", failing " in line]
+
+
+def test_what_passing_tests_tried_is_listed_when_pytest_is_verbose(
+    pytester: pytest.Pytester,
+):
+    pytester.makepyfile(
+        test_it=SETTING
+        + """
+
+def undone(*names):
+    return [
+        Boundary(store, "put", failures=[raises(OSError), raises(TimeoutError)]),
+        Boundary(store, "undo", failures=[raises(OSError)]),
+        Boundary(store, "log"),
+    ]
+
+
+store.undo = store.log = lambda: None
+
+
+def target():
+    try:
+        store.put("a")
+    except OSError:
+        try:
+            store.undo()
+        except OSError:
+            pass
+
+
+def test_nothing_looked_at():
+    assert not cases.__doc__.startswith("x")
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_tried(second):
+    for case in cases(target, undone(), second_failures=second):
+        pass
+
+
+def test_twice():
+    for _ in range(2):
+        for case in cases(target, undone()):
+            pass
+
+
+def test_only_answered():
+    list(cases(target, [Boundary(store, "put")]))
+
+
+def test_failing():
+    for case in runs():
+        assert whole(case.result)
+"""
+    )
+
+    assert tried(pytester, "-v") == [
+        (
+            "test_it.py::test_tried[False]: 3 runs, failing"
+            " SimpleNamespace.put x2, SimpleNamespace.undo x0"
+        ),
+        (
+            "test_it.py::test_tried[True]: 5 runs, failing"
+            " SimpleNamespace.put x4, SimpleNamespace.undo x2"
+        ),
+        (
+            "test_it.py::test_twice: 6 runs, failing"
+            " SimpleNamespace.put x4, SimpleNamespace.undo x0"
+        ),
+        "test_it.py::test_only_answered: 1 run, failing nothing",
+    ]
+    assert tried(pytester) == []
 
 
 @pytest.mark.parametrize("waiting", ["signal.pause()", "asyncio.run(forever())"])
@@ -273,8 +357,9 @@ def test_it():
     assert shown.ret == pytest.ExitCode.INTERRUPTED
     shown.stdout.fnmatch_lines(
         [
-            "footfault: call #0 to SimpleNamespace.put failing with OSError()",
-            "footfault: call #0 was made at test_it.py:17 in hanging*",
+            "footfault: call #0 to SimpleNamespace.put() failing with OSError()",
+            "footfault: call #0 was made at test_it.py:17 in hanging",
+            "footfault: after that: no more calls*",
         ]
     )
 

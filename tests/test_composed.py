@@ -26,7 +26,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import ParamSpec, TypeVar
+from typing import Literal, ParamSpec, TypeVar
 
 import pytest
 
@@ -616,7 +616,10 @@ def test_every_case_is_the_run_with_its_failures_put_in_by_hand():
             for name in CALLS
         }
         program = program_of(choices)
-        expected = expected_cases(program, failures)
+        # Those failing two calls come once every call has failed alone.
+        expected = sorted(
+            expected_cases(program, failures), key=lambda run: len(run[0])
+        )
         if not any(failures[name] for name, _, _ in expected[0][2]):
             continue
         log: list[str] = []
@@ -680,7 +683,8 @@ class Attempt:
 
 
 # A call by its name, and whether a failure brought it about.
-Made = tuple[str, bool]
+How = Literal["", "retrying", "recovering"]
+Made = tuple[str, How]
 
 
 def attempts_of(choices: Choices) -> list[Attempt]:
@@ -698,7 +702,10 @@ def attempts_of(choices: Choices) -> list[Attempt]:
 RECOVERED = ("fetch", "store", "notify")
 
 
-def attempted(program: Sequence[Attempt], call: Callable[[str, bool], None]) -> None:
+def attempted(
+    program: Sequence[Attempt],
+    call: Callable[[str, How], None],
+) -> None:
     skips = 0
     for step in program:
         if skips:
@@ -706,14 +713,14 @@ def attempted(program: Sequence[Attempt], call: Callable[[str, bool], None]) -> 
             continue
         for time in range(step.times):
             try:
-                call(step.name, time > 0)
+                call(step.name, "retrying" if time else "")
             except Refused:
                 continue
             break
         else:
             for name in step.recover:
                 with contextlib.suppress(Refused):
-                    call(name, True)
+                    call(name, "recovering")
             skips = step.skips
 
 
@@ -722,7 +729,7 @@ def made_by_hand(program: Sequence[Attempt], lasting: bool, *failed: int) -> lis
     made: list[Made] = []
     gone: set[str] = set()
 
-    def call(name: str, brought_about: bool) -> None:
+    def call(name: str, brought_about: How) -> None:
         fails = len(made) in failed
         made.append((name, brought_about))
         if fails and lasting:
@@ -736,7 +743,9 @@ def made_by_hand(program: Sequence[Attempt], lasting: bool, *failed: int) -> lis
 
 def any_taken_for_another(happy: Sequence[Made], after: Sequence[Made]) -> bool:
     """Whether a call the failure brought about is promised to be taken for one
-    made without it: one the failure left out, or an earlier call alike."""
+    made without it: one the failure left out, or an earlier call alike. Only a
+    retry can be, as what a recovery calls is called from a line of its own."""
+    after = [(name, how) for name, how in after if how != "recovering"]
     own = Counter(name for name, brought_about in after if not brought_about)
     left_out = Counter(name for name, _ in happy) - own
     seen: set[str] = set()
@@ -780,6 +789,109 @@ def test_a_second_failure_meets_each_call_the_first_brought_about():
                     expected.append(((at, then_at), [name for name, _ in second]))
             shown = f"program {number}: {program}, lasting {lasting}, call {at} failing"
             assert [run for run in runs if run[0][0] == at] == expected, shown
+
+
+class Jobs:
+    """What each of some tasks asks of a service, taking turns at each call."""
+
+    async def ask(self, job: int, step: int, how: str) -> None:
+        await asyncio.sleep(0)
+
+
+async def job(service: Jobs, number: int, steps: Sequence[tuple[int, bool]]) -> None:
+    for step, (times, tells) in enumerate(steps):
+        for time in range(times):
+            try:
+                await service.ask(number, step, "retrying" if time else "")
+            except Refused:
+                continue
+            break
+        else:
+            if tells:
+                with contextlib.suppress(Refused):
+                    await service.ask(number, step, "telling")
+
+
+JOBS = [
+    steps
+    for size in (1, 2)
+    for steps in itertools.product(
+        itertools.product((1, 2), (False, True)), repeat=size
+    )
+]
+
+
+@pytest.mark.parametrize("answered", [False, True])
+@pytest.mark.parametrize("first", JOBS)
+def test_a_second_failure_meets_what_the_task_that_met_the_first_does_about_it(
+    first: Sequence[tuple[int, bool]], answered: bool
+):
+    """Whatever turns the tasks take, which a failure changes."""
+    service = Jobs()
+    fails = raises(Refused, answered=answered)
+    for second in JOBS:
+
+        async def target(second: Sequence[tuple[int, bool]] = second) -> None:
+            await asyncio.gather(job(service, 0, first), job(service, 1, second))
+
+        runs = list(
+            cases(
+                target,
+                [Boundary(service, "ask", failures=[fails])],
+                second_failures=True,
+            )
+        )
+
+        met = [(case.failed_at, case.then_at) for case in runs if case.then_at]
+        brought_about = [
+            (case.failed_at, at)
+            for case in runs
+            if case.failed_at is not None and case.then_at is None
+            for at, call in enumerate(case.calls)
+            if call.args[2]
+        ]
+        assert met == brought_about, second
+
+
+@pytest.mark.parametrize("sent", [0, 1, 2])
+def test_a_second_failure_meets_what_other_tasks_do_about_the_first(sent: int):
+    """A task that reports what others met makes its reports from the line it
+    makes its other ones from."""
+    service = SimpleNamespace(fetch=lambda: None, report=lambda text: None)
+
+    async def target() -> None:
+        reports: asyncio.Queue[str | None] = asyncio.Queue()
+
+        async def fetching() -> None:
+            for _ in range(2):
+                try:
+                    service.fetch()
+                except Refused:
+                    await reports.put("failed")
+                    await reports.put("retrying")
+            for _ in range(sent):
+                await reports.put("done")
+            await reports.put(None)
+
+        async def reporting() -> None:
+            while (text := await reports.get()) is not None:
+                with contextlib.suppress(Refused):
+                    service.report(text)
+
+        await asyncio.gather(fetching(), reporting())
+
+    boundaries = [
+        Boundary(service, name, failures=[raises(Refused)])
+        for name in ("fetch", "report")
+    ]
+
+    met = [
+        (case.failed_at, case.then_call.args)
+        for case in cases(target, boundaries, second_failures=True)
+        if case.then_call is not None
+    ]
+
+    assert met == [(at, (text,)) for at in (0, 1) for text in ("failed", "retrying")]
 
 
 def test_the_later_of_two_calls_alike_is_the_one_made_without_the_failure():

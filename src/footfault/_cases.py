@@ -6,10 +6,13 @@ import asyncio
 import inspect
 import itertools
 import os
+import re
+import reprlib
 import sysconfig
 import threading
 import warnings
 import weakref
+from collections import Counter
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -23,7 +26,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -34,7 +37,7 @@ from contextlib import (
     suppress,
 )
 from dataclasses import dataclass, field, replace
-from functools import WRAPPER_ASSIGNMENTS, cached_property, partial
+from functools import WRAPPER_ASSIGNMENTS, cache, cached_property, partial
 from pathlib import Path
 from sys import _getframe
 from types import (
@@ -52,6 +55,7 @@ from types import (
     WrapperDescriptorType,
 )
 from typing import Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
+from weakref import ref
 
 _R = TypeVar("_R")
 _Wait = Literal["await", "enter", "enter async", "either", "future"]
@@ -72,12 +76,20 @@ class Failure:
     An answered failure lets the call be answered before `act` stands in
     for what it gives back, as when a service does what it was asked and
     its answer is lost on the way back.
+
+    A failure with `when` is one only of the calls it holds for, as of one
+    program among those a function runs. It is called with the arguments of
+    each call, and the others neither fail nor get a run of their own.
     """
 
     label: str
     act: Callable[..., object]
     lasting: bool = False
     answered: bool = False
+    when: Callable[..., object] | None = None
+
+    def __str__(self) -> str:
+        return self.label
 
 
 def _named(label: str, answered: bool) -> str:
@@ -89,6 +101,7 @@ def raises(
     *,
     lasting: bool = False,
     answered: bool = False,
+    when: Callable[..., object] | None = None,
 ) -> Failure:
     """
     A failure that raises the exception `make` builds.
@@ -99,6 +112,8 @@ def raises(
         lasting (bool): Fail every later call to the boundary as well.
         answered (bool): Answer the call first, then raise in place of
             what it gives back. An answer that raises raises that instead.
+        when (Callable[..., object] | None): Fail only the calls it holds
+            for. It is called with their arguments.
 
     Returns:
         Failure: The failure, labelled with the exception's repr.
@@ -108,7 +123,22 @@ def raises(
         __tracebackhide__ = True
         raise make()
 
-    return Failure(_named(repr(make()), answered), act, lasting, answered)
+    if isinstance(make, BaseException):
+        raise TypeError(
+            f"`raises` takes what builds the exception, as each run needs a new one:"
+            f" `raises(lambda: {make!r})`."
+        )
+    try:
+        label = repr(make())
+    except TypeError as error:
+        if isinstance(make, type):
+            error.add_note(
+                f"footfault: `{make.__name__}` cannot be made without arguments. Give"
+                f" `raises` a function that makes it: `raises(lambda:"
+                f" {make.__name__}(...))`."
+            )
+        raise
+    return Failure(_named(label, answered), act, lasting, answered, when)
 
 
 def returns(
@@ -117,6 +147,7 @@ def returns(
     *,
     lasting: bool = False,
     answered: bool = False,
+    when: Callable[..., object] | None = None,
 ) -> Failure:
     """
     A failure the call reports in what it returns, such as an exit code.
@@ -129,6 +160,8 @@ def returns(
         answered (bool): Answer the call first, then return what `make`
             builds in place of what it gives back. An answer that raises
             raises that instead.
+        when (Callable[..., object] | None): Fail only the calls it holds
+            for. It is called with their arguments.
 
     An exception `make` raises is a mistake in the test, not a failure of
     the call: it ends the runs, even if the code catches it.
@@ -136,7 +169,7 @@ def returns(
     Returns:
         Failure: The failure.
     """
-    return Failure(_named(label, answered), _Builds(make), lasting, answered)
+    return Failure(_named(label, answered), _Builds(make), lasting, answered, when)
 
 
 @dataclass(frozen=True, eq=False)
@@ -176,12 +209,28 @@ class Boundary:
     answer: Callable[..., object] | None = None
     failures: Sequence[Failure] = ()
 
+    @cached_property
+    def _chooses(self) -> bool:
+        """Whether some of its failures are only of the calls their `when` holds
+        for."""
+        return any(failure.when is not None for failure in self.failures)
+
+    def __post_init__(self) -> None:
+        given = self.failures
+        if not isinstance(given, Sequence) or not all(
+            isinstance(failure, Failure) for failure in given
+        ):
+            raise TypeError(
+                "`failures` takes a list of what `raises`, `returns` and `Failure`"
+                f" give, as `failures=[raises(OSError)]` does, and not {given!r}."
+            )
+
     def __str__(self) -> str:
         named = _own_text(self.owner, "__name__")
         return f"{named or type(self.owner).__name__}.{self.name}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class Call:
     """
     One call a run made: its boundary, its arguments, for a stream which
@@ -197,10 +246,22 @@ class Call:
     kwargs: dict[str, object]
     step: int | None = None
     failure: Failure | None = None
+    # The failures it can meet: those of its boundary whose `when` holds.
+    _ways: Sequence[Failure] = field(default=(), repr=False, compare=False)
+    # The lines that led to it and the task that made it, where they are asked
+    # for.
+    _lines: tuple[_Line, ...] = field(default=(), repr=False, compare=False)
+    _task: ref[asyncio.Task[object]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __str__(self) -> str:
         step = "" if self.step is None else f" step {self.step}"
-        return f"{self.boundary}{step}"
+        return f"{self.boundary}({_shown_arguments(self)}){step}"
+
+    def __repr__(self) -> str:
+        met = "" if self.failure is None else f" failing with {self.failure.label}"
+        return f"<Call to {self}{met}>"
 
 
 @dataclass
@@ -239,6 +300,11 @@ class Case(Generic[_R]):
     # The lines that led to each call that met a failure, by its position.
     _led_to: dict[int, list[_Line]] = field(
         default_factory=dict, init=False, repr=False, compare=False
+    )
+    # The lines that led to its calls, those of calls made alike kept once; None
+    # where they are not asked for.
+    _alike: dict[tuple[_Line, ...], tuple[_Line, ...]] | None = field(
+        default=None, init=False, repr=False, compare=False
     )
     # How the code waits for what each call gave, by its position, where the
     # call does nothing until then, in this run and in the one it is planned
@@ -282,7 +348,11 @@ class Case(Generic[_R]):
                 name.
         """
         if not any(boundary in (each, each.name) for each in self._boundaries):
-            raise ValueError(f"No boundary given to `cases` is {boundary}.")
+            names = ", ".join(sorted({repr(each.name) for each in self._boundaries}))
+            raise ValueError(
+                f"No boundary given to `cases` is {boundary}. Those given have the"
+                f" names {names}."
+            )
         return [
             call
             for call in self.failed_calls
@@ -290,20 +360,58 @@ class Case(Generic[_R]):
         ]
 
     def __str__(self) -> str:
-        if self.failed_at is None or self.failure is None:
-            return "no call failing"
-        said = _failing(self.failed_at, self.calls[self.failed_at], self.failure)
-        if self.then_at is None or self.then_failure is None:
-            return said
-        then = _failing(self.then_at, self.calls[self.then_at], self.then_failure)
-        return f"{said}, then {then}"
+        return _named_run(self, str)
+
+    def explain(self) -> str:
+        """
+        What happened in the run, in a few lines.
+
+        For a run that failed a call, this is what pytest shows when a test
+        fails looking at the case: the call and its failure, the lines of code
+        that made it, the calls made after it, and what the target returned.
+        For the run with none failing, it lists every call, which are those
+        the other runs fail, and the boundaries it did not call.
+
+        Returns:
+            str: The text.
+        """
+        lines = [str(self), *_story(self, _here())]
+        if self.failed_at is None:
+            here = _here()
+            for at, call in enumerate(self.calls):
+                place = _place(call._lines, here, most=1)
+                lines.append(
+                    f"call #{at} to {call}"
+                    + ("" if place is None else f" at {place}")
+                    + ("" if call._ways else " (has no failure)")
+                )
+            called = {call.boundary for call in self.calls}
+            missed = [str(each) for each in self._boundaries if each not in called]
+            if missed:
+                lines.append(f"not called: {', '.join(missed)}")
+        return "\n".join(
+            [*lines, f"the target returned {_brief(self.result, _RESULT)}"]
+        )
 
     # pytest shows an assertion message that is not a string by its repr,
     # so a case passed as one names its run only if its repr does.
     __repr__ = __str__
 
 
-def _failing(at: int, call: Call, failure: Failure) -> str:
+def _named_run(case: Case[_R], named: Callable[[Call], str] | None = None) -> str:
+    named = named or _named_call
+    failing = [
+        _failing(at, named(case.calls[at]), failure)
+        for at, failure in (
+            (case.failed_at, case.failure),
+            (case.then_at, case.then_failure),
+        )
+        if at is not None and failure is not None
+    ]
+    return ", then ".join(failing) or "no call failing"
+
+
+def _failing(at: int, call: str, failure: Failure) -> str:
     lasting = " from then on" if failure.lasting else ""
     return f"call #{at} to {call} failing with {failure.label}{lasting}"
 
@@ -321,7 +429,7 @@ class RunsDiffer(Exception):
 
 class NoBoundaryCalled(Exception):
     """
-    The run with no call failing called none of the boundaries that can fail.
+    The run with no call failing made no call that can fail.
 
     It leaves no call to fail, so the runs would test nothing. A boundary
     replaces the call on the owner it names, and code that looks the call
@@ -371,22 +479,20 @@ def cases(
     through the loop's default executor, as `asyncio.to_thread` does, runs
     to its end when it is handed, before anything else does, so that it
     makes its calls in the same order every run, unless `real_threads` is
-    given. What it raises comes
-    out where it is awaited, as from a thread.
+    given. What it raises comes out where it is awaited, as from a thread.
 
-    With `second_failures`, each case failing one call is followed by one
-    case per call that failure brought about and way that call can fail,
-    failing it as well: such as a retry, a resend, or a note saying the
-    first call failed. A call is brought about by the failure when it is
-    left over once the calls after the failure are matched, in order and
-    from the end, with the calls the run with none failing made after the
-    same point: what a run does to recover comes between, and what it does
-    after carries on as before. Calls are matched by their boundary, not
-    their arguments, so a call to recover that takes the place of a call to
-    the same boundary is not one the failure brought about. With
-    `second_failures="all"`, every call the run made after the failed one
-    is failed as well in turn, whether the failure brought it about or not,
-    such as a second store searched after the first failed.
+    With `second_failures`, the cases failing one call are followed by those
+    that fail another as well: each call the failure brought about, such as a
+    retry, a resend, or a note saying the first call failed, in each way it
+    can fail. A call is brought about by the failure when it is left over
+    once the calls after the failure are matched with those the run with none
+    failing made after the same point. Calls match when they are to one
+    boundary and made from the same lines of the code, whatever their
+    arguments: those of the task that met the failure in order, and those of
+    others by their number. With `second_failures="all"`, every call the run
+    made after the failed one is failed as well in turn, whether the failure
+    brought it about or not, such as a second store searched after the first
+    failed.
 
     Each case is yielded as soon as its run ends, so state the run left
     behind can be checked before the next run starts.
@@ -419,7 +525,8 @@ def cases(
         NoBoundaryCalled: The run with no call failing called none of the
             boundaries, or none of those that list failures.
         ValueError: Two boundaries name the same call, or one names
-            `object.__new__`, before anything runs.
+            `object.__new__`, before anything runs, or `second_failures` is
+            none of the values it can have.
         TypeError: `before` gave a coroutine, before the target runs, or an
             answer does not take the arguments of a call, whether or not the
             code under test caught what that raised.
@@ -433,6 +540,10 @@ def cases(
             nothing ran, as when a test calls `cases` without looping over
             what it gives.
     """
+    if second_failures not in (False, True, "all"):
+        raise ValueError(
+            f"`second_failures` is True, False, or 'all', and not {second_failures!r}."
+        )
     started: list[bool] = []
     runs = _followed(
         _cases(target, boundaries, before, second_failures, real_threads, started)
@@ -503,6 +614,9 @@ def _cases(
                 " replace calls every part of the process sees, so they go"
                 " one at a time."
             )
+        # Of the run with none failing, where its calls were made is told as well.
+        if plan is None or (second_failures is True and case.then_at is None):
+            case._alike = {}
         try:
             return _run(target, boundaries, before, real_threads, case, plan)
         finally:
@@ -513,6 +627,12 @@ def _cases(
     failing = [boundary for boundary in boundaries if boundary.failures]
     looked_for = failing or list(boundaries)
     called = {call.boundary for call in happy.calls}
+    if called & set(failing) and not any(call._ways for call in happy.calls):
+        raise NoBoundaryCalled(
+            "In the run with no call failing, the `when` of no failure held for any"
+            " call. It is called with the arguments of the call, which start with"
+            " the instance where the owner is a class."
+        )
     if not called & set(looked_for):
         if not boundaries:
             raise NoBoundaryCalled("No boundary is given, so there is no call to fail.")
@@ -523,71 +643,212 @@ def _cases(
             + _why_missed(target, missed, happy.result)
         )
     yield _shown(happy)
+    # The runs failing one call come first, so a promise that one failure breaks
+    # is seen broken by that one alone.
+    seconds: list[tuple[Case[object], int, Failure]] = []
     for position, call in enumerate(happy.calls):
-        for failure in call.boundary.failures:
+        for failure in call._ways:
             first = run(Case(position, failure), _Plan(happy, position, failure))
+            if second_failures:
+                after = (
+                    range(position + 1, len(first.calls))
+                    if second_failures == "all"
+                    else _brought_about(happy, first, position)
+                )
+                # The runs to come need to know which calls it made, and not
+                # what was in them, which can be large.
+                kept = _without_contents(first)
+                seconds.extend(
+                    (kept, then_at, then_failure)
+                    for then_at in after
+                    # One a lasting failure went on to fails already.
+                    if first.calls[then_at].failure is None
+                    for then_failure in first.calls[then_at]._ways
+                )
             yield _shown(first)
-            if not second_failures:
-                continue
-            after = (
-                range(position + 1, len(first.calls))
-                if second_failures == "all"
-                else _brought_about(happy, first, position)
-            )
-            for then_at in after:
-                then_boundary = first.calls[then_at].boundary
-                if failure.lasting and then_boundary is call.boundary:
-                    # It fails already, as every later call to it does.
-                    continue
-                for then_failure in then_boundary.failures:
-                    yield _shown(
-                        run(
-                            Case(
-                                position,
-                                failure,
-                                then_at=then_at,
-                                then_failure=then_failure,
-                            ),
-                            _Plan(first, then_at, then_failure),
-                        )
-                    )
+            del first
+    for kept, then_at, then_failure in seconds:
+        case = Case[object](
+            kept.failed_at, kept.failure, then_at=then_at, then_failure=then_failure
+        )
+        yield _shown(run(case, _Plan(kept, then_at, then_failure)))
+
+
+def _without_contents(case: Case[object]) -> Case[object]:
+    kept = Case[object](case.failed_at, case.failure)
+    kept.calls = [
+        Call(call.boundary, (), {}, call.step, _ways=call._ways) for call in case.calls
+    ]
+    kept._waits = case._waits
+    return kept
 
 
 # The case a test is looking at, or was as it left the loop over the cases.
 _LATEST: list[Case[object]] = []
 
 
+class _Tally:
+    """The runs a test looked at, and how many failed a call to each boundary
+    that can fail: a test that passes says nothing of what it tried."""
+
+    def __init__(self) -> None:
+        self.runs = 0
+        # By name, as the boundaries would keep alive what they are of.
+        self.failed: Counter[str] = Counter()
+
+    def clear(self) -> None:
+        self.runs = 0
+        self.failed.clear()
+
+    def count(self, case: Case[object]) -> None:
+        if case.failed_at is None:
+            self.failed.update(
+                {str(each): 0 for each in case._boundaries if each.failures}
+            )
+        self.runs += 1
+        for at in (case.failed_at, case.then_at):
+            if at is not None:
+                self.failed[str(case.calls[at].boundary)] += 1
+
+
+_TALLY = _Tally()
+
+
 def _followed(runs: Generator[Case[object]]) -> Generator[Case[object]]:
     __tracebackhide__ = True
     for case in runs:
         _LATEST[:] = [case]
+        _TALLY.count(case)
         yield case
         _LATEST.clear()
 
 
 def name_latest(error: BaseException, here: Path) -> None:
     """Note on what a test raised which case it was looking at, unless its
-    message is that case, and where the calls it failed were made, with paths
-    from `here`."""
+    message is that case, and what happened in its run, with paths from
+    `here`."""
     for case in _LATEST:
         # As the message, alone or first of a tuple, it comes first already.
         said = isinstance(error, AssertionError) and str(error).lstrip("(")
         if not said or not said.startswith(str(case)):
             error.add_note(f"footfault: {case}")
-        _tell_places(error, case, here)
+        for line in _story(case, here):
+            error.add_note(f"footfault: {line}")
+        error.add_note(f"footfault: the target returned {_brief(case.result, _RESULT)}")
 
 
-def _place(lines: Sequence[_Line], here: Path | None) -> str | None:
-    """Where a call was made: the nearest line of the code under test or its
+def _tell(error: BaseException, case: Case[object]) -> None:
+    """Note on what ended a run which run it was, and what happened in it. The
+    calls it replaced are back by then."""
+    for line in (str(case), *_story(case, _here())):
+        error.add_note(f"footfault: {line}")
+
+
+def _here() -> Path | None:
+    # The run may have left a directory that is gone.
+    with suppress(OSError):
+        return Path.cwd()
+    return None
+
+
+def _story(case: Case[_R], here: Path | None) -> Iterator[str]:
+    """Where the calls a run failed were made, and the calls it went on to."""
+    failed = [
+        at
+        for at in (case.failed_at, case.then_at)
+        if at is not None and at < len(case.calls)
+    ]
+    for at, until in itertools.pairwise([*failed, len(case.calls)]):
+        place = _place(case._led_to.get(at, []), here)
+        if place is not None:
+            yield f"call #{at} was made at {place}"
+        later = [
+            f"{call} (failed)" if call.failure is not None else str(call)
+            for call in case.calls[at + 1 : until]
+        ]
+        if len(later) > 6:
+            # How it began and how it ended tell the most.
+            later[3:-2] = [f"{len(later) - 5} more"]
+        if later or until == len(case.calls):
+            yield f"after that: {', '.join(later) or 'no more calls'}"
+
+
+class _Brief(reprlib.Repr):
+    """Short reprs that are the same in every run of a test."""
+
+    def __init__(self, most: int) -> None:
+        super().__init__()
+        self.maxlevel = 3
+        self.maxlist = self.maxtuple = self.maxdict = self.maxset = 6
+        self.maxstring = self.maxlong = self.most = most
+        # Cut further below, once the address in it, if any, is gone.
+        self.maxother = 5 * most
+
+    def repr_instance(self, x: object, level: int) -> str:
+        kind = type(x)
+        if kind.__repr__ is object.__repr__:
+            return f"<{kind.__name__}>"
+        if isinstance(x, bytes | bytearray):
+            # Its whole repr can be large.
+            x = x[: self.maxother]
+        said = re.sub(r" at 0x[0-9a-fA-F]+", "", super().repr_instance(x, level))
+        # Both ends tell more than the start alone, as of a path.
+        half = self.most // 2
+        return (
+            said
+            if len(said) <= self.most
+            else f"{said[: half - 2]}...{said[1 - half :]}"
+        )
+
+
+_ARGUMENT = _Brief(40)
+_RESULT = _Brief(120)
+
+
+def _brief(value: object, by: _Brief = _ARGUMENT) -> str:
+    said = by.repr(value)
+    most = 2 * by.most
+    return said if len(said) <= most else said[: most - 3] + "..."
+
+
+def _shown_arguments(call: Call) -> str:
+    """The arguments the code gave, as many as fit on a line with the rest."""
+    given = call.args
+    owner = call.boundary.owner
+    if isinstance(owner, type) and given:
+        held = inspect.getattr_static(owner, call.boundary.name, None)
+        first = given[0]
+        kind = first if isinstance(first, type) else type(first)
+        if not isinstance(held, staticmethod) and issubclass(kind, owner):
+            # What the call is bound to.
+            given = given[1:]
+    named = [f"{name}={_brief(value)}" for name, value in call.kwargs.items()]
+    shown: list[str] = []
+    room = 80
+    for said in [*map(_brief, given), *named]:
+        room -= len(said) + 2
+        if shown and room < 0:
+            return ", ".join([*shown, "..."])
+        shown.append(said)
+    return ", ".join(shown)
+
+
+def _place(lines: Sequence[_Line], here: Path | None, most: int = 3) -> str | None:
+    """Where a call was made: the nearest lines of the code under test or its
     tests, or, where only a library's led to the call, as in a task it started,
     the nearest of those."""
     for wanted in ("code", "library"):
+        found: list[str] = []
         for file, line, function in lines:
             if _whose(file) == wanted:
                 path = Path(file)
                 if here is not None and path.is_relative_to(here):
                     path = path.relative_to(here)
-                return f"{path}:{line} in {function}"
+                found.append(f"{path}:{line} in {function}")
+                if len(found) == most:
+                    break
+        if found:
+            return ", from ".join(found)
     return None
 
 
@@ -596,41 +857,39 @@ def _directories(*names: str) -> tuple[str, ...]:
     return tuple(os.path.realpath(paths[name]) + os.sep for name in names)
 
 
-_LIBRARIES = _directories("purelib", "platlib")
-_STANDARD = (*_directories("stdlib", "platstdlib"), os.path.realpath(__file__))
+@cache
+def _installed() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Where the libraries are, and where Python and footfault are."""
+    return (
+        _directories("purelib", "platlib"),
+        (*_directories("stdlib", "platstdlib"), os.path.realpath(__file__)),
+    )
 
 
 def _whose(file: str) -> Literal["code", "library", "python"]:
     """Whose a file is; footfault's own counts as Python's."""
     path = os.path.realpath(file)
-    if path.startswith(_LIBRARIES):
+    libraries, python = _installed()
+    if path.startswith(libraries):
         return "library"
-    if path.startswith(_STANDARD) or file.startswith("<"):
+    if path.startswith(python) or file.startswith("<"):
         return "python"
     return "code"
 
 
 def forget_latest() -> None:
-    """Leave no case for a later test to be taken for looking at."""
+    """Leave no case for a later test to be taken for looking at, or to count."""
     _LATEST.clear()
+    _TALLY.clear()
 
 
-def _tell(error: BaseException, case: Case[object]) -> None:
-    """Note on what ended a run which run it was, and where the calls it
-    failed were made. The calls it replaced are back by then."""
-    error.add_note(f"footfault: {case}")
-    here = None
-    # The run may have left a directory that is gone.
-    with suppress(OSError):
-        here = Path.cwd()
-    _tell_places(error, case, here)
-
-
-def _tell_places(error: BaseException, case: Case[object], here: Path | None) -> None:
-    for at in (case.failed_at, case.then_at):
-        place = None if at is None else _place(case._led_to.get(at, []), here)
-        if place is not None:
-            error.add_note(f"footfault: call #{at} was made at {place}")
+def tally() -> str | None:
+    """What the test tried since then, if it looked at any case."""
+    if not _TALLY.runs:
+        return None
+    said = ", ".join(f"{name} x{times}" for name, times in _TALLY.failed.items())
+    runs = "1 run" if _TALLY.runs == 1 else f"{_TALLY.runs} runs"
+    return f"{runs}, failing {said or 'nothing'}"
 
 
 def _why_missed(
@@ -700,11 +959,33 @@ def _shown(case: Case[_R]) -> Case[_R]:
 def _brought_about(
     happy: Case[object], failed: Case[object], failed_at: int
 ) -> list[int]:
-    """The positions of the calls in `failed` its failure brought about."""
-    start = failed_at + 1
-    expected = [_key(call) for call in happy.calls[start:]]
-    after = [_key(call) for call in failed.calls[start:]]
-    return [start + at for at in _left_over(expected, after)]
+    """The positions of the calls in `failed` its failure brought about: those
+    the run with none failing did not make from the same lines of the code. The
+    task that met the failure goes on in order; the others take turns with it
+    that the failure changes, so theirs are only counted."""
+    code: dict[tuple[_Line, ...], tuple[_Line, ...]] = {}
+    whose = cache(_whose)
+
+    def kinds(case: Case[object], *, same_task: bool) -> dict[int, tuple[object, ...]]:
+        found: dict[int, tuple[object, ...]] = {}
+        task = case.calls[failed_at]._task
+        for at, call in enumerate(case.calls):
+            if at <= failed_at or (call._task is task) is not same_task:
+                continue
+            if call._lines not in code:
+                code[call._lines] = tuple(
+                    line for line in call._lines if whose(line[0]) == "code"
+                )
+            found[at] = (*_key(call), *map(id, call._ways), code[call._lines])
+        return found
+
+    over: list[int] = []
+    for same_task, unmatched in ((True, _left_over), (False, _more_of)):
+        after = kinds(failed, same_task=same_task)
+        expected = list(kinds(happy, same_task=same_task).values())
+        at = list(after)
+        over += [at[one] for one in unmatched(expected, list(after.values()))]
+    return sorted(over)
 
 
 def _left_over(expected: Sequence[_K], after: Sequence[_K]) -> list[int]:
@@ -737,6 +1018,20 @@ def _left_over(expected: Sequence[_K], after: Sequence[_K]) -> list[int]:
             right -= 1
             over.add(kept[right])
     return sorted(over)
+
+
+def _more_of(expected: Sequence[_K], after: Sequence[_K]) -> list[int]:
+    """The positions in `after` of the calls there are more of than in
+    `expected`. Of those alike, the earlier are left over. Their order does not
+    count, as a failure changes the turns tasks take."""
+    more = Counter(after)
+    more.subtract(expected)
+    over: list[int] = []
+    for at, call in enumerate(after):
+        if more[call] > 0:
+            more[call] -= 1
+            over.append(at)
+    return over
 
 
 def _run(
@@ -778,7 +1073,7 @@ def _run(
                 _refuse_in_a_loop(result)
                 with asyncio.Runner() as runner:
                     if not real_threads:
-                        runner.get_loop().set_default_executor(_OneAtATime())
+                        _take_turns(runner.get_loop())
                     result = runner.run(result)
             case.result = result
             if case._mistakes:
@@ -807,6 +1102,32 @@ def _run(
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
+
+
+def _take_turns(loop: asyncio.AbstractEventLoop) -> None:
+    """Have the work handed to a thread run to its end before the loop goes on.
+
+    The executor is made as the first work comes, as a loop that has one takes
+    a thread of its own to shut it down, longer than most runs take."""
+    hand, choose = loop.run_in_executor, loop.set_default_executor
+
+    def set_default_executor(executor: Executor) -> None:
+        del loop.run_in_executor, loop.set_default_executor
+        choose(executor)
+
+    def run_in_executor(
+        executor: Executor | None, func: Callable[..., _T], *args: object
+    ) -> asyncio.Future[_T]:
+        if executor is None and "run_in_executor" in vars(loop):
+            set_default_executor(_OneAtATime())
+        return hand(executor, func, *args)
+
+    try:
+        loop.run_in_executor = run_in_executor
+        loop.set_default_executor = set_default_executor
+    except AttributeError:
+        # A loop written in C, such as uvloop's, does not let them be replaced.
+        choose(_OneAtATime())
 
 
 class _OneAtATime(ThreadPoolExecutor):
@@ -840,18 +1161,31 @@ class _Plan:
                 said = f"{meant} ended after {at} calls"
             elif _key(case.calls[at]) != _key(call):
                 made = case.calls[at]
-                other = " another boundary named" if str(made) == str(call) else ""
-                said = f"to{other} {made} in {meant}"
+                alike = _named_call(made) == _named_call(call)
+                other = " another boundary named" if alike else ""
+                said = f"to{other} {_named_call(made)} in {meant}"
+            elif at == self.at and self.failure not in case.calls[at]._ways:
+                said = (
+                    "its arguments were others, for which the `when` of the failure"
+                    f" does not hold, in {meant}"
+                )
             else:
                 continue
             return (
-                f"Call #{at} was to {call} in the run with {self.from_run},"
+                f"Call #{at} was to {_named_call(call)} in the run with"
+                f" {_named_run(self.from_run)},"
                 f" but {said}. Each run must make the same calls in the same"
                 " order up to the call it fails: forget in `before` what an"
                 " earlier run left behind, and run work handed to threads one"
                 " at a time."
             )
         return None
+
+
+def _named_call(call: Call) -> str:
+    """The call without its arguments, which runs are not compared by."""
+    step = "" if call.step is None else f" step {call.step}"
+    return f"{call.boundary}{step}"
 
 
 def _key(call: Call) -> tuple[Boundary, int | None]:
@@ -1250,7 +1584,7 @@ def _stand_in(
     def call(*args: object, **kwargs: object) -> object:
         __tracebackhide__ = True
         args = (*bound_to, *args[unrecorded:])
-        at = _record(case, Call(boundary, args, kwargs))
+        at = _record(case, boundary, args, kwargs)
         failure = case.calls[at].failure
         if failure is not None and not failure.answered:
             given = None
@@ -1279,7 +1613,7 @@ def _stand_in(
     async def call_async(*args: object, **kwargs: object) -> object:
         __tracebackhide__ = True
         args = (*bound_to, *args[unrecorded:])
-        failure = case.calls[_record(case, Call(boundary, args, kwargs))].failure
+        failure = case.calls[_record(case, boundary, args, kwargs)].failure
         if failure is None or failure.answered:
             given = await _resolved(answer(*args, **kwargs))
             if failure is None:
@@ -1310,7 +1644,7 @@ def _stand_in(
                     _close_with(closing, items)
                 take = partial(anext, items)
                 for step in itertools.count():
-                    at = _record(case, Call(boundary, args, kwargs, step))
+                    at = _record(case, boundary, args, kwargs, step)
                     failure = case.calls[at].failure
                     item: object = None
                     # A failing step takes its item too, as one lost on the way.
@@ -1321,7 +1655,11 @@ def _stand_in(
                     else:
                         ended = False
                     if failure is not None:
-                        item = await _resolved(_failed(case, failure, args, kwargs))
+                        try:
+                            item = await _resolved(_failed(case, failure, args, kwargs))
+                        except StopAsyncIteration:
+                            # It fails by ending there, as one cut short does.
+                            return
                     elif ended:
                         return
                     try:
@@ -1359,7 +1697,7 @@ def _stand_in(
                     closing.callback(items.close)
                 take = partial(next, items)
                 for step in itertools.count():
-                    at = _record(case, Call(boundary, args, kwargs, step))
+                    at = _record(case, boundary, args, kwargs, step)
                     failure = case.calls[at].failure
                     item: object = None
                     value: object = None
@@ -1371,7 +1709,10 @@ def _stand_in(
                     else:
                         ended = False
                     if failure is not None:
-                        item = _failed(case, failure, args, kwargs)
+                        try:
+                            item = _failed(case, failure, args, kwargs)
+                        except StopIteration as end:
+                            return end.value
                     elif ended:
                         return value
                     try:
@@ -1749,13 +2090,31 @@ def _leading_here() -> list[_Line]:
     return lines
 
 
-def _record(case: Case[object], call: Call) -> int:
+def _record(
+    case: Case[object],
+    boundary: Boundary,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    step: int | None = None,
+) -> int:
     """Record a call with the failure it meets, if it is one to fail, and
     give its position."""
+    __tracebackhide__ = True
+    ways = _ways(case, boundary, args, kwargs)
+    lines, task = (), None
+    if case._alike is not None:
+        lines = tuple(_leading_here())
+        lines = case._alike.setdefault(lines, lines)
+        with suppress(RuntimeError):
+            # Kept, a task would keep open what it left open.
+            current = asyncio.current_task()
+            task = None if current is None else ref(current)
     # Calls made from threads at once still each take their own position.
     with _RECORDING:
-        failure = _meets(case, call)
-        case.calls.append(replace(call, failure=failure))
+        failure = _meets(case, boundary, step, ways)
+        case.calls.append(
+            Call(boundary, args, kwargs, step, failure, ways, lines, task)
+        )
         at = len(case.calls) - 1
         if failure is not None:
             case._led_to[at] = _leading_here()
@@ -1766,25 +2125,56 @@ _RECORDING = threading.Lock()
 _RUNNING = threading.Lock()
 
 
-def _meets(case: Case[object], call: Call) -> Failure | None:
-    """The failure the next call of `case`, `call`, meets, if any."""
+def _ways(
+    case: Case[object],
+    boundary: Boundary,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> Sequence[Failure]:
+    """The failures of `boundary` a call with the arguments can meet, asked as it
+    is made: the code can change what it gave later."""
+    __tracebackhide__ = True
+    if not boundary._chooses:
+        return boundary.failures
+    try:
+        return [
+            failure
+            for failure in boundary.failures
+            if failure.when is None or failure.when(*args, **kwargs)
+        ]
+    except Exception as error:
+        error.add_note(
+            f"footfault: raised by the `when` of a failure of {boundary}, which is"
+            " called with the arguments of each call to it."
+        )
+        case._mistakes.append(error)
+        raise
+
+
+def _meets(
+    case: Case[object],
+    boundary: Boundary,
+    step: int | None,
+    ways: Sequence[Failure],
+) -> Failure | None:
+    """The failure the next call of `case`, which can fail in `ways`, meets."""
     at = len(case.calls)
     for failed_at, failure in (
         (case.failed_at, case.failure),
         (case.then_at, case.then_failure),
     ):
-        if failed_at is None or failure is None:
+        if failed_at is None or failure is None or failure not in ways:
             continue
         if at == failed_at:
-            if case._planned[at] == _key(call):
+            if case._planned[at] == (boundary, step):
                 return failure
         elif (
             failure.lasting
             and at > failed_at
             and case.calls[failed_at].failure is failure
-            and call.boundary is case.calls[failed_at].boundary
+            and boundary is case.calls[failed_at].boundary
             # A call that gives a stream is failed at the steps of the stream.
-            and (call.step is not None or case.calls[failed_at].step is None)
+            and (step is not None or case.calls[failed_at].step is None)
         ):
             return failure
     return None

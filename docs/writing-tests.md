@@ -1,0 +1,208 @@
+# Writing tests that find bugs
+
+A test with footfault finds a bug when a run goes down the path the bug is on, and a promise breaks there. This guide is about both: choosing what fails, and saying what must hold.
+
+The [examples](examples.md) show whole tests.
+
+- [Answer the calls](#answer-the-calls)
+- [Choose the failures](#choose-the-failures)
+- [Choose the promise](#choose-the-promise)
+- [Test async code](#test-async-code)
+- [Test code that can hang](#test-code-that-can-hang)
+- [Fail what the code does about a failure](#fail-what-the-code-does-about-a-failure)
+- [Read a failing test](#read-a-failing-test)
+- [See every run that breaks a promise](#see-every-run-that-breaks-a-promise)
+- [Check that the test can fail](#check-that-the-test-can-fail)
+
+## Answer the calls
+
+For a call that only returns something, give the boundary an `answer`.
+
+For a service that remembers things, write a fake that remembers them too, and make its methods the boundaries, with no `answer`. The promise can then be about what the service holds:
+
+```python
+slack = FakeSlack()
+boundaries = [
+    Boundary(slack, name, failures=[raises(TimeoutError)])
+    for name in ("chat_postMessage", "chat_update", "reactions_add")
+]
+for case in cases(lambda: reply(slack), boundaries, before=slack.reset):
+    assert not slack.reactions
+```
+
+Keep as much of the real client as you can, so that its own code runs too: subclass it, or give it a fake transport, as in the [HTTP example](examples.md#an-http-client-that-retries). With a method of the fake for each thing the service does, the output says which of them failed. A real thing that can run in the test, such as a file in a temporary directory or a local HTTP server, needs no fake: name the call that reaches it, and leave out `answer`.
+
+**A fake must not call a boundary itself.** Its calls are counted and failed like those of the code. This is easy to miss with files: if `Path.write_text` is a boundary, a fake build tool that writes its output with it fails too. Have it use `open`.
+
+## Choose the failures
+
+List what the library really raises, and what the service really answers with:
+
+| Call | Failures |
+|---|---|
+| `subprocess.run` | a `CompletedProcess` with a nonzero exit code, `subprocess.TimeoutExpired`, `FileNotFoundError` |
+| `httpx` | `httpx.ConnectError`, `httpx.ReadTimeout`, `httpx.RemoteProtocolError`, `httpx.Response(503, request=httpx.Request("GET", url))` (without `request`, its `raise_for_status()` raises `RuntimeError`) |
+| `botocore` | `ClientError` with a code such as `ThrottlingException`, `EndpointConnectionError`, `ReadTimeoutError`, `ConnectionClosedError` |
+| a stream | what the library raises when the connection drops, and `raises(StopAsyncIteration)`, with which it just ends early |
+| `slack_sdk`, async | `SlackApiError` with an error code, `aiohttp.ServerDisconnectedError`, `TimeoutError` |
+| files | `PermissionError`, `OSError(errno.ENOSPC, "No space left on device")` |
+
+Fail as the real call would with the arguments it gets. `shutil.rmtree(path, ignore_errors=True)` never raises, and `subprocess.run` raises `CalledProcessError` only with `check=True`.
+
+Then go through these:
+
+- **A call that changes something** also needs `answered=True`: the work is done, and the code cannot tell. This is where things happen twice.
+- **A call the code retries** also needs `lasting=True`. A retry gets past a single failure, so nothing else reaches the code behind the last attempt. Make the wait between retries short in the test.
+- **An answer the code is meant to act on is not a failure.** If a 404 means "not published yet", answer with it in a test of its own.
+- **A failure of some calls only**, such as one program among those `subprocess.run` runs, takes `when`. It is called with the arguments of each call, and the calls it does not hold for get no run:
+
+  ```python
+  returns(
+      "rsync exits 23",
+      lambda: subprocess.CompletedProcess([], 23, "", ""),
+      when=lambda args, **_: args[0] == "rsync",
+  )
+  ```
+
+- **Two failures of the same exception** are told apart in the output by their messages, so give them different ones.
+
+### Write a failure of your own
+
+`Failure(label, act)` takes a function that gets the call's arguments, and raises or returns as the call would. It can do part of the work first:
+
+```python
+def half_written(path, text, *args, **kwargs):
+    with open(path, "w") as file:
+        file.write(text[: len(text) // 2])
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+Boundary(Path, "write_text", failures=[Failure("half written", half_written)])
+```
+
+or, for an async call or a stream, never come back:
+
+```python
+async def hang(*args, **kwargs):
+    await asyncio.Event().wait()
+
+
+Failure("hangs", hang)
+```
+
+## Choose the promise
+
+Most promises have one of these shapes:
+
+| Promise | How to check it | A bug it finds |
+|---|---|---|
+| All or nothing | The state is that of a run with nothing failing, or as it was before | Files left by a half-finished job |
+| Nothing is left open | In `target`, count what is open and return the count | A stream closed only when it is read to its end |
+| Nothing happens twice | Count what arrived for each thing sent | A resend after an answer that was lost |
+| It says so when it fails | A result that is not whole says it is not | An error reported as "nothing found" |
+| It recovers | After a failure that passes, the result is whole | A retry that skips an item |
+
+Some habits help:
+
+- **Compare with the run in which nothing fails.** It comes first, so it can say what a whole result is:
+
+  ```python
+  runs = cases(target, boundaries, before=reset)
+  whole = next(runs).result
+  for case in runs:
+      assert case.result == whole or case.result.error
+  ```
+
+- **Check both directions.** "Everything marked as uploaded is there" misses an upload that was never marked. Add "everything there is marked".
+- **Say how each kind of failure must end.** "The reply is whole, or it ends with a note" is kept by code that retries what it should not. Use a test for each, such as one with failures that pass and one with failures that stay, or keep the failures in names and look at `case.failure is TIMED_OUT`. The [HTTP example](examples.md#an-http-client-that-retries) has two tests.
+- **Allow for a lost answer.** After a failure with `answered=True`, the work may be there or not, and the code cannot know. Allow both unless it can check.
+- **Leave out runs in which the promise cannot hold.** If deleting a file is what failed, the file is still there: `if not case.failed("unlink"):`.
+- **Do a second go in `target`.** In the loop, the calls are the real ones again. To check that the code recovers when it is run once more, have `target` run it twice.
+- **Look at every call that failed.** With `lasting` or `second_failures`, more than one does. `case.failed_calls` has them all; `case.failure` is only the first.
+
+## Test async code
+
+Count what is open **inside `target`**, before it returns. When the event loop ends, it closes what was left open, and it looks as if the code had done it.
+
+A stream the code just drops can be closed even earlier, by the loop, as soon as another task gets a turn. To tell that from the code closing it, note who does:
+
+```python
+async def events():
+    opened_by = asyncio.current_task()
+    try:
+        yield "a"
+        yield "b"
+    finally:
+        if asyncio.current_task() is not opened_by:
+            dropped.append("events")
+```
+
+**To have tasks take turns, let the answers wait.** An answer that awaits nothing gives no other task a turn, so tasks that should overlap run one after the other. Put `await asyncio.sleep(0)` in the methods of the fake. A call that fails returns at once too, unless it is `answered=True` or its `Failure` has an `async def` that waits.
+
+## Test code that can hang
+
+Where a failure can leave the code waiting for something that never comes, set a time limit, and the test fails and names the run rather than hang. In async code, put `async with asyncio.timeout(5):` in `target`. For other code, use [pytest-timeout](https://pypi.org/project/pytest-timeout/), or stop the test with Ctrl-C: both name the run. Each run that hangs waits for the whole limit, so keep it short, and give the code's own time limits a short value in the test.
+
+## Fail what the code does about a failure
+
+After a failure, code does more: it retries, deletes what it made, or posts a note. Those calls succeed unless you ask for them to fail as well:
+
+```python
+for case in cases(target, boundaries, second_failures=True):
+    ...
+```
+
+Once every call has failed alone, this adds runs that fail one call and then, in turn, each extra call the failure caused, one the code does not make when nothing fails. Get the test to pass without it first: a bug that one failure shows is easier to read there.
+
+`second_failures="all"` fails every later call as the second one, whether the failure brought it about or not, such as the second of two stores that are searched in turn. That is many more runs.
+
+## Read a failing test
+
+With pytest, a test that fails while looking at a case shows what happened in that run:
+
+```text
+E   footfault: call #2 to subprocess.run(['rsync', 'shop.dump', 'backup:']) failing with exit 23
+E   footfault: call #2 was made at backup.py:42 in run, from backup.py:88 in upload, from backup.py:120 in main
+E   footfault: after that: subprocess.run(['rm', 'shop.dump'])
+E   footfault: the target returned 0
+```
+
+`from then on` after a failure means it was a `lasting` one, and `after answering` an `answered` one. In "after that", `(failed)` marks a later call that met a failure too.
+
+Arguments are shown as they are after the run, and cut to fit the line. Do not put real credentials in a test: they would show here.
+
+With unittest, or for a case kept in a list, give the text yourself. `str(case)` is the first line, and `case.explain()` all of them:
+
+```python
+class TestBackup(unittest.TestCase):
+    def test_exit_code_is_true(self):
+        for case in cases(main, boundaries):
+            with self.subTest(str(case)):
+                self.assertEqual(case.result == 0, is_backed_up(), case.explain())
+```
+
+## See every run that breaks a promise
+
+An assertion that fails ends the test at the first run that breaks it. With subtests the others run too, and which ones break often tells the cause. `subTest` above does this for unittest; pytest has `subtests` from version 9:
+
+```python
+def test_exit_code_is_true(subtests):
+    for case in cases(main, boundaries):
+        with subtests.test(str(case)):
+            assert (case.result == 0) == is_backed_up()
+```
+
+Put the `with` in the loop itself. In a helper that yields the cases, it cannot catch what the test raises. What `target` raises still ends the runs: have it catch and return the exception.
+
+## Check that the test can fail
+
+A passing test does not show whether a path was reached. Three checks do:
+
+- **Run pytest with `-v`.** It ends with what each passing test tried. A boundary with `x0` was never failed:
+
+  ```text
+  test_backup.py::test_the_exit_code_is_true: 13 runs, failing subprocess.run x9, os.replace x3, Path.unlink x0
+  ```
+
+- **Look at what gets failed.** `print(next(cases(target, boundaries)).explain())` lists the calls that are failed, and the boundaries that were not called. One that is called only after a failure, such as a clean-up, needs `second_failures=True`.
+- **Break the code on purpose.** Take out a clean-up, catch the wrong exception, report success after the last retry. If the test still passes, it needs another promise, another failure, or `second_failures`.
