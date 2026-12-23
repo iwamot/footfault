@@ -73,7 +73,15 @@ One run.
 | `calls` | Every call the run made, in order. |
 | `failed_at`, `then_at` | The positions of the failed calls in `calls`. |
 | `str(case)` | One line: which call failed, and how. |
-| `case.explain()` | A few lines: that, where the call was made, what was called after it, and `result`. For the run with nothing failing, every call it made, and the boundaries it did not call. |
+| `case.explain()` | A few lines: that, where the call was made, what was called after it, and `result`. For the run with nothing failing, every call it made, the boundaries it did not call, and [what else it used outside the process](#calls-that-are-not-among-the-boundaries). |
+
+### Calls that are not among the boundaries
+
+In the run with nothing failing, footfault notes what the code opens, changes, starts, or connects to, and lists what no boundary covers: files and directories, programs, sockets, and SQLite databases. Each line of code is listed once for each function it calls.
+
+- The name is that of the function your code calls, such as `subprocess.run` or `Path.write_text`. Name its owner as [your code looks it up](boundaries.md#choose-the-owner). A bare `open` is `Boundary(builtins, "open")`.
+- Python reports these calls to [audit hooks](https://docs.python.org/3/library/audit_events.html). A library written in C may not report its own.
+- Left out are what a boundary's own call does, imports, and files read from Python, a library, or the system, such as certificates and time zones.
 
 ## `Call`
 
@@ -92,6 +100,6 @@ A call whose answer raised, under a failure with `answered=True`, still has that
 
 footfault comes with a plugin that needs no setup. When a test fails while it looks at a case, in the loop or after leaving it, the text of `case.explain()` is added to the error. If the assertion's message is the case, as in `assert ok, case`, the first line is not repeated.
 
-With `-v`, pytest ends with a line for each passing test that looked at cases: how many runs there were, and how many of them failed a call to each boundary.
+With `-v`, pytest ends with a line for each passing test that looked at cases: how many runs there were, how many of them failed a call to each boundary, and the first calls that are not among the boundaries.
 
 A case taken out of a list is not known to be looked at. Give it as the message: `assert not broken, broken[0].explain()`.

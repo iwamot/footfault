@@ -140,7 +140,7 @@ A promise can depend on what failed: `if not case.failed("delete"):` skips the r
 
 **Retries, clean-ups, and error messages** are called only after a failure. To fail them too, give `second_failures=True`.
 
-**To see what is tested**, print the first case: `print(next(cases(target, boundaries)).explain())` lists the calls that the other runs fail. `pytest -v` ends with how many runs each test made, and what they failed.
+**To see what is tested**, print the first case: `print(next(cases(target, boundaries)).explain())` lists the calls that the other runs fail, and the files, programs, and connections the code used that you gave no boundary for. `pytest -v` ends with how many runs each test made, and what they failed.
 
 ## Going further
 

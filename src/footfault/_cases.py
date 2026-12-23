@@ -57,6 +57,8 @@ from types import (
 from typing import Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
 from weakref import ref
 
+from footfault._outside import Made, Outside, called, unwatch, watch
+
 _R = TypeVar("_R")
 _Wait = Literal["await", "enter", "enter async", "either", "future"]
 _K = TypeVar("_K", bound=Hashable)
@@ -315,6 +317,10 @@ class Case(Generic[_R]):
     _planned_waits: dict[int, _Wait] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    # The outside calls it made, where they are asked for.
+    _outside: Outside | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def failed_call(self) -> Call | None:
@@ -370,7 +376,8 @@ class Case(Generic[_R]):
         fails looking at the case: the call and its failure, the lines of code
         that made it, the calls made after it, and what the target returned.
         For the run with none failing, it lists every call, which are those
-        the other runs fail, and the boundaries it did not call.
+        the other runs fail, the boundaries it did not call, and what it called
+        outside the process that is not among them, such as a file it opened.
 
         Returns:
             str: The text.
@@ -389,6 +396,7 @@ class Case(Generic[_R]):
             missed = [str(each) for each in self._boundaries if each not in called]
             if missed:
                 lines.append(f"not called: {', '.join(missed)}")
+            lines += [f"not among the boundaries: {each}" for each in _beyond(self)]
         return "\n".join(
             [*lines, f"the target returned {_brief(self.result, _RESULT)}"]
         )
@@ -622,7 +630,9 @@ def _cases(
         finally:
             _RUNNING.release()
 
-    happy = run(Case())
+    happy = Case[object]()
+    happy._outside = Outside(_run.__code__)
+    happy = run(happy)
     # Boundaries that only answer are left out when some list failures.
     failing = [boundary for boundary in boundaries if boundary.failures]
     looked_for = failing or list(boundaries)
@@ -634,13 +644,18 @@ def _cases(
             " the instance where the owner is a class."
         )
     if not called & set(looked_for):
+        beyond = [f"\n  {each}" for each in _beyond(happy)]
+        instead = "".join([" It called these:", *beyond]) if beyond else ""
         if not boundaries:
-            raise NoBoundaryCalled("No boundary is given, so there is no call to fail.")
+            raise NoBoundaryCalled(
+                "No boundary is given, so there is no call to fail." + instead
+            )
         missed = looked_for if happy.calls else boundaries
         names = ", ".join(str(boundary) for boundary in missed)
         raise NoBoundaryCalled(
             f"The run with no call failing called none of {names}."
             + _why_missed(target, missed, happy.result)
+            + instead
         )
     yield _shown(happy)
     # The runs failing one call come first, so a promise that one failure breaks
@@ -695,16 +710,20 @@ class _Tally:
         self.runs = 0
         # By name, as the boundaries would keep alive what they are of.
         self.failed: Counter[str] = Counter()
+        # What the runs called that is no boundary, each once.
+        self.beyond: dict[str, None] = {}
 
     def clear(self) -> None:
         self.runs = 0
         self.failed.clear()
+        self.beyond.clear()
 
     def count(self, case: Case[object]) -> None:
         if case.failed_at is None:
             self.failed.update(
                 {str(each): 0 for each in case._boundaries if each.failures}
             )
+            self.beyond.update(dict.fromkeys(_beyond(case, given=False)))
         self.runs += 1
         for at in (case.failed_at, case.then_at):
             if at is not None:
@@ -852,6 +871,55 @@ def _place(lines: Sequence[_Line], here: Path | None, most: int = 3) -> str | No
     return None
 
 
+# Where the system keeps what programs read, such as time zones and certificates.
+_SYSTEM = ("/etc/", "/proc/", "/sys/", "/usr/")
+
+
+def _beyond(case: Case[_R], *, given: bool = True) -> list[str]:
+    """What a run called outside the process that is not among its boundaries, by
+    the nearest line of the code under test, or of a library where none of its
+    lines led to it."""
+    here = _here()
+    found: dict[str, str] = {}
+    outside = case._outside or Outside(_run.__code__)
+    for steps, call in list(outside.calls.items()):
+        whose = [_whose(step.file) for step in steps]
+        if any(
+            # Made by a boundary's call, to import a module, or to show the
+            # lines of a traceback.
+            step.module in (__name__, "linecache", "traceback")
+            or step.file.startswith("<frozen importlib")
+            for step in steps
+        ) or _comes_along(call):
+            continue
+        kinds = ("code",) if steps in outside.apart else ("code", "library")
+        at = next((whose.index(each) for each in kinds if each in whose), None)
+        # A file opened by its number was opened by its name before.
+        if at is None or isinstance(call.given, int):
+            continue
+        step = steps[at]
+        name = called(steps, at, call.event)
+        place = _place([(step.file, step.line, step.code.co_name)], here)
+        found.setdefault(
+            f"{name} at {place}",
+            f"{name}({_brief(call.given)}) at {place}"
+            if given
+            else f"{name} at {place}",
+        )
+    return list(found.values())
+
+
+def _comes_along(call: Made) -> bool:
+    """Whether a call uses a device, or reads a file of the system, of Python or
+    of a library."""
+    if not isinstance(call.given, str | bytes | os.PathLike):
+        return False
+    path = os.path.realpath(os.fsdecode(call.given))
+    return path.startswith("/dev/") or (
+        call.only_reads and (path.startswith(_SYSTEM) or _whose(path) != "code")
+    )
+
+
 def _directories(*names: str) -> tuple[str, ...]:
     paths = sysconfig.get_paths()
     return tuple(os.path.realpath(paths[name]) + os.sep for name in names)
@@ -862,7 +930,10 @@ def _installed() -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Where the libraries are, and where Python and footfault are."""
     return (
         _directories("purelib", "platlib"),
-        (*_directories("stdlib", "platstdlib"), os.path.realpath(__file__)),
+        (
+            *_directories("stdlib", "platstdlib"),
+            str(Path(os.path.realpath(__file__)).parent) + os.sep,
+        ),
     )
 
 
@@ -889,7 +960,12 @@ def tally() -> str | None:
         return None
     said = ", ".join(f"{name} x{times}" for name, times in _TALLY.failed.items())
     runs = "1 run" if _TALLY.runs == 1 else f"{_TALLY.runs} runs"
-    return f"{runs}, failing {said or 'nothing'}"
+    beyond = list(_TALLY.beyond)
+    if len(beyond) > 3:
+        beyond[3:] = [f"{len(beyond) - 3} more"]
+    return f"{runs}, failing {said or 'nothing'}" + (
+        f"; not among the boundaries: {', '.join(beyond)}" if beyond else ""
+    )
 
 
 def _why_missed(
@@ -953,6 +1029,7 @@ def _shown(case: Case[_R]) -> Case[_R]:
     shown = replace(case, calls=list(case.calls))
     shown._boundaries = case._boundaries
     shown._led_to = case._led_to
+    shown._outside = case._outside
     return shown
 
 
@@ -1068,6 +1145,8 @@ def _run(
     try:
         with _replaced(boundaries, case):
             replaced = True
+            if case._outside is not None:
+                watch(case._outside)
             result = target()
             if inspect.iscoroutine(result):
                 _refuse_in_a_loop(result)
@@ -1094,6 +1173,8 @@ def _run(
         # own `pytest.fail`: wherever the run was, that is what to tell.
         _tell(error, case)
         raise
+    finally:
+        unwatch()
     differs = None if plan is None else plan.differs(case)
     if differs is not None:
         raise RunsDiffer(differs)
