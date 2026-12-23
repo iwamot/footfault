@@ -1195,24 +1195,33 @@ def _stand_in(
                 items = aiter(answered)
                 if items is not answered:
                     _close_with(closing, items)
-                sent: object = None
+                take = partial(anext, items)
                 for step in itertools.count():
                     at = _record(case, Call(boundary, args, kwargs, step))
                     failure = case.calls[at].failure
+                    item: object = None
                     # A failing step takes its item too, as one lost on the way.
                     try:
-                        if sent is not None and isinstance(items, AsyncGenerator):
-                            item = await items.asend(sent)
-                        else:
-                            item = await anext(items)
+                        item = await take()
                     except StopAsyncIteration:
                         ended = True
                     else:
                         ended = False
                     if failure is not None:
-                        sent = yield await _resolved(failure.act(*args, **kwargs))
-                    elif not ended:
+                        item = await _resolved(failure.act(*args, **kwargs))
+                    elif ended:
+                        return
+                    try:
                         sent = yield item
+                    except Exception as thrown:
+                        # What stops the code, such as a cancellation, is no step
+                        # it takes: it closes the stream.
+                        if ended or not isinstance(items, AsyncGenerator):
+                            raise
+                        take = partial(items.athrow, thrown)
+                    else:
+                        if isinstance(items, AsyncGenerator):
+                            take = partial(items.asend, sent)
                     if ended:
                         return
 
@@ -1235,25 +1244,32 @@ def _stand_in(
                 items = iter(answered)
                 if isinstance(items, Generator):
                     closing.callback(items.close)
-                sent: object = None
+                take = partial(next, items)
                 for step in itertools.count():
                     at = _record(case, Call(boundary, args, kwargs, step))
                     failure = case.calls[at].failure
+                    item: object = None
                     value: object = None
                     try:
-                        if sent is not None and isinstance(items, Generator):
-                            item = items.send(sent)
-                        else:
-                            item = next(items)
+                        item = take()
                     except StopIteration as end:
                         ended = True
                         value = end.value
                     else:
                         ended = False
                     if failure is not None:
-                        sent = yield failure.act(*args, **kwargs)
-                    elif not ended:
+                        item = failure.act(*args, **kwargs)
+                    elif ended:
+                        return value
+                    try:
                         sent = yield item
+                    except Exception as thrown:
+                        if ended or not isinstance(items, Generator):
+                            raise
+                        take = partial(items.throw, thrown)
+                    else:
+                        if isinstance(items, Generator):
+                            take = partial(items.send, sent)
                     if ended:
                         return value
             return None
