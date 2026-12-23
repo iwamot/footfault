@@ -92,6 +92,31 @@ Failure("hangs", hang)
 
 ## Choose the promise
 
+### Find the promises
+
+Most of them are already written down, in the code under test:
+
+- **What it tells people.** "You were not charged" has to be true in every run that says it. So do an exit code, `ok=True`, and a message that someone acts on.
+- **Its docstrings and comments.** "All orders of the day" is broken by a list that stops at the page that failed.
+- **What it opens, locks, or marks.** Each has to be closed, released, or taken off in the end.
+
+If none comes to mind, list the ways the runs end, and judge each one:
+
+```python
+endings = {}
+for case in cases(target, boundaries, before=reset):
+    ending = f"{case.result}, left {sorted(bucket.objects)}"
+    endings.setdefault(ending, []).append(str(case))
+for ending, runs in endings.items():
+    print(f"{ending}\n    {len(runs)} runs, such as: {runs[0]}")
+```
+
+Put in `ending` all that a run leaves behind. Is what people are told true, given what was left? An ending you would not accept is a bug, and what it breaks is the promise to test.
+
+Some questions the code cannot answer, such as whether a message may arrive twice, or an exception may get out. Ask whoever decides what the code should do, rather than allow it in the test without a word.
+
+### Shapes of promises
+
 Most promises have one of these shapes:
 
 | Promise | How to check it | A bug it finds |
@@ -115,8 +140,9 @@ Some habits help:
 
 - **Check both directions.** "Everything marked as uploaded is there" misses an upload that was never marked. Add "everything there is marked".
 - **Say how each kind of failure must end.** "The reply is whole, or it ends with a note" is kept by code that retries what it should not. Use a test for each, such as one with failures that pass and one with failures that stay, or keep the failures in names and look at `case.failure is TIMED_OUT`. The [HTTP example](examples.md#an-http-client-that-retries) has two tests.
-- **Allow for a lost answer.** After a failure with `answered=True`, the work may be there or not, and the code cannot know. Allow both unless it can check.
-- **Leave out runs in which the promise cannot hold.** If deleting a file is what failed, the file is still there: `if not case.failed("unlink"):`.
+- **Test one promise at a time.** In a test of several, the first to break hides the others.
+- **Allow for a lost answer, where nothing can be done about it.** After a failure with `answered=True`, the work may be there or not, and the code cannot know. Allow both only if it can neither check nor undo the work. Code that tells a guest the booking failed can still cancel the room.
+- **Leave out runs in which the promise cannot hold, and no others.** If deleting a file is what failed, the file is still there: `if not case.failed("unlink"):`. Leaving out every run with two failures would hide bugs.
 - **Do a second go in `target`.** In the loop, the calls are the real ones again. To check that the code recovers when it is run once more, have `target` run it twice.
 - **Look at every call that failed.** With `lasting` or `second_failures`, more than one does. `case.failed_calls` has them all; `case.failure` is only the first.
 
