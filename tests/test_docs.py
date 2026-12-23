@@ -51,6 +51,50 @@ def test_the_examples_pass(number: int, pytester: pytest.Pytester):
     assert set(outcomes) <= {"subtests passed"}
 
 
+def test_the_log_of_the_failing_run_follows_the_last_mark(pytester: pytest.Pytester):
+    (reset,) = [
+        block
+        for block in blocks(DOCS["writing-tests.md"], "python")
+        if "next run" in block
+    ]
+    pytester.makepyfile(
+        f"""
+import logging
+from types import SimpleNamespace
+
+from footfault import Boundary, cases, raises
+
+bucket = SimpleNamespace(objects=[], put=lambda name: None)
+
+
+{reset}
+
+def upload():
+    for name in ("a", "b", "c"):
+        try:
+            bucket.put(name)
+        except OSError:
+            logging.warning("lost %s", name)
+
+
+def test_upload():
+    put = Boundary(bucket, "put", failures=[raises(OSError)])
+    for case in cases(upload, [put], before=reset):
+        assert not any(call.args == ("b",) for call in case.failed_calls)
+"""
+    )
+
+    shown = pytester.runpytest_inprocess().stdout.str()
+    without_log = pytester.runpytest_inprocess("--show-capture=no").stdout.str()
+
+    *_, last = shown.split("---- next run")
+    assert "lost a" in shown
+    assert "lost b" in last
+    assert "lost a" not in last
+    assert "lost" not in without_log
+    assert "footfault: call #1 to" in without_log
+
+
 def anchors(text: str) -> set[str]:
     """The names GitHub gives the headings, to link to them by."""
     prose = re.sub(r"^```.*?^```", "", text, flags=re.DOTALL | re.MULTILINE)

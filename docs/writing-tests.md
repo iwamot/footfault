@@ -181,6 +181,20 @@ class TestBackup(unittest.TestCase):
                 self.assertEqual(case.result == 0, is_backed_up(), case.explain())
 ```
 
+### When the log is long
+
+What the code logs is captured from every run of the test, so pytest can show far more log than the failing run wrote. `pytest --show-capture=no` leaves it out, and keeps the lines above.
+
+To read the log of the failing run, mark where each run starts:
+
+```python
+def reset():
+    bucket.objects.clear()
+    logging.warning("---- next run")
+```
+
+Given as `before=reset`, it leaves the failing run's log after the last mark, since a failed `assert` ends the test.
+
 ## See every run that breaks a promise
 
 An assertion that fails ends the test at the first run that breaks it. With subtests the others run too, and which ones break often tells the cause. `subTest` above does this for unittest; pytest has `subtests` from version 9:
