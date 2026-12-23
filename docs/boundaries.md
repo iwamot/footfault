@@ -24,7 +24,7 @@ The owner is the module, class, or instance through which the code reaches the c
 | `Client().send(...)`, with a client the code makes | `Boundary(Client, "send")` |
 | `path.write_text(...)`, for any path | `Boundary(Path, "write_text")` |
 
-With a class as the owner, `answer` and the function of a `Failure` get the instance as their first argument, as a method does. With an instance, they do not.
+With a class as the owner, `answer`, `when`, and the function of a `Failure` get the instance as their first argument, as a method does. With an instance, they do not.
 
 Give each call one boundary, even if it is made for different things. The answer can look at the arguments:
 

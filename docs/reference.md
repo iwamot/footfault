@@ -78,7 +78,7 @@ A [`Failure`](#failurelabel-act-lastingfalse-answeredfalse-whennone) that raises
 A `Failure` that returns what `make()` gives. For a stream, that is an item in place of the one that was to come, or one more at its end.
 
 - **`when`**: called with the arguments of each call, as the call is made. A call it does not hold for has no run failing it this way, and a lasting failure does not go on to it.
-- **`lasting`**: every later call to the same boundary fails as well. Code that retries without end never ends under one.
+- **`lasting`**: every later call to the same boundary fails as well. There is a run in which this starts at the first call, one in which it starts at the second, and so on. Code that retries without end never ends under one.
 - **`answered`**: the call is answered before it fails, so what the answer does is done. If the answer raises, the code gets that instead. The output adds `after answering` to the label.
 
 ## `Failure(label, act, lasting=False, answered=False, when=None)`
@@ -99,7 +99,7 @@ One run.
 | `failed_call`, `failure` | The call this run failed, and how. `None` in the run with nothing failing. |
 | `then_call`, `then_failure` | The second call it failed, and how. `None` unless `second_failures` is given. |
 | `failed_calls` | Every call that failed, in order: with a lasting failure, the later ones too. |
-| `failed(boundary)` | Those of `failed_calls` made to one boundary, given as the `Boundary` or its `name`, as `"put"` for `Bucket.put`. `len(...)` counts them. A name no boundary has raises `ValueError`. |
+| `failed(boundary)` | A list of those of `failed_calls` made to one boundary, given as the `Boundary` or its `name`, as `"put"` for `Bucket.put`. It is empty if none failed, and `len(case.failed("put"))` counts them. A name no boundary has raises `ValueError`. |
 | `calls` | Every call the run made, in order. |
 | `failed_at`, `then_at` | The positions of the failed calls in `calls`. |
 | `str(case)` | One line: which call failed, and how. |
