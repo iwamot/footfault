@@ -26,6 +26,9 @@ dependencies = []
 Repository = "https://github.com/iwamot/footfault"
 Issues = "https://github.com/iwamot/footfault/issues"
 
+[project.entry-points.pytest11]
+footfault = "_footfault_pytest"
+
 # The dev group is included by `uv sync` and `uv run` by default, and —
 # unlike a dev extra — is not published in the wheel metadata.
 [dependency-groups]
@@ -46,7 +49,8 @@ source = "vcs"
 version-file = "src/footfault/_version.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/footfault"]
+only-include = ["src/footfault", "src/_footfault_pytest.py"]
+sources = ["src"]
 
 [tool.hatch.build.targets.sdist]
 exclude = [
