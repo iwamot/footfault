@@ -128,7 +128,7 @@ def test_every_failing_call_is_reported_not_raised():
 ```
 
 - **`raises(make)`**: the call raises the exception `make` builds.
-- **`returns(label, make)`**: the call returns what `make` builds, for failures a call reports in what it returns, such as an exit code or an error response.
+- **`returns(label, make)`**: the call returns what `make` builds, for failures a call reports in what it returns, such as an exit code or an error response. An exception from `make` itself is a mistake in the test, so it ends the runs even if the code catches it.
 - **`lasting=True`**: given to `raises` or `returns`, the failure goes on: every later call to the same boundary fails the same way, as a service that has gone away does. It reaches what the code does once its retries are spent. Code that retries without end never ends under one, so give such a boundary no lasting failures.
 - **`answered=True`**: given to `raises` or `returns`, the call is answered first, and the failure takes the place of what it gives back, as when a service does what it was asked and its answer is lost on the way back. Code that sends again on a timeout then does the same thing twice. It changes nothing for a call whose answer has no effect, such as one that only returns a value. An answer that raises gives the code what it raised, and the failure does not happen, though the call still holds it as its `failure`.
 - **`before`**: a function `cases` calls ahead of every run, to forget what an earlier run left behind, such as a cache, or to set up what the run starts from, such as a file. It is not an `async def`, as only the target is run on an event loop: one raises `TypeError`. Its calls go to the real boundaries, so none of them is counted or failed.

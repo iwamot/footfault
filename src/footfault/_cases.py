@@ -130,15 +130,24 @@ def returns(
             builds in place of what it gives back. An answer that raises
             raises that instead.
 
+    An exception `make` raises is a mistake in the test, not a failure of
+    the call: it ends the runs, even if the code catches it.
+
     Returns:
         Failure: The failure.
     """
-    return Failure(
-        _named(label, answered),
-        lambda *_, **__: make(),
-        lasting,
-        answered,
-    )
+    return Failure(_named(label, answered), _Builds(make), lasting, answered)
+
+
+@dataclass(frozen=True, eq=False)
+class _Builds:
+    """Gives what `make` builds, whatever the arguments of the call."""
+
+    make: Callable[[], object]
+
+    def __call__(self, *_: object, **__: object) -> object:
+        __tracebackhide__ = True
+        return self.make()
 
 
 # Compared by identity: two boundaries alike are still two places.
@@ -221,9 +230,10 @@ class Case(Generic[_R]):
     _boundaries: Sequence[Boundary] = field(
         default=(), init=False, repr=False, compare=False
     )
-    # What calling an answer raised as it could not take the arguments, which
-    # the code under test may have caught.
-    _misfits: list[TypeError] = field(
+    # What mistakes in the test raised from a call, which the code under test may
+    # have caught: an answer that could not take the arguments, or a `make` of
+    # `returns` that raised.
+    _mistakes: list[Exception] = field(
         default_factory=list, init=False, repr=False, compare=False
     )
     # The lines that led to each call that met a failure, by its position.
@@ -753,12 +763,12 @@ def _run(
                         runner.get_loop().set_default_executor(_OneAtATime())
                     result = runner.run(result)
             case.result = result
-            if case._misfits:
-                raise case._misfits[0]
+            if case._mistakes:
+                raise case._mistakes[0]
         except (Exception, asyncio.CancelledError, SystemExit) as error:
-            if case._misfits and error is not case._misfits[0]:
-                case._misfits[0].add_note(f"footfault: {case}")
-                raise case._misfits[0] from None
+            if case._mistakes and error is not case._mistakes[0]:
+                case._mistakes[0].add_note(f"footfault: {case}")
+                raise case._mistakes[0] from None
             differs = None if plan is None else plan.differs(case)
             if differs is not None:
                 raise RunsDiffer(differs) from error
@@ -1207,7 +1217,7 @@ def _stand_in(
             except TypeError as error:
                 if not _takes(boundary.answer, args, kwargs):
                     error.add_note(_misfit(boundary))
-                    case._misfits.append(error)
+                    case._mistakes.append(error)
                 raise
         # The original has what it is bound to already.
         return original(*args[len(bound_to) :], **kwargs)
@@ -1233,11 +1243,11 @@ def _stand_in(
         if failure is None:
             return given
         if waits is None:
-            return failure.act(*args, **kwargs)
+            return _failed(case, failure, args, kwargs)
 
         def act() -> object:
             __tracebackhide__ = True
-            return failure.act(*args, **kwargs)
+            return _failed(case, failure, args, kwargs)
 
         return _failing_later(waits, given, act)
 
@@ -1249,7 +1259,7 @@ def _stand_in(
             given = await _resolved(answer(*args, **kwargs))
             if failure is None:
                 return given
-        return await _resolved(failure.act(*args, **kwargs))
+        return await _resolved(_failed(case, failure, args, kwargs))
 
     def streaming(
         give: Callable[..., object], bound: tuple[object, ...] = (), skipped: int = 0
@@ -1286,7 +1296,7 @@ def _stand_in(
                     else:
                         ended = False
                     if failure is not None:
-                        item = await _resolved(failure.act(*args, **kwargs))
+                        item = await _resolved(_failed(case, failure, args, kwargs))
                     elif ended:
                         return
                     try:
@@ -1336,7 +1346,7 @@ def _stand_in(
                     else:
                         ended = False
                     if failure is not None:
-                        item = failure.act(*args, **kwargs)
+                        item = _failed(case, failure, args, kwargs)
                     elif ended:
                         return value
                     try:
@@ -1393,6 +1403,27 @@ def _stand_in(
     for name in _methods(original):
         setattr(stand_in, name, getattr(original, name))
     return stand_in
+
+
+def _failed(
+    case: Case[object],
+    failure: Failure,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+) -> object:
+    """What a call gives as it fails."""
+    __tracebackhide__ = True
+    try:
+        return failure.act(*args, **kwargs)
+    except Exception as error:
+        if isinstance(failure.act, _Builds):
+            error.add_note(
+                f"footfault: raised by the `make` of `returns` for {failure.label!r},"
+                " which is to build what the call returns. For a call that raises,"
+                " use `raises`."
+            )
+            case._mistakes.append(error)
+        raise
 
 
 def _takes(
