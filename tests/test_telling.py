@@ -6,12 +6,13 @@ import contextlib
 import inspect
 import traceback
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
-from footfault import Boundary, Call, cases, raises
+from footfault import Boundary, Call, Failure, cases, raises, returns
 
 
 class Refused(Exception):
@@ -142,6 +143,101 @@ def test_an_answer_an_instance_holds_is_not_told_of_the_class():
         next(cases(lambda: sender.send("a"), [boundary]))
 
     assert caught.value.__notes__[0].endswith("the call was made with.")
+
+
+def unbuilt() -> str:
+    raise KeyError("text")
+
+
+@pytest.mark.parametrize("answered", [False, True])
+@pytest.mark.parametrize("kind", ["function", "coroutine", "stream", "async stream"])
+@pytest.mark.parametrize("reaction", ["swallows", "turns", "lets through"])
+def test_a_return_value_that_cannot_be_built_stops_the_runs(
+    reaction: str, kind: str, answered: bool
+):
+    outside = SimpleNamespace(
+        read={
+            "function": lambda: "real",
+            "coroutine": read_async,
+            "stream": items,
+            "async stream": items_async,
+        }[kind]
+    )
+
+    async def read() -> object:
+        given = outside.read()
+        if kind == "coroutine":
+            return await given
+        if kind == "stream":
+            return list(given)
+        if kind == "async stream":
+            return [item async for item in given]
+        return given
+
+    async def target() -> object:
+        try:
+            return await read()
+        except KeyError as error:
+            if reaction == "swallows":
+                return "failed"
+            if reaction == "turns":
+                raise RuntimeError from error
+            raise
+
+    lost = returns("lost", unbuilt, answered=answered)
+    runs = cases(target, [Boundary(outside, "read", failures=[lost, raises(Refused)])])
+    next(runs)
+
+    with pytest.raises(KeyError, match="text") as caught:
+        next(runs)
+
+    made, run = caught.value.__notes__
+    assert made.startswith("footfault: raised by the `make` of `returns` for 'lost")
+    assert run.startswith("footfault: call #0 to SimpleNamespace.read")
+    assert list(runs) == []
+
+
+@pytest.mark.parametrize("caught_by_code", [False, True])
+def test_the_first_value_that_cannot_be_built_is_told_as_it_was_raised(
+    caught_by_code: bool,
+):
+    outside = SimpleNamespace(read=lambda: "real")
+    raised: list[KeyError] = []
+
+    def unbuilt() -> str:
+        raised.append(KeyError(len(raised)))
+        raise raised[-1] from ValueError()
+
+    def target() -> None:
+        for _ in range(2):
+            try:
+                outside.read()
+            except KeyError:
+                if not caught_by_code:
+                    raise
+
+    lost = returns("lost", unbuilt, lasting=True)
+
+    with pytest.raises(KeyError) as caught:
+        list(cases(target, [Boundary(outside, "read", failures=[lost])]))
+
+    assert len(raised) == (2 if caught_by_code else 1)
+    assert caught.value is raised[0]
+    assert len(caught.value.__notes__) == 2
+    if not caught_by_code:
+        assert isinstance(caught.value.__cause__, ValueError)
+    shown = [entry for entry in caught.traceback if not entry.ishidden(caught)]
+    assert {Path(entry.path) for entry in shown} == {Path(__file__)}
+
+
+def test_an_exception_a_failure_of_ones_own_raises_is_left_to_the_code():
+    def refuse(*_: object) -> str:
+        raise TypeError
+
+    refused = Failure("refused", refuse)
+    _, *failed = cases(swallowed, [Boundary(Sender, "send", failures=[refused])])
+
+    assert [case.result for case in failed] == ["failed", "failed"]
 
 
 @contextlib.contextmanager
