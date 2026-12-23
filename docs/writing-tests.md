@@ -43,7 +43,7 @@ List what the library really raises, and what the service really answers with:
 | Call | Failures |
 |---|---|
 | `subprocess.run` | a `CompletedProcess` with a nonzero exit code, `subprocess.TimeoutExpired`, `FileNotFoundError` |
-| `httpx` | `httpx.ConnectError`, `httpx.ReadTimeout`, `httpx.RemoteProtocolError`, `httpx.Response(503, request=httpx.Request("GET", url))` (without `request`, its `raise_for_status()` raises `RuntimeError`) |
+| `httpx` | `httpx.ConnectError`, `httpx.ReadTimeout`, `httpx.RemoteProtocolError`, `httpx.Response(503, request=httpx.Request("GET", url))` (without `request`, `raise_for_status()` raises `RuntimeError`, also for a 200 that an `answer` gives) |
 | `botocore` | `ClientError` with a code such as `ThrottlingException`, `EndpointConnectionError`, `ReadTimeoutError`, `ConnectionClosedError` |
 | a stream | what the library raises when the connection drops, and `raises(StopAsyncIteration)`, with which it just ends early |
 | `slack_sdk`, async | `SlackApiError` with an error code, `aiohttp.ServerDisconnectedError`, `TimeoutError` |
@@ -54,7 +54,7 @@ Fail as the real call would with the arguments it gets. `shutil.rmtree(path, ign
 Then go through these:
 
 - **A call that changes something** also needs `answered=True`: the work is done, and the code cannot tell. This is where things happen twice.
-- **A call the code retries** also needs `lasting=True`. A retry gets past a single failure, so nothing else reaches the code behind the last attempt. Make the wait between retries short in the test.
+- **A call the code retries** also needs `lasting=True`. A retry gets past a single failure, so nothing else reaches the code behind the last attempt. Make the wait between retries short in the test, or answer it: `Boundary(time, "sleep", answer=lambda seconds: None)`.
 - **The same failure in more than one way** need not be written again. `dataclasses.replace` changes one that is made:
 
   ```python
@@ -63,7 +63,7 @@ Then go through these:
   ```
 
 - **An answer the code is meant to act on is not a failure.** If a 404 means "not published yet", answer with it in a test of its own.
-- **A failure of some calls only**, such as one program among those `subprocess.run` runs, takes `when`. It is called with the arguments of each call, and the calls it does not hold for get no run:
+- **A failure of some calls only**, such as one program among those `subprocess.run` runs, takes `when`. It is called with the arguments of each call, which start with the instance where the owner is a class. The calls it does not hold for get no run:
 
   ```python
   returns(
@@ -152,6 +152,7 @@ Some habits help:
 - **Test one promise at a time.** In a test of several, the first to break hides the others.
 - **Allow for a lost answer, where nothing can be done about it.** After a failure with `answered=True`, the work may be there or not, and the code cannot know. Allow both only if it can neither check nor undo the work. Code that tells a guest the booking failed can still cancel the room.
 - **Leave out runs in which the promise cannot hold, and no others.** If deleting a file is what failed, the file is still there: `if not case.failed("unlink"):`. Leaving out every run with two failures would hide bugs.
+- **Read a database through another connection.** The one the code used also sees what it never committed.
 - **Do a second go in `target`.** In the loop, the calls are the real ones again. To check that the code recovers when it is run once more, have `target` run it twice.
 - **Look at every call that failed.** With `lasting` or `second_failures`, more than one does. `case.failed_calls` has them all; `case.failure` is only the first.
 
