@@ -425,8 +425,8 @@ def cases(
             code under test caught what that raised.
         RuntimeError: A run starts while another is going on in the
             process, before it replaces any call.
-        Exception: An exception that escapes `target`, with a note naming
-            the case it escaped from.
+        BaseException: What escapes `target`, or stops it, as Ctrl-C does,
+            with notes naming the case and where its failed calls were made.
 
     Warns:
         RuntimeWarning: The cases are dropped with none of them taken, so
@@ -574,13 +574,10 @@ def name_latest(error: BaseException, here: Path) -> None:
         said = isinstance(error, AssertionError) and str(error).lstrip("(")
         if not said or not said.startswith(str(case)):
             error.add_note(f"footfault: {case}")
-        for at in (case.failed_at, case.then_at):
-            place = None if at is None else _place(case._led_to.get(at, []), here)
-            if place is not None:
-                error.add_note(f"footfault: call #{at} was made at {place}")
+        _tell_places(error, case, here)
 
 
-def _place(lines: Sequence[_Line], here: Path) -> str | None:
+def _place(lines: Sequence[_Line], here: Path | None) -> str | None:
     """Where a call was made: the nearest line of the code under test or its
     tests, or, where only a library's led to the call, as in a task it started,
     the nearest of those."""
@@ -588,8 +585,9 @@ def _place(lines: Sequence[_Line], here: Path) -> str | None:
         for file, line, function in lines:
             if _whose(file) == wanted:
                 path = Path(file)
-                shown = path.relative_to(here) if path.is_relative_to(here) else path
-                return f"{shown}:{line} in {function}"
+                if here is not None and path.is_relative_to(here):
+                    path = path.relative_to(here)
+                return f"{path}:{line} in {function}"
     return None
 
 
@@ -615,6 +613,24 @@ def _whose(file: str) -> Literal["code", "library", "python"]:
 def forget_latest() -> None:
     """Leave no case for a later test to be taken for looking at."""
     _LATEST.clear()
+
+
+def _tell(error: BaseException, case: Case[object]) -> None:
+    """Note on what ended a run which run it was, and where the calls it
+    failed were made. The calls it replaced are back by then."""
+    error.add_note(f"footfault: {case}")
+    here = None
+    # The run may have left a directory that is gone.
+    with suppress(OSError):
+        here = Path.cwd()
+    _tell_places(error, case, here)
+
+
+def _tell_places(error: BaseException, case: Case[object], here: Path | None) -> None:
+    for at in (case.failed_at, case.then_at):
+        place = None if at is None else _place(case._led_to.get(at, []), here)
+        if place is not None:
+            error.add_note(f"footfault: call #{at} was made at {place}")
 
 
 def _why_missed(
@@ -742,7 +758,7 @@ def _run(
         case._planned_waits = plan.from_run._waits
     try:
         prepared = before()
-    except Exception as error:
+    except BaseException as error:
         # The run has made no calls yet: it is named by those it is to fail.
         named = case if plan is None else replace(case, calls=plan.from_run.calls)
         error.add_note(f"footfault: in `before`, ahead of the run with {named}")
@@ -753,8 +769,10 @@ def _run(
             "`before` gave a coroutine, which nothing runs. Make it a function"
             " that is not async, or do its work at the start of the target."
         )
-    with _replaced(boundaries, case):
-        try:
+    replaced = False
+    try:
+        with _replaced(boundaries, case):
+            replaced = True
             result = target()
             if inspect.iscoroutine(result):
                 _refuse_in_a_loop(result)
@@ -765,15 +783,22 @@ def _run(
             case.result = result
             if case._mistakes:
                 raise case._mistakes[0]
-        except (Exception, asyncio.CancelledError, SystemExit) as error:
-            if case._mistakes and error is not case._mistakes[0]:
-                case._mistakes[0].add_note(f"footfault: {case}")
-                raise case._mistakes[0] from None
-            differs = None if plan is None else plan.differs(case)
-            if differs is not None:
-                raise RunsDiffer(differs) from error
-            error.add_note(f"footfault: {case}")
+    except (Exception, asyncio.CancelledError, SystemExit) as error:
+        if not replaced:
             raise
+        if case._mistakes and error is not case._mistakes[0]:
+            _tell(case._mistakes[0], case)
+            raise case._mistakes[0] from None
+        differs = None if plan is None else plan.differs(case)
+        if differs is not None:
+            raise RunsDiffer(differs) from error
+        _tell(error, case)
+        raise
+    except BaseException as error:
+        # Stopped from outside, as by Ctrl-C or a time limit, or by a test's
+        # own `pytest.fail`: wherever the run was, that is what to tell.
+        _tell(error, case)
+        raise
     differs = None if plan is None else plan.differs(case)
     if differs is not None:
         raise RunsDiffer(differs)

@@ -7,6 +7,7 @@ import functools
 import inspect
 import itertools
 import linecache
+import re
 import threading
 import time
 import warnings
@@ -285,9 +286,11 @@ def test_an_escaping_exception_names_the_failing_call():
     with pytest.raises(Refused) as caught:
         list(cases(lambda: outside.read(), [read]))
 
-    assert caught.value.__notes__ == [
-        "footfault: call #0 to outside.read failing with Refused()"
-    ]
+    said, made = caught.value.__notes__
+    assert said == "footfault: call #0 to outside.read failing with Refused()"
+    assert re.fullmatch(
+        r"footfault: call #0 was made at \S*test_cases.py:\d+ in <lambda>", made
+    )
     assert outside.read() == "real"
 
 
