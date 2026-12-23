@@ -79,11 +79,13 @@ A `Failure` that returns what `make()` gives. For a stream, that is an item in p
 
 - **`when`**: called with the arguments of each call, as the call is made. A call it does not hold for has no run failing it this way, and a lasting failure does not go on to it.
 - **`lasting`**: every later call to the same boundary fails as well. Code that retries without end never ends under one.
-- **`answered`**: the call is answered before it fails, so what the answer does is done. If the answer raises, the code gets that instead. The label gets ` after answering` added.
+- **`answered`**: the call is answered before it fails, so what the answer does is done. If the answer raises, the code gets that instead. The output adds `after answering` to the label.
 
 ## `Failure(label, act, lasting=False, answered=False, when=None)`
 
 A failure of your own. `act` is called with the arguments of the call, and what it returns or raises is what the code gets. For an async call or a stream it can be an `async def`.
+
+A failure is a frozen dataclass, so `dataclasses.replace(failure, lasting=True)` gives another that differs in that alone.
 
 What it is given can be read back, as in `case.failure.answered`. To see which failure a run had, keep it in a name and compare with `is`: `case.failure is TIMED_OUT`.
 

@@ -55,6 +55,13 @@ Then go through these:
 
 - **A call that changes something** also needs `answered=True`: the work is done, and the code cannot tell. This is where things happen twice.
 - **A call the code retries** also needs `lasting=True`. A retry gets past a single failure, so nothing else reaches the code behind the last attempt. Make the wait between retries short in the test.
+- **The same failure in more than one way** need not be written again. `dataclasses.replace` changes one that is made:
+
+  ```python
+  passing = [raises(TimeoutError), raises(ConnectionError)]
+  for_good = [replace(failure, lasting=True) for failure in passing]
+  ```
+
 - **An answer the code is meant to act on is not a failure.** If a 404 means "not published yet", answer with it in a test of its own.
 - **A failure of some calls only**, such as one program among those `subprocess.run` runs, takes `when`. It is called with the arguments of each call, and the calls it does not hold for get no run:
 
