@@ -53,8 +53,8 @@ def test_a_case_gives_the_calls_to_a_boundary_that_failed():
     assert seen == [
         [[], [], [], []],
         [["a"], ["a"], [], []],
-        [["a"], ["a"], [], ["a"]],
         [["b"], [], ["b"], []],
+        [["a"], ["a"], [], ["a"]],
         [["b"], [], ["b"], ["a"]],
     ]
 
@@ -191,7 +191,7 @@ def test_a_return_value_that_cannot_be_built_stops_the_runs(
     with pytest.raises(KeyError, match="text") as caught:
         next(runs)
 
-    built, run, made = caught.value.__notes__
+    built, run, made, _ = caught.value.__notes__
     assert built.startswith("footfault: raised by the `make` of `returns` for 'lost")
     assert run.startswith("footfault: call #0 to SimpleNamespace.read")
     assert made.startswith("footfault: call #0 was made at ")
@@ -224,7 +224,7 @@ def test_the_first_value_that_cannot_be_built_is_told_as_it_was_raised(
 
     assert len(raised) == (2 if caught_by_code else 1)
     assert caught.value is raised[0]
-    assert len(caught.value.__notes__) == 3
+    assert len(caught.value.__notes__) == 4
     if not caught_by_code:
         assert isinstance(caught.value.__cause__, ValueError)
     shown = [entry for entry in caught.traceback if not entry.ishidden(caught)]

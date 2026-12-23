@@ -12,6 +12,7 @@ import threading
 import time
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import ModuleType
 from typing import Literal, assert_type, cast
@@ -79,11 +80,11 @@ def test_each_call_fails_alone_in_every_way_after_a_run_with_none_failing():
 
     assert [(str(r), r.result) for r in runs] == [
         ("no call failing", ["A", "B", True]),
-        ("call #0 to outside.read failing with Refused()", ["refused", "B", True]),
-        ("call #0 to outside.read failing with empty", ["", "B", True]),
-        ("call #1 to outside.read failing with Refused()", ["A", "refused", True]),
-        ("call #1 to outside.read failing with empty", ["A", "", True]),
-        ("call #2 to outside.write failing with not written", ["A", "B", False]),
+        ("call #0 to outside.read('a') failing with Refused()", ["refused", "B", True]),
+        ("call #0 to outside.read('a') failing with empty", ["", "B", True]),
+        ("call #1 to outside.read('b') failing with Refused()", ["A", "refused", True]),
+        ("call #1 to outside.read('b') failing with empty", ["A", "", True]),
+        ("call #2 to outside.write('c') failing with not written", ["A", "B", False]),
     ]
     assert [(c.args, c.kwargs) for c in runs[0].calls] == [
         (("a",), {}),
@@ -251,16 +252,16 @@ def test_each_step_of_a_stream_is_a_call_and_fails_on_its_own():
 
     assert [(str(r), r.result) for r in runs] == [
         ("no call failing", ["a", "b"]),
-        ("call #0 to outside.events step 0 failing with Refused()", ["refused"]),
-        ("call #0 to outside.events step 0 failing with garbled", ["?", "b"]),
-        ("call #1 to outside.events step 1 failing with Refused()", ["a", "refused"]),
-        ("call #1 to outside.events step 1 failing with garbled", ["a", "?"]),
+        ("call #0 to outside.events() step 0 failing with Refused()", ["refused"]),
+        ("call #0 to outside.events() step 0 failing with garbled", ["?", "b"]),
+        ("call #1 to outside.events() step 1 failing with Refused()", ["a", "refused"]),
+        ("call #1 to outside.events() step 1 failing with garbled", ["a", "?"]),
         # The step that finds the stream has ended can fail too.
         (
-            "call #2 to outside.events step 2 failing with Refused()",
+            "call #2 to outside.events() step 2 failing with Refused()",
             ["a", "b", "refused"],
         ),
-        ("call #2 to outside.events step 2 failing with garbled", ["a", "b", "?"]),
+        ("call #2 to outside.events() step 2 failing with garbled", ["a", "b", "?"]),
     ]
     assert outside.events is real
 
@@ -286,11 +287,12 @@ def test_an_escaping_exception_names_the_failing_call():
     with pytest.raises(Refused) as caught:
         list(cases(lambda: outside.read(), [read]))
 
-    said, made = caught.value.__notes__
-    assert said == "footfault: call #0 to outside.read failing with Refused()"
+    said, made, after = caught.value.__notes__
+    assert said == "footfault: call #0 to outside.read() failing with Refused()"
     assert re.fullmatch(
         r"footfault: call #0 was made at \S*test_cases.py:\d+ in <lambda>", made
     )
+    assert after == "footfault: after that: no more calls"
     assert outside.read() == "real"
 
 
@@ -577,10 +579,10 @@ def test_what_before_raises_names_the_run_it_was_to_start():
 
     named = [
         "no call failing",
-        "call #0 to outside.read failing with Refused()",
+        "call #0 to outside.read() failing with Refused()",
         (
-            "call #0 to outside.read failing with Refused(), then call #1 to"
-            " outside.read failing with Refused()"
+            "call #0 to outside.read() failing with Refused(), then call #1 to"
+            " outside.read() failing with Refused()"
         ),
     ]
     for failing, run in enumerate(named):
@@ -740,13 +742,14 @@ def test_all_second_failures_fail_every_later_call_as_well():
     assert [(r.failed_at, r.failure, r.then_failure, r.result) for r in every] == [
         (None, None, None, ["a", "b"]),
         (0, failures[0], None, ["b"]),
-        (0, failures[0], failures[0], "all failed"),
-        (0, failures[0], failures[1], "all failed"),
         (0, failures[1], None, ["b"]),
-        (0, failures[1], failures[0], "all failed"),
-        (0, failures[1], failures[1], "all failed"),
         (1, failures[0], None, ["a"]),
         (1, failures[1], None, ["a"]),
+        # Those failing two calls come once every call has failed alone.
+        (0, failures[0], failures[0], "all failed"),
+        (0, failures[0], failures[1], "all failed"),
+        (0, failures[1], failures[0], "all failed"),
+        (0, failures[1], failures[1], "all failed"),
     ]
 
 
@@ -883,13 +886,12 @@ def test_a_long_run_tells_the_note_a_failure_brought_about_from_its_other_calls(
             except Refused:
                 pass
 
-    runs = itertools.islice(cases(target, [read, note], second_failures=True), 4)
+    runs = cases(target, [read, note], second_failures=True)
 
     assert [(r.failed_at, r.then_at) for r in runs] == [
         (None, None),
-        (0, None),
-        (0, 250),
-        (1, None),
+        *((at, None) for at in range(250)),
+        *((at, 250) for at in range(250)),
     ]
 
 
@@ -1267,7 +1269,7 @@ def test_a_run_that_ends_before_its_failing_call_stops_the_runs():
     with pytest.raises(RunsDiffer) as caught:
         next(runs)
 
-    assert str(first) == "call #0 to outside.read failing with empty"
+    assert str(first) == "call #0 to outside.read() failing with empty"
     assert str(caught.value) == (
         "Call #1 was to outside.read in the run with no call failing,"
         " but the run meant to fail it with empty ended after 1 calls." + ADVICE
@@ -1359,7 +1361,7 @@ def test_a_stream_closes_its_answer_when_it_is_closed_or_fails():
 
     assert [(str(r), r.result) for r in cases(target, [events])] == [
         ("no call failing", 0),
-        ("call #0 to outside.events step 0 failing with Refused()", 0),
+        ("call #0 to outside.events() step 0 failing with Refused()", 0),
     ]
 
 
@@ -1388,33 +1390,33 @@ def test_second_failures_fail_the_calls_a_failure_brought_about():
     single = [(str(r), r.result) for r in cases(target, [read, log])]
     made = list(cases(target, [read, log], second_failures=True))
     runs = [(str(r), r.result) for r in made]
-    assert [(r.failed_call, r.then_call) for r in made[2:4]] == [
-        (made[2].calls[0], made[2].calls[1]),
-        (made[3].calls[0], made[3].calls[2]),
+    assert [(r.failed_call, r.then_call) for r in made[3:]] == [
+        (made[3].calls[0], made[3].calls[1]),
+        (made[4].calls[0], made[4].calls[2]),
     ]
     assert made[1].then_call is None
     assert [met(r) for r in made] == [
         [None, None],
         ["Refused()", None, None, None],
+        [None, "lost"],
         ["Refused()", "lost", None, None],
         ["Refused()", None, "Refused()", None],
-        [None, "lost"],
     ]
 
-    first = "call #0 to outside.read failing with Refused()"
+    first = "call #0 to outside.read() failing with Refused()"
     assert single == [
         ("no call failing", "data"),
         (first, "data"),
-        ("call #1 to outside.log failing with lost", "data"),
+        ("call #1 to outside.log('done') failing with lost", "data"),
     ]
     # The note and the retry come only from the failure, so they fail too;
     # the closing log is made either way, so it does not fail twice.
     assert runs == [
         ("no call failing", "data"),
         (first, "data"),
-        (f"{first}, then call #1 to outside.log failing with lost", "data"),
-        (f"{first}, then call #2 to outside.read failing with Refused()", "gave up"),
-        ("call #1 to outside.log failing with lost", "data"),
+        ("call #1 to outside.log('done') failing with lost", "data"),
+        (f"{first}, then call #1 to outside.log('retrying') failing with lost", "data"),
+        (f"{first}, then call #2 to outside.read() failing with Refused()", "gave up"),
     ]
 
 
@@ -1550,6 +1552,36 @@ def test_real_threads_run_handed_work_on_threads_of_their_own():
     assert threading.get_ident() not in threads
 
 
+def test_work_handed_by_a_loop_method_held_on_to_runs_one_at_a_time():
+    threads: set[int] = set()
+    outside = module(read=lambda: threads.add(threading.get_ident()))
+
+    async def target() -> None:
+        hand = asyncio.get_running_loop().run_in_executor
+        await asyncio.gather(*(hand(None, outside.read) for _ in range(3)))
+
+    list(cases(target, [Boundary(outside, "read")]))
+
+    assert len(threads) == 1
+
+
+@pytest.mark.parametrize("handed_first", [False, True])
+def test_code_that_chooses_an_executor_for_its_loop_gets_that_one(handed_first: bool):
+    outside = module(read=lambda: threading.current_thread().name)
+
+    async def target() -> str:
+        if handed_first:
+            await asyncio.to_thread(outside.read)
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(thread_name_prefix="chosen"))
+        await asyncio.to_thread(outside.read)
+        return await asyncio.to_thread(outside.read)
+
+    (case,) = cases(target, [Boundary(outside, "read")])
+
+    assert case.result.startswith("chosen")
+
+
 def test_a_boundary_with_no_answer_is_answered_by_what_it_replaced():
     async def real_lines() -> AsyncIterator[str]:
         yield "one"
@@ -1601,8 +1633,8 @@ def test_a_lasting_failure_fails_every_later_call_to_its_boundary():
 
     assert runs == [
         ("no call failing", "data"),
-        ("call #0 to outside.read failing with Refused()", "data"),
-        ("call #0 to outside.read failing with Refused() from then on", "gave up"),
+        ("call #0 to outside.read() failing with Refused()", "data"),
+        ("call #0 to outside.read() failing with Refused() from then on", "gave up"),
     ]
     # Every read meets the lasting failure, and is recorded as meeting it.
     assert met(made[2]) == ["Refused()", None] * 3
@@ -1654,11 +1686,14 @@ def test_a_lasting_failure_is_not_failed_again_as_a_second_failure():
         (str(r), r.result) for r in cases(target, [read, log], second_failures=True)
     ]
 
-    first = "call #0 to outside.read failing with Refused() from then on"
+    first = "call #0 to outside.read() failing with Refused() from then on"
     assert runs == [
         ("no call failing", "data"),
         (first, "gave up"),
-        (f"{first}, then call #1 to outside.log failing with Lost()", "lost"),
+        (
+            f"{first}, then call #1 to outside.log('retrying') failing with Lost()",
+            "lost",
+        ),
     ]
 
 
@@ -1715,12 +1750,12 @@ def test_a_lasting_second_failure_fails_every_later_call_to_its_boundary():
     ]
     runs = [(str(r), r.result) for r in made]
 
-    first = "call #0 to outside.read failing with Refused()"
-    lasting = "outside.log failing with Lost() from then on"
+    first = "call #0 to outside.read() failing with Refused()"
+    lasting = "failing with Lost() from then on"
     assert runs == [
-        (f"{first}, then call #1 to {lasting}", []),
-        (f"{first}, then call #2 to {lasting}", ["a"]),
-        (f"{first}, then call #3 to {lasting}", ["a", "b"]),
+        (f"{first}, then call #1 to outside.log('a') {lasting}", []),
+        (f"{first}, then call #2 to outside.log('b') {lasting}", ["a"]),
+        (f"{first}, then call #3 to outside.log('c') {lasting}", ["a", "b"]),
     ]
     assert [met(r) for r in made] == [
         ["Refused()", "Lost()", "Lost()", "Lost()"],
@@ -1757,15 +1792,15 @@ def test_an_answered_failure_does_what_was_asked_before_failing():
 
     assert runs == [
         ("no call failing", "sent", ["hi"]),
-        ("call #0 to outside.send failing with TimeoutError()", "sent", ["hi"]),
+        ("call #0 to outside.send('hi') failing with TimeoutError()", "sent", ["hi"]),
         (
-            "call #0 to outside.send failing with TimeoutError() after answering",
+            "call #0 to outside.send('hi') failing with TimeoutError() after answering",
             "sent",
             ["hi", "hi"],
         ),
         (
             (
-                "call #0 to outside.send failing with TimeoutError()"
+                "call #0 to outside.send('hi') failing with TimeoutError()"
                 " after answering from then on"
             ),
             "gave up",
@@ -1799,7 +1834,7 @@ def test_an_answered_failure_of_an_async_call_waits_for_its_answer():
     assert runs == [
         ("no call failing", "ok", ["hi"]),
         (
-            "call #0 to outside.send failing with refused after answering",
+            "call #0 to outside.send('hi') failing with refused after answering",
             "refused",
             ["hi"],
         ),
@@ -1816,4 +1851,6 @@ def test_a_case_given_as_an_assertion_message_names_its_run():
     with pytest.raises(AssertionError) as caught:
         assert failing.result == "ok", failing
 
-    assert str(caught.value).startswith("call #0 to outside.read failing with empty\n")
+    assert str(caught.value).startswith(
+        "call #0 to outside.read() failing with empty\n"
+    )

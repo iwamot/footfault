@@ -129,12 +129,12 @@ async def every(api: SimpleNamespace) -> object:
     return [*done, await read_twice(api), await retried(api)]
 
 
-def bad(**how: bool) -> Failure:
-    return returns("bad", lambda: "bad", **how)
+def bad(*, lasting: bool = False, answered: bool = False) -> Failure:
+    return returns("bad", lambda: "bad", lasting=lasting, answered=answered)
 
 
-def refused(**how: bool) -> Failure:
-    return raises(Refused, **how)
+def refused(*, lasting: bool = False, answered: bool = False) -> Failure:
+    return raises(Refused, lasting=lasting, answered=answered)
 
 
 @pytest.mark.filterwarnings("error")
@@ -202,7 +202,7 @@ def test_a_function_that_makes_calls_before_it_gives_a_stream_fails_as_it_is_cal
 
     runs = [(str(case), case.result) for case in cases(target, boundaries)]
 
-    named = "to SimpleNamespace.{} failing with Refused()"
+    named = "to SimpleNamespace.{}() failing with Refused()"
     assert runs == [
         ("no call failing", [0, 1]),
         ("call #0 " + named.format("read_signed"), "refused"),

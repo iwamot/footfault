@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 authors = [{ name = "Takashi Iwamoto" }]
-keywords = ["testing", "fault-injection", "asyncio", "property-based-testing"]
+keywords = ["testing", "fault-injection", "asyncio"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Framework :: AsyncIO",
@@ -33,6 +33,7 @@ footfault = "_footfault_pytest"
 # unlike a dev extra — is not published in the wheel metadata.
 [dependency-groups]
 dev = [
+    "httpx==0.29.0",
     "pip-licenses==6.0.2",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
