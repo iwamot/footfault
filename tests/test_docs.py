@@ -34,8 +34,9 @@ def test_the_quick_start_fails_as_shown_and_passes_once_fixed(
     failed.stdout.fnmatch_lines(
         [line.replace("[", "[[]") for line in shown.split("\n...\n")[0].splitlines()]
     )
-    said = re.findall(r"footfault: .*", failed.stdout.str())
-    assert said == re.findall(r"footfault: .*", shown)
+    # Of the failure alone: a summary that is not cut, as in CI, repeats them.
+    notes = re.compile(r"^E +(footfault: .*)$", re.MULTILINE)
+    assert notes.findall(failed.stdout.str()) == notes.findall(shown)
     passed.assert_outcomes(passed=1)
 
 
