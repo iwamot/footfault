@@ -95,6 +95,47 @@ def test_upload():
     assert "footfault: call #1 to" in without_log
 
 
+def test_the_endings_show_a_bug_with_no_promise_written(
+    pytester: pytest.Pytester,
+):
+    (listing,) = [
+        block
+        for block in blocks(DOCS["writing-tests.md"], "python")
+        if block.startswith("endings = {}")
+    ]
+    script = pytester.makepyfile(
+        f"""
+from types import SimpleNamespace
+
+from footfault import Boundary, cases, raises
+
+bucket = SimpleNamespace(objects=[])
+bucket.put = bucket.objects.append
+reset = bucket.objects.clear
+
+
+def target():
+    try:
+        bucket.put("a")
+        bucket.put("b")
+    except OSError:
+        return "nothing was stored"
+    return "stored"
+
+
+boundaries = [Boundary(bucket, "put", failures=[raises(OSError)])]
+{listing}"""
+    )
+
+    shown = pytester.runpython(script).outlines
+
+    assert [line for line in shown if not line.startswith(" ")] == [
+        "stored, left ['a', 'b']",
+        "nothing was stored, left []",
+        "nothing was stored, left ['a']",
+    ]
+
+
 def anchors(text: str) -> set[str]:
     """The names GitHub gives the headings, to link to them by."""
     prose = re.sub(r"^```.*?^```", "", text, flags=re.DOTALL | re.MULTILINE)
