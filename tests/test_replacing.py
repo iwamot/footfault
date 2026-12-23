@@ -708,7 +708,10 @@ def test_a_call_a_class_keeps_by_a_property_of_its_metaclass_is_put_back():
     assert kept.read is held
 
 
-@pytest.mark.parametrize("escaping", [asyncio.CancelledError, SystemExit])
+@pytest.mark.parametrize(
+    "escaping",
+    [asyncio.CancelledError, SystemExit, KeyboardInterrupt, pytest.fail.Exception],
+)
 def test_what_ends_the_program_or_a_task_names_the_case_it_escaped_from(
     escaping: type[BaseException],
 ):
@@ -722,9 +725,9 @@ def test_what_ends_the_program_or_a_task_names_the_case_it_escaped_from(
     with pytest.raises(escaping) as escaped:
         next(runs)
 
-    assert escaped.value.__notes__ == [
-        f"footfault: call #0 to Base.method failing with {escaping()!r}"
-    ]
+    said, made = escaped.value.__notes__
+    assert said == f"footfault: call #0 to Base.method failing with {escaping()!r}"
+    assert made.startswith("footfault: call #0 was made at ")
 
 
 class Lending:

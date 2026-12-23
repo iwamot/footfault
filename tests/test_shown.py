@@ -163,7 +163,41 @@ def test_it():
     for case in cases(publish, [Boundary(store, "put", failures=failures)]):
         pass
 """,
-        ["footfault: call #0 to SimpleNamespace.put failing with KeyError()"],
+        [
+            "footfault: call #0 to SimpleNamespace.put failing with KeyError()",
+            "footfault: call #0 was made at test_it.py:14 in publish",
+        ],
+    ),
+    "a test's own failure in a run": (
+        """
+def test_it():
+    def refusing():
+        try:
+            store.put("a")
+        except OSError:
+            pytest.fail("refused")
+
+    for case in cases(refusing, [Boundary(store, "put", failures=[raises(OSError)])]):
+        pass
+""",
+        [
+            "footfault: call #0 to SimpleNamespace.put failing with OSError()",
+            "footfault: call #0 was made at test_it.py:33 in refusing",
+        ],
+    ),
+    "a run in a directory that is gone": (
+        """
+def test_it(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    tmp_path.rmdir()
+    failures = [raises(KeyError)]
+    for case in cases(publish, [Boundary(store, "put", failures=failures)]):
+        pass
+""",
+        [
+            "footfault: call #0 to SimpleNamespace.put failing with KeyError()",
+            "footfault: call #0 was made at {here}/test_it.py:14 in publish",
+        ],
     ),
     "a later test": (
         """
@@ -193,7 +227,55 @@ def test_a_failing_test_shows_the_case_it_looks_at(
 
     assert shown.ret == pytest.ExitCode.TESTS_FAILED
     assert re.findall(r"^E +(footfault: .*)$", shown.stdout.str(), re.MULTILINE) == (
-        notes
+        [note.format(here=pytester.path) for note in notes]
+    )
+
+
+@pytest.mark.parametrize("waiting", ["signal.pause()", "asyncio.run(forever())"])
+def test_a_run_that_hangs_is_named_when_it_is_interrupted(
+    waiting: str, pytester: pytest.Pytester
+):
+    pytester.makepyfile(
+        test_it=f"""
+import asyncio
+import os
+import signal
+from types import SimpleNamespace
+
+from footfault import Boundary, cases, raises
+
+store = SimpleNamespace(put=lambda: None)
+
+
+async def forever():
+    await asyncio.Event().wait()
+
+
+def hanging():
+    try:
+        store.put()
+    except OSError:
+        signal.signal(signal.SIGALRM, lambda *_: os.kill(os.getpid(), signal.SIGINT))
+        signal.setitimer(signal.ITIMER_REAL, 0.2)
+        {waiting}
+
+
+def test_it():
+    # A shell that runs the tests in the background has Ctrl-C ignored.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    for case in cases(hanging, [Boundary(store, "put", failures=[raises(OSError)])]):
+        pass
+"""
+    )
+
+    shown = pytester.runpytest_subprocess(timeout=20)
+
+    assert shown.ret == pytest.ExitCode.INTERRUPTED
+    shown.stdout.fnmatch_lines(
+        [
+            "footfault: call #0 to SimpleNamespace.put failing with OSError()",
+            "footfault: call #0 was made at test_it.py:17 in hanging*",
+        ]
     )
 
 
