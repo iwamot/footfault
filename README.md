@@ -60,7 +60,7 @@ def test_publish_leaves_all_or_nothing():
         [Boundary(bucket, "put", failures=[raises(OSError)])],
         before=bucket.objects.clear,
     ):
-        assert bucket.objects == ({"a", "b"} if case.result else set()), case
+        assert bucket.objects == ({"a", "b"} if case.result else set())
 ```
 
 Save it as `test_publish.py` and run it with pytest:
@@ -69,11 +69,13 @@ Save it as `test_publish.py` and run it with pytest:
 pytest test_publish.py
 ```
 
-footfault runs `publish` three times: with no call failing, with the first `put` failing, and with the second `put` failing. The first two runs keep the promise. The third leaves `"a"` behind, and the case names that run:
+footfault runs `publish` three times: with no call failing, with the first `put` failing, and with the second `put` failing. The first two runs keep the promise. The third leaves `"a"` behind, and pytest shows which run that was, and where the code made the call that failed:
 
 ```text
-E           AssertionError: call #1 to Bucket.put failing with OSError()
-E           assert {'a'} == set()
+E           AssertionError: assert {'a'} == set()
+...
+E           footfault: call #1 to Bucket.put failing with OSError()
+E           footfault: call #1 was made at test_publish.py:18 in publish
 ```
 
 Calls are counted from 0, so `call #1` is the second `put`. A test that fails only the first `put` would pass.
@@ -122,7 +124,7 @@ LOCK = Boundary(
 
 def test_every_failing_call_is_reported_not_raised():
     for case in cases(lambda: mytool.audit("uv.lock"), [LOCK]):
-        assert case.result.exit_code in (0, 2), case
+        assert case.result.exit_code in (0, 2)
 ```
 
 - **`raises(make)`**: the call raises the exception `make` builds.
@@ -131,7 +133,9 @@ def test_every_failing_call_is_reported_not_raised():
 - **`answered=True`**: given to `raises` or `returns`, the call is answered first, and the failure takes the place of what it gives back, as when a service does what it was asked and its answer is lost on the way back. Code that sends again on a timeout then does the same thing twice. It changes nothing for a call whose answer has no effect, such as one that only returns a value. An answer that raises gives the code what it raised, and the failure does not happen, though the call still holds it as its `failure`.
 - **`before`**: a function `cases` calls ahead of every run, to forget what an earlier run left behind, such as a cache, or to set up what the run starts from, such as a file. It is not an `async def`, as only the target is run on an event loop: one raises `TypeError`. Its calls go to the real boundaries, so none of them is counted or failed.
 
-Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), every call that met a failure (`failed_calls`), those of them made to one boundary (`failed("put")`, by its name, or by the `Boundary` itself), and what the code returned (`result`), which type checkers know by the type the target returns. A call holds its `boundary`, the arguments its answer got (`args`, `kwargs`; the objects themselves, so a list or dict the code changes after the call shows the change), and the failure it met (`failure`), which is None for a call that was answered; a failure holds its `label` and whether it is `lasting` or `answered`. A case's `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, so passing the case as an assertion's message tells you which run broke a promise. An exception that escapes the code under test gets the same text as a note, and ends the runs there. When raising is what the code is meant to do on a failure, catch what it raises in the target and return it, so it is checked with the rest of the result and the runs go on.
+Each `Case` holds the calls the run made (`calls`), the position and failure of the call it failed (`failed_at`, `failure`, `failed_call`), every call that met a failure (`failed_calls`), those of them made to one boundary (`failed("put")`, by its name, or by the `Boundary` itself), and what the code returned (`result`), which type checkers know by the type the target returns. A call holds its `boundary`, the arguments its answer got (`args`, `kwargs`; the objects themselves, so a list or dict the code changes after the call shows the change), and the failure it met (`failure`), which is None for a call that was answered; a failure holds its `label` and whether it is `lasting` or `answered`. A case's `str` names the failing call, such as `call #2 to subprocess.run failing with exit 1`, to tell you which run broke a promise. An exception that escapes the code under test gets the same text as a note, and ends the runs there. When raising is what the code is meant to do on a failure, catch what it raises in the target and return it, so it is checked with the rest of the result and the runs go on.
+
+When a test fails while it looks at a case, footfault's pytest plugin, which comes with it, names the case, and where the code made each call the run failed. With another test runner, or for a case taken out of a list, give the case as the assertion's message: `assert case.result, case`.
 
 `cases` yields each run as soon as it ends, so a test can check state the run left behind, such as an open connection or a file, before the next run starts.
 
@@ -141,7 +145,7 @@ A failure can make the code do more: retry, send again, or post a note saying th
 
 ```python
 for case in cases(reply, boundaries, second_failures=True):
-    assert not client.open_streams, case
+    assert not client.open_streams
 ```
 
 Such a case also holds the second call it failed (`then_at`, `then_failure`, `then_call`), and its `str` names both, such as `call #2 to subprocess.run failing with exit 1, then call #3 to subprocess.run failing with exit 1`.
@@ -166,7 +170,7 @@ async def reply() -> None:
 
 
 for case in cases(reply, boundaries):
-    assert not client.open_streams, case
+    assert not client.open_streams
 ```
 
 
@@ -220,10 +224,19 @@ A promise holds on every run, whichever call failed and however. A few habits ma
   for case in runs:
       text = slack.text()
       if NOTE in text:
-          assert text.count(NOTE) == 1, case
-          assert whole.startswith(text.replace(NOTE, "")), case
+          assert text.count(NOTE) == 1
+          assert whole.startswith(text.replace(NOTE, ""))
       else:
-          assert text == whole, case
+          assert text == whole
+  ```
+
+- **See every run that breaks a promise.** An assertion that fails ends the test at the first such run. pytest's `subtests` (pytest 9 or later) goes on to the others, and a pattern in them often says what is wrong:
+
+  ```python
+  def test_reply(subtests):
+      for case in cases(reply, boundaries):
+          with subtests.test(str(case)):
+              assert not client.open_streams
   ```
 
 - **Pick the promise by what the code owes.** Most promises take one of a few shapes:
@@ -257,7 +270,7 @@ footfault fails a call by its position: the k-th call the run with no call faili
   ```python
   for files, buffer in itertools.product([[], [IMAGE]], [0, 256]):
       for case in cases(lambda: reply(files, buffer), boundaries, before=slack.reset):
-          assert not slack.open_streams, case
+          assert not slack.open_streams
   ```
 - **From fault injection on a running system.** Chaos tools break a network or a service around a deployed system, at random or on a schedule. footfault runs inside a test, on the code alone, and names the call that broke a promise.
 

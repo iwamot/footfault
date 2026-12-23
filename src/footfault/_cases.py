@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import itertools
+import os
+import sysconfig
 import threading
 import warnings
 import weakref
@@ -33,10 +35,13 @@ from contextlib import (
 )
 from dataclasses import dataclass, field, replace
 from functools import WRAPPER_ASSIGNMENTS, cached_property, partial
+from pathlib import Path
+from sys import _getframe
 from types import (
     BuiltinFunctionType,
     BuiltinMethodType,
     ClassMethodDescriptorType,
+    FrameType,
     FunctionType,
     GetSetDescriptorType,
     MethodDescriptorType,
@@ -51,6 +56,8 @@ from typing import Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overloa
 _R = TypeVar("_R")
 _Wait = Literal["await", "enter", "enter async", "either", "future"]
 _K = TypeVar("_K", bound=Hashable)
+# A file, a line of it, and the function the line is in.
+_Line = tuple[str, int, str]
 # Py_TPFLAGS_IMMUTABLETYPE: a type whose attributes cannot be set.
 _IMMUTABLE_TYPE = 1 << 8
 
@@ -218,6 +225,10 @@ class Case(Generic[_R]):
     # the code under test may have caught.
     _misfits: list[TypeError] = field(
         default_factory=list, init=False, repr=False, compare=False
+    )
+    # The lines that led to each call that met a failure, by its position.
+    _led_to: dict[int, list[_Line]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
     )
     # How the code waits for what each call gave, by its position, where the
     # call does nothing until then, in this run and in the one it is planned
@@ -413,7 +424,9 @@ def cases(
             what it gives.
     """
     started: list[bool] = []
-    runs = _cases(target, boundaries, before, second_failures, real_threads, started)
+    runs = _followed(
+        _cases(target, boundaries, before, second_failures, real_threads, started)
+    )
     weakref.finalize(runs, _warn_unless, started, *_called_from()).atexit = False
     return runs
 
@@ -530,6 +543,70 @@ def _cases(
                     )
 
 
+# The case a test is looking at, or was as it left the loop over the cases.
+_LATEST: list[Case[object]] = []
+
+
+def _followed(runs: Generator[Case[object]]) -> Generator[Case[object]]:
+    __tracebackhide__ = True
+    for case in runs:
+        _LATEST[:] = [case]
+        yield case
+        _LATEST.clear()
+
+
+def name_latest(error: BaseException, here: Path) -> None:
+    """Note on what a test raised which case it was looking at, unless its
+    message is that case, and where the calls it failed were made, with paths
+    from `here`."""
+    for case in _LATEST:
+        # As the message, alone or first of a tuple, it comes first already.
+        said = isinstance(error, AssertionError) and str(error).lstrip("(")
+        if not said or not said.startswith(str(case)):
+            error.add_note(f"footfault: {case}")
+        for at in (case.failed_at, case.then_at):
+            place = None if at is None else _place(case._led_to.get(at, []), here)
+            if place is not None:
+                error.add_note(f"footfault: call #{at} was made at {place}")
+
+
+def _place(lines: Sequence[_Line], here: Path) -> str | None:
+    """Where a call was made: the nearest line of the code under test or its
+    tests, or, where only a library's led to the call, as in a task it started,
+    the nearest of those."""
+    for wanted in ("code", "library"):
+        for file, line, function in lines:
+            if _whose(file) == wanted:
+                path = Path(file)
+                shown = path.relative_to(here) if path.is_relative_to(here) else path
+                return f"{shown}:{line} in {function}"
+    return None
+
+
+def _directories(*names: str) -> tuple[str, ...]:
+    paths = sysconfig.get_paths()
+    return tuple(os.path.realpath(paths[name]) + os.sep for name in names)
+
+
+_LIBRARIES = _directories("purelib", "platlib")
+_STANDARD = (*_directories("stdlib", "platstdlib"), os.path.realpath(__file__))
+
+
+def _whose(file: str) -> Literal["code", "library", "python"]:
+    """Whose a file is; footfault's own counts as Python's."""
+    path = os.path.realpath(file)
+    if path.startswith(_LIBRARIES):
+        return "library"
+    if path.startswith(_STANDARD) or file.startswith("<"):
+        return "python"
+    return "code"
+
+
+def forget_latest() -> None:
+    """Leave no case for a later test to be taken for looking at."""
+    _LATEST.clear()
+
+
 def _why_missed(
     target: Callable[[], object], missed: Sequence[Boundary], result: object
 ) -> str:
@@ -590,6 +667,7 @@ def _shown(case: Case[_R]) -> Case[_R]:
     still to come as they were planned."""
     shown = replace(case, calls=list(case.calls))
     shown._boundaries = case._boundaries
+    shown._led_to = case._led_to
     return shown
 
 
@@ -1585,6 +1663,20 @@ def _planned_wait(case: Case[object], at: int) -> _Wait | None:
     return None
 
 
+def _leading_here() -> list[_Line]:
+    """The lines of the run that led to the call being recorded, the nearest
+    first. Which of them to show is settled after the run, as finding that out
+    makes calls that the run may have replaced."""
+    lines: list[_Line] = []
+    frame: FrameType | None = _getframe()
+    # Past the run is the test, which leads to every call.
+    while frame is not None and frame.f_code is not _run.__code__:
+        code = frame.f_code
+        lines.append((code.co_filename, frame.f_lineno, code.co_name))
+        frame = frame.f_back
+    return lines
+
+
 def _record(case: Case[object], call: Call) -> int:
     """Record a call with the failure it meets, if it is one to fail, and
     give its position."""
@@ -1592,7 +1684,10 @@ def _record(case: Case[object], call: Call) -> int:
     with _RECORDING:
         failure = _meets(case, call)
         case.calls.append(replace(call, failure=failure))
-        return len(case.calls) - 1
+        at = len(case.calls) - 1
+        if failure is not None:
+            case._led_to[at] = _leading_here()
+        return at
 
 
 _RECORDING = threading.Lock()
