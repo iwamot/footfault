@@ -102,7 +102,7 @@ One run.
 | `calls_to(boundary)` | A list of those of `calls` made to one boundary, given as the `Boundary` or its `name`, as `"put"` for `Bucket.put`. `len(case.calls_to("put"))` counts the attempts, and `not case.calls_to("put")` says there were none. Each step of a stream is one. A name no boundary has raises `ValueError`. |
 | `failed_calls` | Every call that failed, in order: with a lasting failure, the later ones too. |
 | `failed(boundary)` | A list of those of `failed_calls` made to one boundary, given as for `calls_to`. It is empty if none failed. |
-| `failed_at`, `then_at` | The positions of the failed calls in `calls`. |
+| `failed_at`, `then_at` | The position in `calls` of `failed_call`, and that of `then_call`. Each is one number, from 0, or `None` where there is no such call. |
 | `str(case)` | One line: which call failed, and how. |
 | `case.explain()` | A few lines: that, where the call was made, what was called after it, and `result`. For the run with nothing failing, every call it made, the boundaries it did not call, and [what else it used outside the process](#calls-that-are-not-among-the-boundaries). |
 
