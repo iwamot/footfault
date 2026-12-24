@@ -334,6 +334,34 @@ class Case(Generic[_R]):
         failed first and second, and those a lasting failure went on to."""
         return [call for call in self.calls if call.failure is not None]
 
+    def calls_to(self, boundary: Boundary | str) -> list[Call]:
+        """
+        The calls to one boundary, in the order made: those that met a failure
+        and those that did not. Each step of a stream is one.
+
+        Args:
+            boundary (Boundary | str): The boundary, or its name, which finds
+                the calls to every boundary of that name.
+
+        Returns:
+            list[Call]: The calls; empty when the run made none.
+
+        Raises:
+            ValueError: No boundary given to `cases` is that one, or has that
+                name.
+        """
+        if not any(boundary in (each, each.name) for each in self._boundaries):
+            names = ", ".join(sorted({repr(each.name) for each in self._boundaries}))
+            raise ValueError(
+                f"No boundary given to `cases` is {boundary}. Those given have the"
+                f" names {names}."
+            )
+        return [
+            call
+            for call in self.calls
+            if boundary in (call.boundary, call.boundary.name)
+        ]
+
     def failed(self, boundary: Boundary | str) -> list[Call]:
         """
         The calls to one boundary that met a failure, in the order made.
@@ -349,17 +377,7 @@ class Case(Generic[_R]):
             ValueError: No boundary given to `cases` is that one, or has that
                 name.
         """
-        if not any(boundary in (each, each.name) for each in self._boundaries):
-            names = ", ".join(sorted({repr(each.name) for each in self._boundaries}))
-            raise ValueError(
-                f"No boundary given to `cases` is {boundary}. Those given have the"
-                f" names {names}."
-            )
-        return [
-            call
-            for call in self.failed_calls
-            if boundary in (call.boundary, call.boundary.name)
-        ]
+        return [call for call in self.calls_to(boundary) if call.failure is not None]
 
     def __str__(self) -> str:
         return _named_run(self, str)

@@ -12,7 +12,7 @@ from typing import cast
 
 import pytest
 
-from footfault import Boundary, Call, Failure, cases, raises, returns
+from footfault import Boundary, Call, Case, Failure, cases, raises, returns
 
 
 class Refused(Exception):
@@ -59,17 +59,71 @@ def test_a_case_gives_the_calls_to_a_boundary_that_failed():
     ]
 
 
-def test_asking_for_a_boundary_that_is_not_given_is_refused():
-    outside = SimpleNamespace(read=lambda: "real")
-    (case,) = cases(lambda: outside.read(), [Boundary(outside, "read")])
+def test_a_case_gives_every_call_to_a_boundary():
+    store = SimpleNamespace(put=lambda name: None, drop=lambda name: None)
+    mirror = SimpleNamespace(put=lambda name: None)
+    to_store, to_mirror, drop = boundaries = [
+        Boundary(owner, name, failures=[raises(OSError)] if owner is store else [])
+        for owner, name in ((store, "put"), (mirror, "put"), (store, "drop"))
+    ]
 
-    assert case.failed("read") == []
+    def target() -> None:
+        for name in ("a", "b"):
+            try:
+                store.put(name)
+            except OSError:
+                store.put(name)
+            mirror.put(name.upper())
+
+    def names(calls: list[Call]) -> list[object]:
+        return [call.args[0] for call in calls]
+
+    seen = [
+        [names(case.calls_to(which)) for which in ("put", to_store, to_mirror, drop)]
+        for case in cases(target, boundaries)
+    ]
+
+    assert seen == [
+        [["a", "A", "b", "B"], ["a", "b"], ["A", "B"], []],
+        [["a", "a", "A", "b", "B"], ["a", "a", "b"], ["A", "B"], []],
+        [["a", "A", "b", "b", "B"], ["a", "b", "b"], ["A", "B"], []],
+    ]
+
+
+def test_each_step_of_a_stream_is_a_call_to_its_boundary():
+    api = SimpleNamespace(lines=lambda: iter(["x", "y"]), close=lambda: None)
+
+    def target() -> list[str]:
+        got = list(api.lines())
+        api.close()
+        return got
+
+    stream = Boundary(api, "lines", answer=lambda: (line for line in ("x", "y")))
+    (case,) = cases(target, [stream, Boundary(api, "close")])
+
+    steps = case.calls_to("lines")
+    assert case.result == ["x", "y"]
+    assert steps == [call for call in case.calls if call.boundary is stream]
+    assert [call.step for call in steps] == list(range(len(steps)))
+    assert len(steps) > 1
+
+
+@pytest.mark.parametrize("ask", [Case.calls_to, Case.failed])
+def test_asking_for_a_boundary_that_is_not_given_is_refused(
+    ask: Callable[[Case[str], Boundary | str], list[Call]],
+):
+    outside = SimpleNamespace(read=lambda: "real", close=lambda: None)
+    given = [Boundary(outside, "read"), Boundary(outside, "close")]
+    (case,) = cases(lambda: outside.read(), given)
+
+    # One that is given and was not called, or did not fail, is no mistake.
+    assert ask(case, "close") == []
     with pytest.raises(ValueError, match="No boundary given to `cases` is raed"):
-        case.failed("raed")
+        ask(case, "raed")
     with pytest.raises(
         ValueError, match=r"No boundary given to `cases` is SimpleNamespace.r"
     ):
-        case.failed(Boundary(outside, "read"))
+        ask(case, Boundary(outside, "read"))
 
 
 class Sender:
