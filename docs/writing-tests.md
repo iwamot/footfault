@@ -53,7 +53,7 @@ Fail as the real call would with the arguments it gets. `shutil.rmtree(path, ign
 
 Then go through these:
 
-- **A call that changes something** also needs `answered=True`: the work is done, and the code cannot tell. This is where things happen twice.
+- **A call that changes something** also needs `answered=True`: the work is done, and the code cannot tell. This is where things happen twice. Do not leave it out: in [a study of cloud applications](https://www.usenix.org/conference/nsdi23/presentation/chen-yinfang), losing the first answer to a call showed 67 of the 73 bugs found.
 - **A call the code retries** also needs `lasting=True`. A retry gets past a single failure, so nothing else reaches the code behind the last attempt. Make the wait between retries short in the test, or answer it: `Boundary(time, "sleep", answer=lambda seconds: None)`.
 - **A call the code makes again, or something it reads twice,** also needs a failure during which the other side changes, since someone else can change it between the two. [Write that one yourself](#write-a-failure-of-your-own).
 - **The same failure in more than one way** need not be written again. `dataclasses.replace` changes one that is made:
@@ -151,6 +151,8 @@ Most promises have one of these shapes:
 | Nothing happens twice | Count what arrived for each thing sent | A resend after an answer that was lost |
 | It says so when it fails | A result that is not whole says it is not | An error reported as "nothing found" |
 | It recovers | After a failure that passes, the result is whole | A retry that skips an item |
+| The error tells the cause | The error that gets out is the failure that was put in, or names it | A retry after a lost answer that reports only "already exists" |
+| What the code remembers is true | What it keeps, such as a status or a cache, matches what the other side holds | A bucket noted as created before the call that creates it, which failed |
 
 Some habits help:
 
@@ -208,6 +210,8 @@ for case in cases(target, boundaries, second_failures=True):
 Once every call has failed alone, this adds runs that fail one call and then, in turn, each extra call the failure caused, one the code does not make when nothing fails. Get the test to pass without it first: a bug that one failure shows is easier to read there.
 
 `second_failures="all"` fails every later call as the second one, whether the failure brought it about or not, such as the second of two stores that are searched in turn. That is many more runs.
+
+Two failures in a run is as far as this goes. When the code handles a failure in several steps, write one more test that starts later: `target` sets up the first failure itself, such as a job stopped halfway, and then calls what handles it. Its two failures come on top of that one.
 
 ## Read a failing test
 
