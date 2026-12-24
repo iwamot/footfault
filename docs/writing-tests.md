@@ -55,6 +55,7 @@ Then go through these:
 
 - **A call that changes something** also needs `answered=True`: the work is done, and the code cannot tell. This is where things happen twice.
 - **A call the code retries** also needs `lasting=True`. A retry gets past a single failure, so nothing else reaches the code behind the last attempt. Make the wait between retries short in the test, or answer it: `Boundary(time, "sleep", answer=lambda seconds: None)`.
+- **A call the code makes again, or something it reads twice,** also needs a failure during which the other side changes, since someone else can change it between the two. [Write that one yourself](#write-a-failure-of-your-own).
 - **The same failure in more than one way** need not be written again. `dataclasses.replace` changes one that is made:
 
   ```python
@@ -98,6 +99,21 @@ async def hang(*args, **kwargs):
 
 Failure("hangs", hang)
 ```
+
+**It can also change what the other side holds,** as someone else may do while the call fails. Here a download is cut off, and the object is replaced before the code tries again:
+
+```python
+def replaced(*args, **kwargs):
+    store.objects["report"] = NEW
+    raise ConnectionError("cut off")
+
+
+boundary = Boundary(store, "read", failures=[Failure("cut off, and replaced", replaced)])
+for case in cases(download, [boundary], before=restores(store)):
+    assert case.result in (OLD, NEW), case
+```
+
+This finds a retry that writes the new object over what the first try got, and leaves the end of the old one after it. A failure that only cuts the download off does not find it, as both tries then read the same object. `NEW` has to be shorter than `OLD` here, or it covers all that the first try wrote.
 
 ## Choose the promise
 
