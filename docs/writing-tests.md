@@ -155,6 +155,7 @@ Some habits help:
 - **Read a database through another connection.** The one the code used also sees what it never committed.
 - **Do a second go in `target`.** In the loop, the calls are the real ones again. To check that the code recovers when it is run once more, have `target` run it twice.
 - **Look at every call that failed.** With `lasting` or `second_failures`, more than one does. `case.failed_calls` has them all; `case.failure` is only the first.
+- **Count the attempts.** `case.calls_to("send")` lists every call to `send`, failed or not. After a refusal that is not to be retried, `len(case.calls_to("send")) == 1`.
 
 ## Test async code
 
