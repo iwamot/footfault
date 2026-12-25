@@ -138,6 +138,36 @@ def target():
 
 A promise can depend on what failed: `if not case.failed("delete"):` skips the runs in which a call to `delete` failed.
 
+**Several promises** can be checked on the same runs. Write each as a function named after what it promises, and give them to `check`. Here are the two promises of `publish` from the quick start:
+
+```python
+from footfault import check, only_when
+
+
+def test_publish_keeps_its_promises():
+    bucket = Bucket()
+
+    def true_means_both_are_there(case):
+        only_when(case.result)
+        assert bucket.objects == {"a", "b"}
+
+    def false_means_neither_is_there(case):
+        only_when(not case.result)
+        assert bucket.objects == set()
+
+    check(
+        cases(
+            lambda: publish(bucket),
+            [Boundary(bucket, "put", failures=[raises(OSError)])],
+            before=restores(bucket),
+        ),
+        true_means_both_are_there,
+        false_means_neither_is_there,
+    )
+```
+
+`check` calls every promise after every run, and a test that fails [names the promises that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-several-promises-on-the-same-runs). `only_when` leaves out the runs a promise says nothing about.
+
 **Retries, clean-ups, and error messages** are called only after a failure. To fail them too, give `second_failures=True`.
 
 **To see what is tested**, print the first case: `print(next(cases(target, boundaries)).explain())` lists the calls that the other runs fail, and the files, programs, and connections the code used that you gave no boundary for. `pytest -v` ends with how many runs each test made, and what they failed.

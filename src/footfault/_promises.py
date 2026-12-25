@@ -1,0 +1,164 @@
+"""Promises checked on every run, each told apart by its name."""
+
+from __future__ import annotations
+
+import inspect
+import traceback
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TypeVar
+
+from footfault._cases import _RESULT, Case, _brief, _here, _story
+
+_R = TypeVar("_R")
+
+
+class _LeftOut(Exception):
+    """A promise says nothing about the run it was called with."""
+
+
+def only_when(holds: object) -> None:
+    """
+    Leave a run out of the promise that calls this, unless `holds`.
+
+    For a promise given to `check` that is about some of the runs only, such
+    as those in which every search failed. The run is not counted as one the
+    promise was checked on, and a promise left with no run is reported.
+
+    Args:
+        holds (object): Whether the promise says something about the run.
+    """
+    __tracebackhide__ = True
+    if not holds:
+        raise _LeftOut(
+            "`only_when` is for a promise given to `check`. In a loop over the"
+            " cases, leave a run out with `if`."
+        )
+
+
+@dataclass
+class _Checked:
+    """What became of one promise over the runs."""
+
+    promise: Callable[..., object]
+    runs: int = 0
+    broken: int = 0
+    # What the first run that broke it tells, a line each.
+    first: list[str] = field(default_factory=list)
+
+    @property
+    def name(self) -> str:
+        named = getattr(self.promise, "__name__", "")
+        if not named or named == "<lambda>":
+            return _brief(self.promise)
+        return named.replace("_", " ").strip()
+
+
+def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> None:
+    """
+    Check every promise on every run, and tell which were broken, by name.
+
+    A promise is a function that takes a case and asserts what the code must
+    keep whatever fails, named after that: `no_request_is_answered_twice`.
+    Each is called right after each run, in the order given, so it can look
+    at what the run left behind. One that is broken does not keep the others
+    from being checked, nor the later runs from being made.
+
+    A promise that calls `only_when` is checked on the runs it holds for. One
+    left with no run at all passed without looking at anything, and is
+    reported like a broken one.
+
+    Args:
+        runs (Iterable[Case]): The cases, as `cases` gives them. To check the
+            run with nothing failing in some other way, take it first with
+            `next`.
+        *promises (Callable[[Case], None]): The promises.
+
+    Raises:
+        AssertionError: A promise was broken, or was checked on no run. It
+            names each promise and, for a broken one, tells what happened in
+            the first run that broke it.
+        TypeError: No promise is given, one is not a function, or one
+            returned something, as when it gives a condition in place of
+            asserting it.
+        BaseException: What a promise raises other than from an `assert`,
+            and what `cases` raises.
+    """
+    __tracebackhide__ = True
+    if not promises:
+        raise TypeError(
+            "`check` takes the cases and then the promises to check on them, as"
+            " `check(cases(target, boundaries), nothing_is_left_open)` does."
+        )
+    for promise in promises:
+        if not callable(promise):
+            raise TypeError(
+                f"A promise is a function that takes a case, and not {promise!r}."
+            )
+    checked = [_Checked(promise) for promise in promises]
+    for case in runs:
+        for each in checked:
+            try:
+                said = each.promise(case)
+            except _LeftOut:
+                continue
+            except AssertionError as error:
+                each.broken += 1
+                if not each.first:
+                    each.first = _told(case, error)
+            else:
+                if said is not None:
+                    if inspect.iscoroutine(said):
+                        said.close()
+                    raise TypeError(
+                        f"The promise `{each.name}` returned {_brief(said)}. A"
+                        " promise asserts what must hold, and returns nothing."
+                    )
+            each.runs += 1
+    if any(each.broken or not each.runs for each in checked):
+        raise AssertionError(_report(checked))
+
+
+def _told(case: Case[_R], error: AssertionError) -> list[str]:
+    """What happened in a run that broke a promise, and where it broke."""
+    here = _here()
+    lines = [
+        str(case),
+        *_story(case, here),
+        f"the target returned {_brief(case.result, _RESULT)}",
+    ]
+    # Past the frame of `check` itself. A promise that is no Python function
+    # leaves none.
+    raised = error.__traceback__
+    made = traceback.extract_tb(raised and raised.tb_next)
+    if made:
+        frame = made[-1]
+        path = Path(frame.filename)
+        if here is not None and path.is_relative_to(here):
+            path = path.relative_to(here)
+        source = f": {frame.line}" if frame.line else ""
+        lines.append(f"broken at {path.as_posix()}:{frame.lineno}{source}")
+    return [*lines, *str(error).splitlines()]
+
+
+def _report(checked: list[_Checked]) -> str:
+    broken = [each.name for each in checked if each.broken]
+    unchecked = [each.name for each in checked if not each.runs]
+    counts = [
+        f"{len(names)} {what}"
+        for names, what in ((broken, "broken"), (unchecked, "not checked"))
+        if names
+    ]
+    names = ", ".join([*broken, *unchecked])
+    lines = [f"{' and '.join(counts)}, of {len(checked)} promises: {names}"]
+    for each in checked:
+        runs = "1 run" if each.runs == 1 else f"{each.runs} runs"
+        if not each.runs:
+            lines.append(f"not checked: {each.name}, which no run was left for")
+        elif not each.broken:
+            lines.append(f"kept: {each.name}, in {runs}")
+        else:
+            lines.append(f"broken: {each.name}, in {each.broken} of {runs}, the first:")
+            lines += [f"    {line}" for line in each.first]
+    return "\n".join(lines)

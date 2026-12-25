@@ -12,6 +12,7 @@ The [examples](examples.md) show whole tests.
 - [Fail what the code does about a failure](#fail-what-the-code-does-about-a-failure)
 - [Read a failing test](#read-a-failing-test)
 - [See every run that breaks a promise](#see-every-run-that-breaks-a-promise)
+- [Check several promises on the same runs](#check-several-promises-on-the-same-runs)
 - [Check that the test can fail](#check-that-the-test-can-fail)
 
 ## Answer the calls
@@ -167,7 +168,7 @@ Some habits help:
 
 - **Check both directions.** "Everything marked as uploaded is there" misses an upload that was never marked. Add "everything there is marked".
 - **Say how each kind of failure must end.** "The reply is whole, or it ends with a note" is kept by code that retries what it should not. Use a test for each, such as one with failures that pass and one with failures that stay, or keep the failures in names and look at `case.failure is TIMED_OUT`. The [HTTP example](examples.md#an-http-client-that-retries) has two tests.
-- **Test one promise at a time.** In a test of several, the first to break hides the others.
+- **Test one promise at a time.** In a test of several, the first to break hides the others. To make the runs once for all of them, [give each a name and check them together](#check-several-promises-on-the-same-runs).
 - **Allow for a lost answer, where nothing can be done about it.** After a failure with `answered=True`, the work may be there or not, and the code cannot know. Allow both only if it can neither check nor undo the work. Code that tells a guest the booking failed can still cancel the room.
 - **Leave out runs in which the promise cannot hold, and no others.** If deleting a file is what failed, the file is still there: `if not case.failed("unlink"):`. Leaving out every run with two failures would hide bugs.
 - **Read a database through another connection.** The one the code used also sees what it never committed.
@@ -264,6 +265,48 @@ def test_exit_code_is_true(subtests):
 ```
 
 Put the `with` in the loop itself. In a helper that yields the cases, it cannot catch what the test raises. What `target` raises still ends the runs: have it catch and return the exception.
+
+## Check several promises on the same runs
+
+A loop that asserts several promises is hard to read, and the first to break hides the others. A test for each promise makes all the runs again each time. `check` makes them once:
+
+```python
+def test_the_backup_when_a_call_fails():
+    def the_exit_code_is_true(case):
+        assert (case.result == 0) == is_backed_up()
+
+    def a_failed_backup_leaves_no_dump(case):
+        only_when(case.result != 0)
+        only_when(not case.failed("unlink"))
+        assert not dumps()
+
+    check(
+        cases(main, boundaries, before=reset),
+        the_exit_code_is_true,
+        a_failed_backup_leaves_no_dump,
+    )
+```
+
+A promise is a function that takes the case and asserts. Its name is the promise, as you would say it. `check` calls each one right after each run, so they can look at what the run left behind, as the body of a loop can.
+
+When some break, the test names them, tells how many runs broke each, and shows the first of those runs:
+
+```text
+E   AssertionError: 1 broken, of 2 promises: a failed backup leaves no dump
+E   kept: the exit code is true, in 13 runs
+E   broken: a failed backup leaves no dump, in 2 of 9 runs, the first:
+E       call #2 to subprocess.run(['rsync', 'shop.dump', 'backup:']) failing with exit 23
+E       call #2 was made at backup.py:42 in run, from backup.py:88 in upload, from backup.py:120 in main
+E       after that: no more calls
+E       the target returned 1
+E       broken at test_backup.py:31: assert not dumps()
+E       assert not ['shop.dump']
+```
+
+- **`only_when` leaves out the runs a promise says nothing about**, as `if` does in a loop. [Leave out no others.](#shapes-of-promises)
+- **A promise left with no run is reported**, as `not checked`. It passed without looking at anything: the failure it is about is not among those listed, or needs `second_failures`.
+- **To compare with the run in which nothing fails**, take it first: `runs = cases(...)`, `whole = next(runs).result`, then `check(runs, ...)`.
+- **What a promise raises other than from an `assert`** ends the test at once, as a mistake in the test does.
 
 ## Check that the test can fail
 
