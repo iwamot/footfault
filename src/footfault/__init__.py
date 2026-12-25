@@ -1,4 +1,7 @@
-"""Run code once for each way one of its outside calls can fail."""
+"""Run code once for each way one of its outside calls can fail.
+
+`python -m footfault` prints how to write a test with it, step by step.
+"""
 
 from __future__ import annotations
 
