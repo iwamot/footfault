@@ -63,6 +63,19 @@ def test_each_promise_is_called_after_each_run_in_the_order_given():
     ]
 
 
+def test_check_returns_how_many_runs_it_was_given():
+    store = Store()
+
+    def only_about_saving(case: Case[str]) -> None:
+        only_when(case.result == "saved")
+
+    runs = runs_of(store)
+
+    assert check(runs_of(store), only_about_saving) == 3
+    assert next(runs).result == "saved"
+    assert check(runs, lambda case: None) == 2
+
+
 def test_a_broken_promise_is_told_by_name_with_the_first_run_that_broke_it():
     store = Store()
 

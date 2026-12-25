@@ -306,6 +306,7 @@ E       assert not ['shop.dump']
 - **`only_when` leaves out the runs a promise says nothing about**, as `if` does in a loop. [Leave out no others.](#shapes-of-promises)
 - **A promise left with no run is reported**, as `not checked`. It passed without looking at anything: the failure it is about is not among those listed, or needs `second_failures`.
 - **To compare with the run in which nothing fails**, take it first: `runs = cases(...)`, `whole = next(runs).result`, then `check(runs, ...)`.
+- **To be sure how many runs were made**, compare what `check` returns, the number of runs it was given: `assert check(runs, ...) == 2 * len(FAILURES)`.
 - **What a promise raises other than from an `assert`** ends the test at once, as a mistake in the test does.
 
 ## Check that the test can fail
