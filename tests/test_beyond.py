@@ -352,3 +352,40 @@ def test_save():
     ) in shown
     assert shown.count(" in save") == 3
     assert ", 2 more" in shown
+
+
+def test_files_read_to_measure_coverage_are_left_out(pytester: pytest.Pytester):
+    pytester.makepyfile(
+        app="""
+from pathlib import Path
+from types import SimpleNamespace
+
+api = SimpleNamespace(send=lambda: None)
+
+
+def save(twice=False):
+    try:
+        api.send()
+    except OSError:
+        pass
+    if twice:
+        api.send()
+    Path("a").touch()
+""",
+        test_app="""
+import app
+from footfault import Boundary, cases, raises
+
+
+def test_save():
+    for case in cases(app.save, [Boundary(app.api, "send", failures=[raises(OSError)])]):
+        pass
+""",
+    )
+
+    # Coverage reads a file the first time one of its branches is taken.
+    shown = pytester.runpytest_subprocess("-v", "--cov=app", "--cov-branch")
+
+    shown.assert_outcomes(passed=1)
+    beyond = re.findall("not among the boundaries: .*", shown.stdout.str())
+    assert beyond == ["not among the boundaries: Path.touch at app.py:14 in save"]

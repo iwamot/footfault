@@ -900,9 +900,10 @@ def _beyond(case: Case[_R], *, given: bool = True) -> list[str]:
     for steps, call in list(outside.calls.items()):
         whose = [_whose(step.file) for step in steps]
         if any(
-            # Made by a boundary's call, to import a module, or to show the
-            # lines of a traceback.
+            # Made by a boundary's call, to import a module, to show the lines
+            # of a traceback, or to measure coverage.
             step.module in (__name__, "linecache", "traceback")
+            or step.module.startswith("coverage.")
             or step.file.startswith("<frozen importlib")
             for step in steps
         ) or _comes_along(call):

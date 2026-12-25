@@ -112,7 +112,7 @@ In the run with nothing failing, footfault notes what the code opens, changes, s
 
 - The name is that of the function your code calls, such as `subprocess.run` or `Path.write_text`. Name its owner as [your code looks it up](boundaries.md#choose-the-owner). A bare `open` is `Boundary(builtins, "open")`.
 - Python reports these calls to [audit hooks](https://docs.python.org/3/library/audit_events.html). A library written in C may not report its own.
-- Left out are what a boundary's own call does, imports, and files read from Python, a library, or the system, such as certificates and time zones.
+- Left out are what a boundary's own call does, imports, what coverage.py does to measure, and files read from Python, a library, or the system, such as certificates and time zones.
 
 ## `Call`
 
