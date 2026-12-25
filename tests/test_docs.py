@@ -42,6 +42,30 @@ def test_the_quick_start_fails_as_shown_and_passes_once_fixed(
     passed.assert_outcomes(passed=1)
 
 
+def test_the_promises_of_the_quick_start_are_named_when_broken_and_kept_once_fixed(
+    pytester: pytest.Pytester,
+):
+    broken, fixed, *_ = blocks(README, "python")
+    (together,) = [block for block in blocks(README, "python") if "check(" in block]
+    bucket = broken[: broken.index("def publish")]
+    publish = broken[broken.index("def publish") : broken.index("def test_")]
+
+    pytester.makepyfile(test_publish_together=f"{bucket}{publish}{together}")
+    failed = pytester.runpytest_inprocess()
+    pytester.makepyfile(test_publish_together_fixed=f"{bucket}{fixed}\n\n{together}")
+    passed = pytester.runpytest_inprocess("test_publish_together_fixed.py")
+
+    failed.stdout.fnmatch_lines(
+        [
+            "E * 1 broken, of 2 promises: false means neither is there",
+            "E * kept: true means both are there, in 1 run",
+            "E * broken: false means neither is there, in 1 of 2 runs, the first:",
+            "E *     call #1 to Bucket.put('b') failing with OSError()",
+        ]
+    )
+    passed.assert_outcomes(passed=1)
+
+
 @pytest.mark.parametrize("number", range(3))
 def test_the_examples_pass(number: int, pytester: pytest.Pytester):
     pytester.makepyfile(test_example=blocks(DOCS["examples.md"], "python")[number])

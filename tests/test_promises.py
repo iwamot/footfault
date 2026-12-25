@@ -1,0 +1,364 @@
+"""Promises checked on every run by `check`, and what it tells of them."""
+
+from __future__ import annotations
+
+import re
+import warnings
+from collections.abc import Iterator
+
+import pytest
+
+from footfault import Boundary, Case, cases, check, only_when, raises, restores
+
+pytest_plugins = ["pytester"]
+
+
+class Store:
+    """A fake that keeps what it is given."""
+
+    def __init__(self) -> None:
+        self.objects: list[str] = []
+
+    def put(self, name: str) -> None:
+        self.objects.append(name)
+
+
+def save(store: Store) -> str:
+    """Put two objects, and say whether both are there."""
+    try:
+        store.put("a")
+        store.put("b")
+    except OSError:
+        return "failed"
+    return "saved"
+
+
+def runs_of(store: Store) -> Iterator[Case[str]]:
+    return cases(
+        lambda: save(store),
+        [Boundary(store, "put", failures=[raises(OSError)])],
+        before=restores(store),
+    )
+
+
+def test_each_promise_is_called_after_each_run_in_the_order_given():
+    store = Store()
+    seen: list[tuple[str, str, list[str]]] = []
+
+    def first(case: Case[str]) -> None:
+        seen.append(("first", str(case.result), list(store.objects)))
+
+    def second(case: Case[str]) -> None:
+        seen.append(("second", str(case.result), list(store.objects)))
+
+    check(runs_of(store), first, second)
+
+    assert seen == [
+        ("first", "saved", ["a", "b"]),
+        ("second", "saved", ["a", "b"]),
+        ("first", "failed", []),
+        ("second", "failed", []),
+        ("first", "failed", ["a"]),
+        ("second", "failed", ["a"]),
+    ]
+
+
+def test_a_broken_promise_is_told_by_name_with_the_first_run_that_broke_it():
+    store = Store()
+
+    def a_result_is_given(case: Case[str]) -> None:
+        assert case.result
+
+    def nothing_is_left_unless_saved(case: Case[str]) -> None:
+        assert case.result == "saved" or not store.objects, "left behind"
+
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(store), a_result_is_given, nothing_is_left_unless_saved)
+
+    lines = str(told.value).splitlines()
+    assert lines[:3] == [
+        "1 broken, of 2 promises: nothing is left unless saved",
+        "kept: a result is given, in 3 runs",
+        "broken: nothing is left unless saved, in 1 of 3 runs, the first:",
+    ]
+    assert lines[3] == "    call #1 to Store.put('b') failing with OSError()"
+    assert lines[4].startswith("    call #1 was made at tests/test_promises.py:")
+    assert lines[5:7] == [
+        "    after that: no more calls",
+        "    the target returned 'failed'",
+    ]
+    assert re.fullmatch(
+        r"    broken at tests/test_promises\.py:\d+:"
+        r' assert case\.result == "saved" or not store\.objects, "left behind"',
+        lines[7],
+    )
+    assert lines[8].startswith("    left behind")
+
+
+def test_a_broken_promise_keeps_neither_the_others_nor_the_later_runs_from_going():
+    store = Store()
+    results: list[str] = []
+
+    def never_kept(case: Case[str]) -> None:
+        raise AssertionError
+
+    def looked_at(case: Case[str]) -> None:
+        results.append(case.result)
+
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(store), never_kept, looked_at)
+
+    assert results == ["saved", "failed", "failed"]
+    assert "broken: never kept, in 3 of 3 runs, the first:" in str(told.value)
+    assert "    no call failing" in str(told.value)
+
+
+def test_a_promise_is_checked_only_on_the_runs_it_holds_for():
+    store = Store()
+    checked: list[str] = []
+
+    def a_failure_leaves_at_most_one_object(case: Case[str]) -> None:
+        only_when(case.failed_calls)
+        checked.append(str(case))
+        assert len(store.objects) < 2
+
+    check(runs_of(store), a_failure_leaves_at_most_one_object)
+
+    assert checked == [
+        "call #0 to Store.put('a') failing with OSError()",
+        "call #1 to Store.put('b') failing with OSError()",
+    ]
+
+
+def test_a_promise_left_with_no_run_is_told_like_a_broken_one():
+    store = Store()
+
+    def kept(case: Case[str]) -> None:
+        assert case.result
+
+    def about_a_third_put(case: Case[str]) -> None:
+        only_when(len(case.calls) > 2)
+        raise AssertionError
+
+    def broken(case: Case[str]) -> None:
+        assert case.result == "saved"
+
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(store), kept, about_a_third_put, broken)
+
+    lines = str(told.value).splitlines()
+    assert lines[0] == (
+        "1 broken and 1 not checked, of 3 promises: broken, about a third put"
+    )
+    assert lines[1:4] == [
+        "kept: kept, in 3 runs",
+        "not checked: about a third put, which no run was left for",
+        "broken: broken, in 2 of 3 runs, the first:",
+    ]
+
+
+def test_with_the_first_run_taken_the_promises_are_checked_on_the_rest():
+    store = Store()
+    results: list[str] = []
+    runs = runs_of(store)
+    assert next(runs).result == "saved"
+
+    check(runs, lambda case: results.append(case.result))
+
+    assert results == ["failed", "failed"]
+
+
+def test_with_no_run_left_every_promise_is_told_as_not_checked():
+    def a_single_run(case: Case[str]) -> None:
+        assert case.result
+
+    with pytest.raises(AssertionError) as told:
+        check([], a_single_run)
+
+    assert str(told.value).splitlines() == [
+        "1 not checked, of 1 promises: a single run",
+        "not checked: a single run, which no run was left for",
+    ]
+
+
+def test_one_run_is_counted_as_one():
+    store = Store()
+
+    def kept(case: Case[str]) -> None:
+        assert case.result
+
+    def broken(case: Case[str]) -> None:
+        raise AssertionError("no")
+
+    with pytest.raises(AssertionError) as told:
+        check([next(runs_of(store))], kept, broken)
+
+    assert "kept: kept, in 1 run\n" in str(told.value)
+    assert "broken: broken, in 1 of 1 run, the first:" in str(told.value)
+
+
+def test_a_promise_with_no_name_of_its_own_is_told_by_what_it_is():
+    store = Store()
+
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(store), lambda case: only_when(False))
+
+    assert re.fullmatch(
+        r"1 not checked, of 1 promises: <function .*<lambda>>",
+        str(told.value).splitlines()[0],
+    )
+
+
+def test_what_a_promise_raises_other_than_from_an_assert_gets_out():
+    store = Store()
+    results: list[str] = []
+
+    def misspelt(case: Case[str]) -> None:
+        results.append(case.result)
+        raise AttributeError("reslt")
+
+    with pytest.raises(AttributeError, match="reslt"):
+        check(runs_of(store), misspelt)
+
+    assert results == ["saved"]
+
+
+def test_a_promise_that_returns_its_condition_is_refused():
+    store = Store()
+
+    def both_are_there(case: Case[str]) -> bool:
+        return store.objects == ["a", "b"]
+
+    with pytest.raises(TypeError) as refused:
+        check(runs_of(store), both_are_there)  # ty: ignore[invalid-argument-type]
+
+    assert str(refused.value) == (
+        "The promise `both are there` returned True. A promise asserts what must"
+        " hold, and returns nothing."
+    )
+
+
+def test_a_promise_that_is_an_async_def_is_refused_with_nothing_left_unawaited():
+    store = Store()
+
+    async def kept(case: Case[str]) -> None:
+        assert case.result
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(TypeError, match="The promise `kept` returned <coroutine"):
+            check(runs_of(store), kept)  # ty: ignore[invalid-argument-type]
+
+
+def test_check_without_a_promise_is_refused_before_any_run():
+    store = Store()
+    runs = runs_of(store)
+
+    with pytest.raises(TypeError, match="then the promises to check on them"):
+        check(runs)
+
+    assert [case.result for case in runs] == ["saved", "failed", "failed"]
+
+
+def test_what_is_not_a_function_is_refused_as_a_promise_before_any_run():
+    store = Store()
+    runs = runs_of(store)
+
+    with pytest.raises(TypeError) as refused:
+        check(runs, "nothing is left")  # ty: ignore[invalid-argument-type]
+
+    assert str(refused.value) == (
+        "A promise is a function that takes a case, and not 'nothing is left'."
+    )
+    assert [case.result for case in runs] == ["saved", "failed", "failed"]
+
+
+def test_only_when_outside_a_promise_says_what_to_use_in_a_loop():
+    with pytest.raises(Exception, match="leave a run out with `if`"):
+        only_when(False)
+
+    only_when(True)
+
+
+def test_a_promise_broken_in_a_helper_is_told_where_the_helper_asserts():
+    store = Store()
+
+    def whole(result: str) -> None:
+        assert result == "saved"
+
+    def the_result_is_whole(case: Case[str]) -> None:
+        whole(case.result)
+
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(store), the_result_is_whole)
+
+    assert re.search(
+        r'^    broken at tests/test_promises\.py:\d+: assert result == "saved"$',
+        str(told.value),
+        re.MULTILINE,
+    )
+
+
+def test_pytest_shows_the_promises_and_no_case_besides(pytester: pytest.Pytester):
+    pytester.makepyfile(
+        """
+from footfault import Boundary, cases, check, only_when, raises, restores
+
+
+class Bucket:
+    def __init__(self):
+        self.objects = set()
+
+    def put(self, name):
+        self.objects.add(name)
+
+
+def publish(bucket):
+    try:
+        bucket.put("a")
+        bucket.put("b")
+    except OSError:
+        return False
+    return True
+
+
+def test_publish():
+    bucket = Bucket()
+
+    def all_is_there_once_published(case):
+        only_when(case.result)
+        assert bucket.objects == {"a", "b"}
+
+    def nothing_is_there_unless_published(case):
+        only_when(not case.result)
+        assert bucket.objects == set()
+
+    check(
+        cases(
+            lambda: publish(bucket),
+            [Boundary(bucket, "put", failures=[raises(OSError)])],
+            before=restores(bucket),
+        ),
+        all_is_there_once_published,
+        nothing_is_there_unless_published,
+    )
+"""
+    )
+
+    shown = pytester.runpytest_inprocess()
+
+    shown.assert_outcomes(failed=1)
+    shown.stdout.fnmatch_lines(
+        [
+            "E * 1 broken, of 2 promises: nothing is there unless published",
+            "E * kept: all is there once published, in 1 run",
+            "E * broken: nothing is there unless published, in 1 of 2 runs, the first:",
+            "E *     call #1 to Bucket.put('b') failing with OSError()",
+            "E *     call #1 was made at test_*.py:15 in publish, from *",
+            "E *     after that: no more calls",
+            "E *     the target returned False",
+            "E *     broken at test_*.py:30: assert bucket.objects == set()",
+            "E *     assert {'a'} == set()",
+        ]
+    )
+    assert "E   footfault:" not in shown.stdout.str()

@@ -85,6 +85,7 @@ def test_both_are_stored_or_neither():
 - An exception the target lets out ends the test. Where raising is right, catch it in the target and return it.
 - `if not case.failed("delete"):` leaves out the runs in which a call to `delete` failed. Leave out only the runs in which the promise cannot hold.
 - `len(case.calls_to("put"))` counts the calls to `put`, failed or not.
+- To check several promises on the same runs, write each as a function that takes `case` and asserts, name it after the promise, and give them all to `check(runs, both_are_stored_or_neither, nothing_is_stored_twice)`. A failing test names those that broke. In such a function, `only_when(case.result)` leaves a run out where `if` would.
 
 Once the test passes, give `cases` `second_failures=True`. It also fails the calls the code makes only after a failure: retries, clean-ups, and error reports.
 

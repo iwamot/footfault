@@ -31,6 +31,42 @@ Yields a [`Case`](#case) after each run of `target`.
 
 A call to `cases` that is never looped over runs nothing, and gives a `RuntimeWarning`.
 
+## `check(runs, *promises)`
+
+Checks several promises on the same runs. `runs` is what [`cases`](#casestarget-boundaries--before-second_failuresfalse-real_threadsfalse) gives, and each promise is a function that takes a [`Case`](#case), asserts what must hold, and returns nothing:
+
+```python
+def nothing_is_left_open(case):
+    assert not slack.open_streams
+
+
+check(cases(target, boundaries, before=restores(slack)), nothing_is_left_open)
+```
+
+After each run, every promise is called with its case, in the order given. A promise that breaks does not stop the others, or the later runs. It returns nothing when every promise held in every run it was checked on.
+
+**It raises:**
+
+| | |
+|---|---|
+| `AssertionError` | A promise broke, or was checked on no run. It lists every promise: `kept`, `broken`, or `not checked`, with the number of runs. For a broken one it adds the text of `case.explain()` for the first run that broke it, the line of the `assert`, and its message. A promise is named by its function, with spaces for the underscores. |
+| `TypeError` | No promise is given, one is not a function, or one returned something, as `return a == b` does in place of `assert a == b`. |
+| what a promise raises | when that comes from anything but an `assert`. The runs end there. |
+
+It also raises what `cases` raises.
+
+## `only_when(holds)`
+
+Called in a promise given to `check`. If `holds` is false, the promise says nothing about this run, and the rest of the function is skipped:
+
+```python
+def a_refusal_is_not_retried(case):
+    only_when(case.failure is REFUSED)
+    assert len(case.calls_to("send")) == 1
+```
+
+The run is not counted for that promise. A promise that no run is left for is reported as `not checked`. Outside a promise, use `if`.
+
 ## `restores(thing, *more)`
 
 Gives a function for `before` that puts fakes back as they are now:
