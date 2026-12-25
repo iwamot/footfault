@@ -13,4 +13,4 @@ mise install aqua:astral-sh/uv
 export UV_PROJECT_ENVIRONMENT=".venv-compat/${UV_PYTHON:-default}"
 
 uv sync
-uv run --no-sync pytest
+uv run --no-sync pytest -n auto

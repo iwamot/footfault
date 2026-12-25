@@ -239,6 +239,14 @@ def reading(call: Callable[..., object], reached: object) -> list[object]:
     return read
 
 
+def named(value: object) -> str:
+    """The value in a test's ID: an instance by its type, as its own text can
+    have its address, which differs from one process to the next."""
+    if type(value).__repr__ is object.__repr__:
+        return f"{type(value).__name__}()"
+    return str(value)
+
+
 @pytest.mark.parametrize(
     ("owner", "name", "reached", "args"),
     [
@@ -249,7 +257,7 @@ def reading(call: Callable[..., object], reached: object) -> list[object]:
             if not isinstance(reached, type)
         ),
     ],
-    ids=str,
+    ids=named,
 )
 def test_a_replaced_call_reads_as_the_real_one(
     owner: object, name: str, reached: object, args: tuple[object, ...]
