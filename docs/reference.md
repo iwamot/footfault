@@ -43,7 +43,7 @@ def nothing_is_left_open(case):
 check(cases(target, boundaries, before=restores(slack)), nothing_is_left_open)
 ```
 
-After each run, every promise is called with its case, in the order given. A promise that breaks does not stop the others, or the later runs. It returns nothing when every promise held in every run it was checked on.
+After each run, every promise is called with its case, in the order given. A promise that breaks does not stop the others, or the later runs. When every promise held in every run it was checked on, it returns the number of runs.
 
 **It raises:**
 

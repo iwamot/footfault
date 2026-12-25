@@ -55,7 +55,7 @@ class _Checked:
         return named.replace("_", " ").strip()
 
 
-def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> None:
+def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> int:
     """
     Check every promise on every run, and tell which were broken, by name.
 
@@ -74,6 +74,10 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> No
             run with nothing failing in some other way, take it first with
             `next`.
         *promises (Callable[[Case], None]): The promises.
+
+    Returns:
+        int: How many runs there were, whichever of them each promise was
+            checked on, to compare with how many the test is to make.
 
     Raises:
         AssertionError: A promise was broken, or was checked on no run. It
@@ -97,7 +101,9 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> No
                 f"A promise is a function that takes a case, and not {promise!r}."
             )
     checked = [_Checked(promise) for promise in promises]
+    made = 0
     for case in runs:
+        made += 1
         for each in checked:
             try:
                 said = each.promise(case)
@@ -118,6 +124,7 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> No
             each.runs += 1
     if any(each.broken or not each.runs for each in checked):
         raise AssertionError(_report(checked))
+    return made
 
 
 def _told(case: Case[_R], error: AssertionError) -> list[str]:
