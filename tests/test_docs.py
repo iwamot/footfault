@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import runpy
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ pytest_plugins = ["pytester"]
 ROOT = Path(__file__).parent.parent
 README = (ROOT / "README.md").read_text()
 DOCS = {path.name: path.read_text() for path in (ROOT / "docs").glob("*.md")}
+GUIDE = (ROOT / "src" / "footfault" / "guide.md").read_text()
 
 
 def blocks(text: str, language: str) -> list[str]:
@@ -49,6 +51,34 @@ def test_the_examples_pass(number: int, pytester: pytest.Pytester):
     outcomes = passed.parseoutcomes()
     assert outcomes.pop("passed") > 0
     assert set(outcomes) <= {"subtests passed"}
+
+
+def test_running_the_package_prints_the_guide(capsys: pytest.CaptureFixture[str]):
+    runpy.run_module("footfault", run_name="__main__")
+
+    assert capsys.readouterr().out == GUIDE
+
+
+def test_the_test_in_the_guide_passes_and_fails_once_the_code_is_broken(
+    pytester: pytest.Pytester,
+):
+    (test,) = blocks(GUIDE, "python")
+    broken = test.replace("            tried.append(name)\n", "").replace(
+        '            store.put(name, b"...")\n',
+        '            store.put(name, b"...")\n            tried.append(name)\n',
+    )
+    assert broken != test
+
+    pytester.makepyfile(test_guide=test)
+    passed = pytester.runpytest_inprocess()
+    pytester.makepyfile(test_guide_broken=broken)
+    failed = pytester.runpytest_inprocess("test_guide_broken.py")
+
+    passed.assert_outcomes(passed=1)
+    failed.assert_outcomes(failed=1)
+    failed.stdout.fnmatch_lines(
+        ["*call #0 to Store.put('report', b'...') failing with * after answering"]
+    )
 
 
 def test_the_log_of_the_failing_run_follows_the_last_mark(pytester: pytest.Pytester):
@@ -150,6 +180,7 @@ def test_the_links_between_the_documents_lead_somewhere():
     home = "https://github.com/iwamot/footfault/blob/main/docs/"
     linked = re.findall(r"\]\(([^)]+)\)", README)
     links = [link.removeprefix(home) for link in linked if link.startswith(home)]
+    links += re.findall(rf"{re.escape(home)}(\S+)", GUIDE)
     links += [
         link if not link.startswith("#") else name + link
         for name, text in DOCS.items()

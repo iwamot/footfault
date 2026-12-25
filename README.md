@@ -146,6 +146,7 @@ A promise can depend on what failed: `if not case.failed("delete"):` skips the r
 
 | Read | When |
 |---|---|
+| `python -m footfault` | You want the steps of writing a test, from finding the promises to checking that the test can fail. It prints them, for the version installed |
 | [Examples](https://github.com/iwamot/footfault/blob/main/docs/examples.md) | You want a whole test to start from: an HTTP client, a script that runs programs (with unittest), an async bot |
 | [Writing tests that find bugs](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md) | You are choosing the failures and the promises, or reading what a failing test shows |
 | [Boundaries](https://github.com/iwamot/footfault/blob/main/docs/boundaries.md) | The calls are async, streams, or made from threads; a call is not replaced; or you got `RunsDiffer` or `NoBoundaryCalled` |
