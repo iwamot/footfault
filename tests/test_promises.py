@@ -236,6 +236,67 @@ def test_what_a_promise_raises_other_than_from_an_assert_gets_out():
     assert results == ["saved"]
 
 
+def test_what_ends_the_runs_early_tells_the_promises_broken_before_it():
+    store = Store()
+
+    def nothing_is_left_unless_saved(case: Case[str]) -> None:
+        assert case.result == "saved" or not store.objects
+
+    def kept(case: Case[str]) -> None:
+        assert case.result
+
+    def reads_the_second_of_what_is_there(case: Case[str]) -> None:
+        if store.objects:
+            store.objects[1]
+
+    with pytest.raises(IndexError) as told:
+        check(
+            runs_of(store),
+            nothing_is_left_unless_saved,
+            kept,
+            reads_the_second_of_what_is_there,
+        )
+
+    notes = told.value.__notes__
+    assert notes[:2] == [
+        "footfault: broken before this: nothing is left unless saved",
+        "footfault: broken: nothing is left unless saved, in 1 of 3 runs, the first:",
+    ]
+    assert notes[2] == "footfault:     call #1 to Store.put('b') failing with OSError()"
+    assert not any("kept" in note for note in notes)
+
+
+def test_what_cases_raises_tells_the_promises_broken_before_it():
+    store = Store()
+
+    def runs() -> Iterator[Case[str]]:
+        yield from runs_of(store)
+        raise LookupError("no more runs")
+
+    def never_kept(case: Case[str]) -> None:
+        raise AssertionError
+
+    with pytest.raises(LookupError) as told:
+        check(runs(), never_kept)
+
+    assert told.value.__notes__[:2] == [
+        "footfault: broken before this: never kept",
+        "footfault: broken: never kept, in 3 of 3 runs, the first:",
+    ]
+
+
+def test_what_ends_the_runs_early_with_no_promise_broken_is_left_as_it_is():
+    store = Store()
+
+    def misspelt(case: Case[str]) -> None:
+        raise AttributeError("reslt")
+
+    with pytest.raises(AttributeError) as told:
+        check(runs_of(store), misspelt)
+
+    assert not hasattr(told.value, "__notes__")
+
+
 def test_a_promise_that_returns_its_condition_is_refused():
     store = Store()
 

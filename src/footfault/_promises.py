@@ -87,7 +87,8 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> in
             returned something, as when it gives a condition in place of
             asserting it.
         BaseException: What a promise raises other than from an `assert`,
-            and what `cases` raises.
+            and what `cases` raises. It carries a note of the promises
+            broken in the runs before it.
     """
     __tracebackhide__ = True
     if not promises:
@@ -102,26 +103,38 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> in
             )
     checked = [_Checked(promise) for promise in promises]
     made = 0
-    for case in runs:
-        made += 1
-        for each in checked:
-            try:
-                said = each.promise(case)
-            except _LeftOut:
-                continue
-            except AssertionError as error:
-                each.broken += 1
-                if not each.first:
-                    each.first = _told(case, error)
-            else:
-                if said is not None:
-                    if inspect.iscoroutine(said):
-                        said.close()
-                    raise TypeError(
-                        f"The promise `{each.name}` returned {_brief(said)}. A"
-                        " promise asserts what must hold, and returns nothing."
-                    )
-            each.runs += 1
+    try:
+        for case in runs:
+            made += 1
+            for each in checked:
+                try:
+                    said = each.promise(case)
+                except _LeftOut:
+                    continue
+                except AssertionError as error:
+                    each.broken += 1
+                    if not each.first:
+                        each.first = _told(case, error)
+                else:
+                    if said is not None:
+                        if inspect.iscoroutine(said):
+                            said.close()
+                        raise TypeError(
+                            f"The promise `{each.name}` returned {_brief(said)}. A"
+                            " promise asserts what must hold, and returns nothing."
+                        )
+                each.runs += 1
+    except BaseException as error:
+        # What ends the runs early is often what a broken promise leads to in
+        # a later run, so the promise is the thing to tell.
+        broken = [each for each in checked if each.broken]
+        if broken:
+            names = ", ".join(each.name for each in broken)
+            error.add_note(f"footfault: broken before this: {names}")
+            for each in broken:
+                for line in _broken(each):
+                    error.add_note(f"footfault: {line}")
+        raise
     if any(each.broken or not each.runs for each in checked):
         raise AssertionError(_report(checked))
     return made
@@ -160,12 +173,22 @@ def _report(checked: list[_Checked]) -> str:
     names = ", ".join([*broken, *unchecked])
     lines = [f"{' and '.join(counts)}, of {len(checked)} promises: {names}"]
     for each in checked:
-        runs = "1 run" if each.runs == 1 else f"{each.runs} runs"
         if not each.runs:
             lines.append(f"not checked: {each.name}, which no run was left for")
         elif not each.broken:
-            lines.append(f"kept: {each.name}, in {runs}")
+            lines.append(f"kept: {each.name}, in {_runs(each)}")
         else:
-            lines.append(f"broken: {each.name}, in {each.broken} of {runs}, the first:")
-            lines += [f"    {line}" for line in each.first]
+            lines += _broken(each)
     return "\n".join(lines)
+
+
+def _runs(each: _Checked) -> str:
+    return "1 run" if each.runs == 1 else f"{each.runs} runs"
+
+
+def _broken(each: _Checked) -> list[str]:
+    """A broken promise, with what the first run that broke it tells."""
+    return [
+        f"broken: {each.name}, in {each.broken} of {_runs(each)}, the first:",
+        *(f"    {line}" for line in each.first),
+    ]

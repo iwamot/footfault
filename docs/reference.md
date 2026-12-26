@@ -53,7 +53,7 @@ After each run, every promise is called with its case, in the order given. A pro
 | `TypeError` | No promise is given, one is not a function, or one returned something, as `return a == b` does in place of `assert a == b`. |
 | what a promise raises | when that comes from anything but an `assert`. The runs end there. |
 
-It also raises what `cases` raises.
+It also raises what `cases` raises. That, and what a promise raises other than from an `assert`, carries a note of the promises broken in the runs before it.
 
 ## `only_when(holds)`
 
