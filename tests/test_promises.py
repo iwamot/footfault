@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import warnings
 from collections.abc import Iterator
@@ -11,6 +12,8 @@ import pytest
 from footfault import Boundary, Case, cases, check, only_when, raises, restores
 
 pytest_plugins = ["pytester"]
+
+log = logging.getLogger(__name__)
 
 
 class Store:
@@ -106,6 +109,91 @@ def test_a_broken_promise_is_told_by_name_with_the_first_run_that_broke_it():
         lines[7],
     )
     assert lines[8].startswith("    left behind")
+
+
+def logging_save(store: Store, lines: int = 1) -> str:
+    """Save, and log each failure."""
+    try:
+        store.put("a")
+        store.put("b")
+    except OSError:
+        for line in range(lines):
+            log.warning("could not save, with %d put (%d)", len(store.objects), line)
+        log.exception("gave up\nfor now")
+        return "failed"
+    return "saved"
+
+
+def logging_runs_of(store: Store, lines: int = 1) -> Iterator[Case[str]]:
+    return cases(
+        lambda: logging_save(store, lines),
+        [Boundary(store, "put", failures=[raises(lambda: OSError("disk full"))])],
+        before=restores(store),
+    )
+
+
+def test_a_broken_promise_is_told_with_what_its_first_run_logged():
+    store = Store()
+
+    def nothing_is_left_half_saved(case: Case[str]) -> None:
+        assert len(store.objects) != 1
+
+    with pytest.raises(AssertionError) as told:
+        check(logging_runs_of(store), nothing_is_left_half_saved)
+
+    # The run that failed the first put logged too, and is not the one told.
+    lines = str(told.value).splitlines()
+    at = lines.index("    the run logged:")
+    assert lines[at + 1 : at + 5] == [
+        "        WARNING test_promises: could not save, with 1 put (0)",
+        "        ERROR test_promises: gave up",
+        "        for now",
+        "        OSError: disk full",
+    ]
+    assert lines[at + 5].startswith("    broken at ")
+
+
+def test_a_run_that_logged_nothing_is_told_without_a_log():
+    store = Store()
+
+    def one_put_never_fails(case: Case[str]) -> None:
+        assert case.result == "saved"
+
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(store), one_put_never_fails)
+
+    assert "logged" not in str(told.value)
+
+
+def test_a_long_log_is_told_by_its_last_lines():
+    store = Store()
+
+    def nothing_is_left_half_saved(case: Case[str]) -> None:
+        assert len(store.objects) != 1
+
+    with pytest.raises(AssertionError) as told:
+        check(logging_runs_of(store, lines=30), nothing_is_left_half_saved)
+
+    lines = str(told.value).splitlines()
+    at = lines.index("    the run logged:")
+    assert lines[at + 1] == "        (13 lines before these)"
+    assert lines[at + 2].endswith("could not save, with 1 put (13)")
+    assert lines[at + 21] == "        OSError: disk full"
+    assert lines[at + 22].startswith("    broken at ")
+
+
+def test_check_leaves_the_logging_as_it_found_it():
+    store = Store()
+    before = list(logging.getLogger().handlers)
+
+    def raising(case: Case[str]) -> None:
+        raise KeyError("oops")
+
+    with pytest.raises(KeyError):
+        check(logging_runs_of(store), raising)
+    check(logging_runs_of(store), lambda case: None)
+
+    assert logging.getLogger().handlers == before
 
 
 def test_a_broken_promise_keeps_neither_the_others_nor_the_later_runs_from_going():

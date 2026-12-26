@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import inspect
+import logging
 import sys
 import traceback
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
@@ -36,6 +37,46 @@ def only_when(holds: object) -> None:
             "`only_when` is for a promise given to `check`. In a loop over the"
             " cases, leave a run out with `if`."
         )
+
+
+# How many lines of a run's log the report shows; the last ones, which are
+# the nearest to what the promise saw.
+_LOG_LINES = 20
+
+
+class _Logged(logging.Handler):
+    """Keeps what is logged while a run is made."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+    def lines(self) -> list[str]:
+        """What the run logged, a line each, with what was raised if logged."""
+        lines: list[str] = []
+        for record in self.records:
+            said = record.getMessage().splitlines() or [""]
+            lines.append(f"{record.levelname} {record.name}: {said[0]}")
+            lines += said[1:]
+            raised = record.exc_info[1] if record.exc_info else None
+            if raised is not None:
+                lines += traceback.format_exception_only(raised)[-1].splitlines()
+        return lines
+
+
+def _next_run(runs: Iterator[Case[_R]]) -> tuple[Case[_R] | None, list[str]]:
+    """Make the next run, and give it with what was logged meanwhile."""
+    logged = _Logged()
+    root = logging.getLogger()
+    root.addHandler(logged)
+    try:
+        case = next(runs, None)
+    finally:
+        root.removeHandler(logged)
+    return case, logged.lines()
 
 
 @dataclass
@@ -83,7 +124,7 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> in
     Raises:
         AssertionError: A promise was broken, or was checked on no run. It
             names each promise and, for a broken one, tells what happened in
-            the first run that broke it. A promise is broken by an `assert`
+            the first run that broke it, with what that run logged. A promise is broken by an `assert`
             that fails, by `pytest.fail`, and by a `pytest.raises` in which
             nothing was raised.
         TypeError: No promise is given, one is not a function, or one
@@ -107,7 +148,11 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> in
     checked = [_Checked(promise) for promise in promises]
     made = 0
     try:
-        for case in runs:
+        each_run = iter(runs)
+        while True:
+            case, logged = _next_run(each_run)
+            if case is None:
+                break
             made += 1
             for each in checked:
                 try:
@@ -117,7 +162,7 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> in
                 except _breaking() as error:
                     each.broken += 1
                     if not each.first:
-                        each.first = _told(case, error)
+                        each.first = _told(case, error, logged)
                 else:
                     if said is not None:
                         if inspect.iscoroutine(said):
@@ -153,7 +198,7 @@ def _breaking() -> tuple[type[BaseException], ...]:
     return (AssertionError, pytest.fail.Exception)
 
 
-def _told(case: Case[_R], error: BaseException) -> list[str]:
+def _told(case: Case[_R], error: BaseException, logged: list[str]) -> list[str]:
     """What happened in a run that broke a promise, and where it broke."""
     here = _here()
     lines = [
@@ -161,6 +206,12 @@ def _told(case: Case[_R], error: BaseException) -> list[str]:
         *_story(case, here),
         f"the target returned {_brief(case.result, _RESULT)}",
     ]
+    if logged:
+        left_out = len(logged) - _LOG_LINES
+        lines.append("the run logged:")
+        if left_out > 0:
+            lines.append(f"    ({left_out} lines before these)")
+        lines += [f"    {line}" for line in logged[-_LOG_LINES:]]
     # Past the frame of `check` itself, and without the frames that ask to be
     # left out, as those of `pytest.fail` do. A promise that is no Python
     # function leaves none.
