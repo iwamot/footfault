@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TypeVar
 
-from footfault._cases import _RESULT, Case, _brief, _here, _story
+from footfault._cases import _RESULT, Case, _brief, _here, _story, count_promise
 
 _R = TypeVar("_R")
 
@@ -185,6 +185,8 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> in
         raise
     if any(each.broken or not each.runs for each in checked):
         raise AssertionError(_report(checked))
+    for each in checked:
+        count_promise(each.name, each.runs)
     return made
 
 

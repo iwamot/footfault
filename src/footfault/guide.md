@@ -94,7 +94,7 @@ Once the test passes, give `cases` `second_failures=True`. It also fails the cal
 
 A test that passes may have reached nothing. Do all three:
 
-- Run `pytest -v`. It ends with how many runs each test made and what they failed. A boundary with `x0` was never failed.
+- Run `pytest -v`. It ends with how many runs each test made and what they failed. A boundary with `x0` was never failed. With `-vv`, each promise follows with the runs it was checked on: one meant for most runs that is checked on few leaves too many out.
 - Run `print(next(cases(target, boundaries)).explain())`. It lists the calls that get failed, and the files, programs, and connections the code used that no boundary names. Add those whose failure matters to a promise.
 - Break the code on purpose, one place at a time: take out a clean-up, catch the wrong exception, report success after the last retry. If the test still passes, it needs another promise, another failure, or `second_failures=True`. Put the code back.
 

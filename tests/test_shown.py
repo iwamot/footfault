@@ -315,6 +315,58 @@ def test_failing():
     assert tried(pytester) == []
 
 
+def test_the_promises_a_passing_test_checked_are_listed_when_pytest_is_more_verbose(
+    pytester: pytest.Pytester,
+):
+    pytester.makepyfile(
+        test_it=SETTING
+        + """
+from footfault import check, only_when
+
+
+def a_failed_publish_says_so(case):
+    assert case.result is False
+
+
+def a_second_put_that_timed_out_says_so(case):
+    only_when(case.failed_at == 1 and "TimeoutError" in str(case.failure))
+    assert case.result is False
+
+
+def every_publish_ends(case):
+    assert case.result in (True, False)
+
+
+def test_checked():
+    each = runs()
+    next(each)
+    check(each, a_failed_publish_says_so, a_second_put_that_timed_out_says_so)
+    check(runs(), every_publish_ends)
+
+
+def test_looped():
+    for case in runs():
+        pass
+"""
+    )
+
+    def listed(*options: str) -> list[str]:
+        shown = pytester.runpytest_inprocess(*options).stdout.lines
+        start = next(i for i, line in enumerate(shown) if "= footfault =" in line)
+        return [line for line in shown[start + 1 :] if line and "passed in" not in line]
+
+    checked = "test_it.py::test_checked: 10 runs, failing SimpleNamespace.put x8"
+    looped = "test_it.py::test_looped: 5 runs, failing SimpleNamespace.put x4"
+    assert listed("-vv") == [
+        checked,
+        "    checked on 4 runs: a failed publish says so",
+        "    checked on 1 run: a second put that timed out says so",
+        "    checked on 5 runs: every publish ends",
+        looped,
+    ]
+    assert listed("-v") == [checked, looped]
+
+
 @pytest.mark.parametrize("waiting", ["signal.pause()", "asyncio.run(forever())"])
 def test_a_run_that_hangs_is_named_when_it_is_interrupted(
     waiting: str, pytester: pytest.Pytester
