@@ -32,6 +32,7 @@ List what the library really raises and what the service really answers with: `r
 
 - `answered=True` for a call that changes something: the work is done, and only the answer is lost. This is where things happen twice or are left behind.
 - `lasting=True` for a call the code retries: every later call to the boundary fails too.
+- `when=` for a failure that cannot happen as things stand, such as a bank declining a charge it has already taken: `raises(Declined, when=lambda guest, amount, key: key not in bank.charges)`. It is called with the arguments of each call, as the call is made, so it can look at the fake.
 
 ## 4. Write one test for each promise
 
@@ -85,7 +86,7 @@ def test_both_are_stored_or_neither():
 - An exception the target lets out ends the test. Where raising is right, catch it in the target and return it.
 - `if not case.failed("delete"):` leaves out the runs in which a call to `delete` failed. Leave out only the runs in which the promise cannot hold.
 - `len(case.calls_to("put"))` counts the calls to `put`, failed or not.
-- To check several promises on the same runs, write each as a function that takes `case` and asserts, name it after the promise, and give them all to `check(runs, both_are_stored_or_neither, nothing_is_stored_twice)`. A failing test names those that broke. In such a function, `only_when(case.result)` leaves a run out where `if` would.
+- To check several promises on the same runs, write each as a function that takes `case` and asserts, name it after the promise, and give them all to `check(runs, both_are_stored_or_neither, nothing_is_stored_twice)`. A failing test names those that broke. In such a function, `only_when(case.result)` leaves a run out where `if` would. A promise that some parameters of the test cannot reach is given to `check` for the others only.
 
 Once the test passes, give `cases` `second_failures=True`. It also fails the calls the code makes only after a failure: retries, clean-ups, and error reports.
 
