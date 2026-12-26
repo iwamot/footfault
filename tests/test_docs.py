@@ -75,7 +75,7 @@ def test_the_examples_pass(number: int, pytester: pytest.Pytester):
 
     outcomes = passed.parseoutcomes()
     assert outcomes.pop("passed") > 0
-    assert set(outcomes) <= {"subtests passed"}
+    assert not outcomes
 
 
 def test_running_the_package_prints_the_guide(
