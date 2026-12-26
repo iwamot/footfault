@@ -75,6 +75,14 @@ Then go through these:
   )
   ```
 
+- **A failure that cannot happen as things stand**, such as a bank declining a charge it has already taken, takes `when` too. It is called as the call is made, so it can look at the fake:
+
+  ```python
+  raises(Declined, when=lambda guest, amount, key: key not in bank.charges)
+  ```
+
+  Without it, the retry of a charge that went through is declined in some run, and a promise breaks on what no bank does.
+
 - **Two failures of the same exception** are told apart in the output by their messages, so give them different ones.
 
 ### Write a failure of your own
@@ -308,6 +316,58 @@ E       assert not ['shop.dump']
 - **To compare with the run in which nothing fails**, take it first: `runs = cases(...)`, `whole = next(runs).result`, then `check(runs, ...)`.
 - **To be sure how many runs were made**, compare what `check` returns, the number of runs it was given: `assert check(runs, ...) == 2 * len(FAILURES)`.
 - **What a promise raises other than from an `assert`** ends the test at once, as a mistake in the test does. So does what `cases` raises. Either is shown with the promises broken in the runs before it, as these are often what led to it.
+- **A helper of your own named `check`** hides this one in the test file. Give it another name.
+
+**A promise that some parameters of the test cannot reach** is given to `check` for the others only. With `only_when` alone it would be reported as `not checked` where there is no file to download:
+
+```python
+@pytest.mark.parametrize("files", [[], ["notes.txt"]])
+def test_the_reply_when_a_call_fails(files):
+    ...
+    promises = [the_thread_is_left_with_one_reply]
+    if files:
+        promises.append(a_download_that_fails_for_good_fails_the_reply)
+    check(runs, *promises)
+```
+
+Given this way, it is still reported if it stops being reached where there is a file.
+
+**Promises that depend on how the run ended** share one function that names the ending. Each promise is then about one ending, where a loop would have a chain of `if`, `elif`, and `continue`:
+
+```python
+def ending(case):
+    if case.result != 0:
+        return "failed"
+    if not is_backed_up():
+        return "claimed"
+    return "backed up"
+
+
+def a_failed_backup_leaves_no_dump(case):
+    only_when(ending(case) == "failed")
+    assert not dumps()
+
+
+def no_backup_is_claimed_that_is_not_there(case):
+    assert ending(case) != "claimed"
+```
+
+**Promises that several tests share** come from a function that returns them, given what they look at:
+
+```python
+def nothing_is_left_open(slack):
+    def no_message_is_left_streaming(case):
+        assert not slack.open
+
+    def the_reaction_comes_off(case):
+        only_when(not case.failed("reactions_remove"))
+        assert not slack.reacted
+
+    return no_message_is_left_streaming, the_reaction_comes_off
+
+
+check(runs, *nothing_is_left_open(slack), the_reply_is_whole)
+```
 
 ## Check that the test can fail
 
