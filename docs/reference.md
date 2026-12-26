@@ -167,6 +167,6 @@ A call whose answer raised, under a failure with `answered=True`, still has that
 
 footfault comes with a plugin that needs no setup. When a test fails while it looks at a case, in the loop or after leaving it, the text of `case.explain()` is added to the error. If the assertion's message is the case, as in `assert ok, case`, the first line is not repeated.
 
-With `-v`, pytest ends with a line for each passing test that looked at cases: how many runs there were, how many of them failed a call to each boundary, and the first calls that are not among the boundaries.
+With `-v`, pytest ends with a line for each passing test that looked at cases: how many runs there were, how many of them failed a call to each boundary, and the first calls that are not among the boundaries. With `-vv`, each promise the test gave to `check` follows, with how many runs it was checked on.
 
 A case taken out of a list is not known to be looked at. Give it as the message: `assert not broken, broken[0].explain()`.

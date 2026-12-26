@@ -727,11 +727,14 @@ class _Tally:
         self.failed: Counter[str] = Counter()
         # What the runs called that is no boundary, each once.
         self.beyond: dict[str, None] = {}
+        # Each promise `check` was given, with the runs it was checked on.
+        self.promises: list[tuple[str, int]] = []
 
     def clear(self) -> None:
         self.runs = 0
         self.failed.clear()
         self.beyond.clear()
+        self.promises.clear()
 
     def count(self, case: Case[object]) -> None:
         if case.failed_at is None:
@@ -982,6 +985,20 @@ def tally() -> str | None:
     return f"{runs}, failing {said or 'nothing'}" + (
         f"; not among the boundaries: {', '.join(beyond)}" if beyond else ""
     )
+
+
+def count_promise(name: str, runs: int) -> None:
+    """Keep how many runs a promise was checked on, for `promises` to tell."""
+    _TALLY.promises.append((name, runs))
+
+
+def promises() -> list[str]:
+    """Each promise the test checked since then, with how many runs it was
+    checked on: one that leaves most runs out may leave out too many."""
+    return [
+        f"checked on {'1 run' if runs == 1 else f'{runs} runs'}: {name}"
+        for name, runs in _TALLY.promises
+    ]
 
 
 def _why_missed(

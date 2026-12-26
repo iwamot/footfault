@@ -395,12 +395,20 @@ check(runs, *nothing_is_left_open(slack), the_reply_is_whole)
 
 ## Check that the test can fail
 
-A passing test does not show whether a path was reached. Four checks do:
+A passing test does not show whether a path was reached. Five checks do:
 
 - **Run pytest with `-v`.** It ends with what each passing test tried. A boundary with `x0` was never failed:
 
   ```text
   test_backup.py::test_the_exit_code_is_true: 13 runs, failing subprocess.run x9, os.replace x3, Path.unlink x0
+  ```
+
+- **Run pytest with `-vv`.** Each promise given to `check` follows, with the runs it was checked on. One about a single failure is checked on few. One meant for most runs that is checked on few leaves too many out with `only_when`:
+
+  ```text
+  test_backup.py::test_a_failed_backup_leaves_no_file: 13 runs, failing subprocess.run x9, os.replace x3
+      checked on 12 runs: a backup that failed says so
+      checked on 1 run: a failed backup leaves no file
   ```
 
 - **Look at what gets failed.** `print(next(cases(target, boundaries)).explain())` lists the calls that are failed, and the boundaries that were not called. One that is called only after a failure, such as a clean-up, needs `second_failures=True`.
