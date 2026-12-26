@@ -179,14 +179,15 @@ def test_a_case_explains_what_led_to_its_failure_and_what_followed():
     made = "call #0 was made at tests/test_explained.py:N in post"
     assert once.splitlines() == [
         "call #0 to SimpleNamespace.post('0') failing with Refused()",
-        f"{made}, from tests/test_explained.py:N in target",
+        made,
+        "    from tests/test_explained.py:N in target",
         (
             "after that: SimpleNamespace.post('1'), SimpleNamespace.post('2'),"
             " SimpleNamespace.read() step 0, SimpleNamespace.read() step 1"
         ),
         "the target returned 2",
     ]
-    assert lasting.splitlines()[2:] == [
+    assert lasting.splitlines()[3:] == [
         (
             "after that: SimpleNamespace.post('1') (failed),"
             " SimpleNamespace.post('2') (failed),"

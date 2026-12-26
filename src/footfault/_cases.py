@@ -400,7 +400,7 @@ class Case(Generic[_R]):
         if self.failed_at is None:
             here = _here()
             for at, call in enumerate(self.calls):
-                place = _place(call._lines, here, most=1)
+                place = _place(call._lines, here)
                 lines.append(
                     f"call #{at} to {call}"
                     + ("" if place is None else f" at {place}")
@@ -796,9 +796,9 @@ def _story(case: Case[_R], here: Path | None) -> Iterator[str]:
         if at is not None and at < len(case.calls)
     ]
     for at, until in itertools.pairwise([*failed, len(case.calls)]):
-        place = _place(case._led_to.get(at, []), here)
-        if place is not None:
-            yield f"call #{at} was made at {place}"
+        # A line each, the nearest first: together they outrun a terminal.
+        for nth, place in enumerate(_places(case._led_to.get(at, []), here)):
+            yield f"    from {place}" if nth else f"call #{at} was made at {place}"
         later = [
             f"{call} (failed)" if call.failure is not None else str(call)
             for call in case.calls[at + 1 : until]
@@ -870,7 +870,12 @@ def _shown_arguments(call: Call) -> str:
     return ", ".join(shown)
 
 
-def _place(lines: Sequence[_Line], here: Path | None, most: int = 3) -> str | None:
+def _place(lines: Sequence[_Line], here: Path | None) -> str | None:
+    """The nearest line of those that `_places` gives."""
+    return next(iter(_places(lines, here, most=1)), None)
+
+
+def _places(lines: Sequence[_Line], here: Path | None, most: int = 3) -> list[str]:
     """Where a call was made: the nearest lines of the code under test or its
     tests, or, where only a library's led to the call, as in a task it started,
     the nearest of those."""
@@ -885,8 +890,8 @@ def _place(lines: Sequence[_Line], here: Path | None, most: int = 3) -> str | No
                 if len(found) == most:
                     break
         if found:
-            return ", from ".join(found)
-    return None
+            return found
+    return []
 
 
 # Where the system keeps what programs read, such as time zones and certificates.

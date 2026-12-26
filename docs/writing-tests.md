@@ -217,7 +217,9 @@ E   AssertionError: 1 broken, of 2 promises: a failed backup leaves no dump
 E   kept: the exit code is true, in 13 runs
 E   broken: a failed backup leaves no dump, in 2 of 9 runs, the first:
 E       call #2 to subprocess.run(['rsync', 'shop.dump', 'backup:']) failing with exit 23
-E       call #2 was made at backup.py:42 in run, from backup.py:88 in upload, from backup.py:120 in main
+E       call #2 was made at backup.py:42 in run
+E           from backup.py:88 in upload
+E           from backup.py:120 in main
 E       after that: no more calls
 E       the target returned 1
 E       the run logged:
@@ -332,7 +334,9 @@ A promise that breaks under `check` is told with [the first run that broke it](#
 
 ```text
 E   footfault: call #2 to subprocess.run(['rsync', 'shop.dump', 'backup:']) failing with exit 23
-E   footfault: call #2 was made at backup.py:42 in run, from backup.py:88 in upload, from backup.py:120 in main
+E   footfault: call #2 was made at backup.py:42 in run
+E   footfault:     from backup.py:88 in upload
+E   footfault:     from backup.py:120 in main
 E   footfault: after that: subprocess.run(['rm', 'shop.dump'])
 E   footfault: the target returned 0
 ```
