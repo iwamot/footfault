@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import sys
 import traceback
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -82,12 +83,14 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> in
     Raises:
         AssertionError: A promise was broken, or was checked on no run. It
             names each promise and, for a broken one, tells what happened in
-            the first run that broke it.
+            the first run that broke it. A promise is broken by an `assert`
+            that fails, by `pytest.fail`, and by a `pytest.raises` in which
+            nothing was raised.
         TypeError: No promise is given, one is not a function, or one
             returned something, as when it gives a condition in place of
             asserting it.
-        BaseException: What a promise raises other than from an `assert`,
-            and what `cases` raises. It carries a note of the promises
+        BaseException: What a promise raises other than to say that it is
+            broken, and what `cases` raises. It carries a note of the promises
             broken in the runs before it.
     """
     __tracebackhide__ = True
@@ -111,7 +114,7 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> in
                     said = each.promise(case)
                 except _LeftOut:
                     continue
-                except AssertionError as error:
+                except _breaking() as error:
                     each.broken += 1
                     if not each.first:
                         each.first = _told(case, error)
@@ -140,7 +143,17 @@ def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> in
     return made
 
 
-def _told(case: Case[_R], error: AssertionError) -> list[str]:
+def _breaking() -> tuple[type[BaseException], ...]:
+    """What a promise raises to say that it is broken."""
+    if "pytest" not in sys.modules:
+        return (AssertionError,)
+    import pytest
+
+    # `pytest.fail`, and a `pytest.raises` in which nothing was raised.
+    return (AssertionError, pytest.fail.Exception)
+
+
+def _told(case: Case[_R], error: BaseException) -> list[str]:
     """What happened in a run that broke a promise, and where it broke."""
     here = _here()
     lines = [
@@ -148,10 +161,15 @@ def _told(case: Case[_R], error: AssertionError) -> list[str]:
         *_story(case, here),
         f"the target returned {_brief(case.result, _RESULT)}",
     ]
-    # Past the frame of `check` itself. A promise that is no Python function
-    # leaves none.
+    # Past the frame of `check` itself, and without the frames that ask to be
+    # left out, as those of `pytest.fail` do. A promise that is no Python
+    # function leaves none.
     raised = error.__traceback__
-    made = traceback.extract_tb(raised and raised.tb_next)
+    made = traceback.StackSummary.extract(
+        (frame, line)
+        for frame, line in traceback.walk_tb(raised and raised.tb_next)
+        if not frame.f_locals.get("__tracebackhide__")
+    )
     if made:
         frame = made[-1]
         path = Path(frame.filename)
