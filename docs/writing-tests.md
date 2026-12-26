@@ -261,6 +261,24 @@ def reset():
 
 Given as `before=reset`, it leaves the failing run's log after the last mark, since a failed `assert` ends the test. Under `check` the runs go on, so the last mark is the last run's.
 
+## Find the failures no test reaches
+
+An `except` that no test enters is a failure the code prepared for and nobody tried. After the tests ran under coverage, list them:
+
+```text
+$ pytest --cov
+$ python -m footfault unentered
+app/reply.py:212 except TimeoutError, in send_reply
+app/store.py:40 except OSError, in Store.save
+2 of 31 places that catch a failure were entered by no test.
+```
+
+Each line is a place to aim a test at: which outside call raises that, and what the code promises when it does. An `except` counts as entered when any line of what it does ran, in any test.
+
+- **It reads the coverage data of the last run**, `.coverage` in the directory it is run in, or the file given: `python -m footfault unentered path/to/.coverage`. It needs `coverage` installed, as `pytest-cov` brings.
+- **A handler that is entered is not thereby checked.** What the code promises there is still for a test to assert.
+- **A failure the code does not catch is not listed.** `cases` is what finds those.
+
 ## See every run that breaks a promise
 
 An assertion that fails ends the test at the first run that breaks it. With subtests the others run too, and which ones break often tells the cause. `subTest` above does this for unittest; pytest has `subtests` from version 9:
