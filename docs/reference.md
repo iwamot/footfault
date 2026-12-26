@@ -49,7 +49,7 @@ After each run, every promise is called with its case, in the order given. A pro
 
 | | |
 |---|---|
-| `AssertionError` | A promise broke, or was checked on no run. It lists every promise: `kept`, `broken`, or `not checked`, with the number of runs. For a broken one it adds the text of `case.explain()` for the first run that broke it, the line of the `assert`, and its message. A promise is named by its function, with spaces for the underscores. |
+| `AssertionError` | A promise broke, or was checked on no run. It lists every promise: `kept`, `broken`, or `not checked`, with the number of runs. For a broken one it adds the text of `case.explain()` for the first run that broke it, what that run logged, the line of the `assert`, and its message. A promise is named by its function, with spaces for the underscores. |
 | `TypeError` | No promise is given, one is not a function, or one returned something, as `return a == b` does in place of `assert a == b`. |
 | what a promise raises | when that comes from anything but an `assert`, `pytest.fail`, or a `pytest.raises` in which nothing was raised, each of which breaks the promise. The runs end there. |
 

@@ -251,7 +251,7 @@ class TestBackup(unittest.TestCase):
 
 What the code logs is captured from every run of the test, so pytest can show far more log than the failing run wrote. `pytest --show-capture=no` leaves it out, and keeps the lines above.
 
-To read the log of the failing run, mark where each run starts:
+`check` shows the log of the run it tells, so this is for a loop over the cases. To read the log of the failing run there, mark where each run starts:
 
 ```python
 def reset():
@@ -259,7 +259,7 @@ def reset():
     logging.warning("---- next run")
 ```
 
-Given as `before=reset`, it leaves the failing run's log after the last mark, since a failed `assert` ends the test.
+Given as `before=reset`, it leaves the failing run's log after the last mark, since a failed `assert` ends the test. Under `check` the runs go on, so the last mark is the last run's.
 
 ## See every run that breaks a promise
 
@@ -307,10 +307,15 @@ E       call #2 to subprocess.run(['rsync', 'shop.dump', 'backup:']) failing wit
 E       call #2 was made at backup.py:42 in run, from backup.py:88 in upload, from backup.py:120 in main
 E       after that: no more calls
 E       the target returned 1
+E       the run logged:
+E           WARNING backup: rsync failed, removing the dump
+E           ERROR backup: could not remove shop.dump
+E           PermissionError: [Errno 13] Permission denied: 'shop.dump'
 E       broken at test_backup.py:31: assert not dumps()
 E       assert not ['shop.dump']
 ```
 
+- **What that run logged is shown with it**, its last 20 lines, and for a logged exception its last line. The log pytest captures is of every run.
 - **`only_when` leaves out the runs a promise says nothing about**, as `if` does in a loop. [Leave out no others.](#shapes-of-promises)
 - **A promise left with no run is reported**, as `not checked`. It passed without looking at anything: the failure it is about is not among those listed, or needs `second_failures`.
 - **To compare with the run in which nothing fails**, take it first: `runs = cases(...)`, `whole = next(runs).result`, then `check(runs, ...)`.
