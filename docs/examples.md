@@ -1,6 +1,6 @@
 # Examples
 
-Each is a whole file: save it, and run it with pytest.
+Each is a whole file: save it, and run it with pytest. In each, a promise is a function named after what it promises, and `check` calls them all after every run.
 
 - [An HTTP client that retries](#an-http-client-that-retries)
 - [A script that runs programs and writes files](#a-script-that-runs-programs-and-writes-files) (with unittest)
@@ -17,7 +17,7 @@ import json
 
 import httpx
 
-from footfault import Boundary, cases, raises, returns
+from footfault import Boundary, cases, check, only_when, raises, returns
 
 
 class OrderFailed(Exception):
@@ -84,25 +84,43 @@ def outages(**how):
 
 def test_an_order_gets_through_an_outage_that_passes():
     create = Boundary(shop, "create", failures=outages())
-    for case in cases(order, [create], before=shop.orders.clear):
+
+    def the_caller_gets_the_order(case):
         assert case.result == "k1"
+
+    def the_shop_holds_the_order_once(case):
         assert shop.orders == {"k1": "tea"}
+
+    check(
+        cases(order, [create], before=shop.orders.clear),
+        the_caller_gets_the_order,
+        the_shop_holds_the_order_once,
+    )
 
 
 def test_an_order_that_fails_says_whether_it_may_have_been_placed():
     refused = returns("400", lambda: httpx.Response(400))
     create = Boundary(shop, "create", failures=[*outages(lasting=True), refused])
-    for case in cases(order, [create], before=shop.orders.clear):
-        if case.failure is None:
-            continue
+
+    def an_outage_that_stays_fails_the_order(case):
+        only_when(case.failure is not None)
         assert isinstance(case.result, OrderFailed)
-        if shop.orders:
-            assert isinstance(case.result, OrderUncertain)
+
+    def an_order_the_shop_holds_is_said_to_be_uncertain(case):
+        only_when(case.failure is not None)
+        only_when(shop.orders)
+        assert isinstance(case.result, OrderUncertain)
+
+    check(
+        cases(order, [create], before=shop.orders.clear),
+        an_outage_that_stays_fails_the_order,
+        an_order_the_shop_holds_is_said_to_be_uncertain,
+    )
 ```
 
 ## A script that runs programs and writes files
 
-`subprocess.run` is answered by a function that stands for every program, and `when` says which program a failure is of. The files are real, in a temporary directory.
+`subprocess.run` is answered by a function that stands for every program, and `when` says which program a failure is of. The files are real, in a temporary directory. `check` needs no pytest: a broken promise is an `AssertionError`, which unittest reports as a failure.
 
 ```python
 import json
@@ -112,7 +130,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from footfault import Boundary, Failure, cases, raises, returns
+from footfault import Boundary, Failure, cases, check, raises, returns
 
 
 def back_up(folder):
@@ -179,7 +197,7 @@ REPLACE = Boundary(os, "replace", failures=[raises(PermissionError)])
 
 
 class TestBackUp(unittest.TestCase):
-    def test_the_exit_code_and_the_note_are_true(self):
+    def test_the_exit_code_and_the_note_are_true_and_no_dump_is_left(self):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name)
             latest = folder / "latest.json"
@@ -191,13 +209,25 @@ class TestBackUp(unittest.TestCase):
             def target():
                 return back_up(folder)
 
-            for case in cases(target, [RUN, WRITE, REPLACE], before=reset):
-                with self.subTest(str(case)):
-                    noted = json.loads(latest.read_text())["dump"]
-                    done = noted == "shop.dump" and uploaded == ["shop.dump"]
-                    self.assertEqual(case.result == 0, done, case.explain())
-                    self.assertIn(noted, ["older", *uploaded], case.explain())
-                    self.assertFalse((folder / "shop.dump").exists(), case.explain())
+            def noted():
+                return json.loads(latest.read_text())["dump"]
+
+            def exit_code_0_means_uploaded_and_noted_and_no_other_does(case):
+                done = noted() == "shop.dump" and uploaded == ["shop.dump"]
+                assert (case.result == 0) == done
+
+            def the_note_names_a_backup_that_was_uploaded(case):
+                assert noted() in ["older", *uploaded]
+
+            def no_dump_is_left_in_the_folder(case):
+                assert not (folder / "shop.dump").exists()
+
+            check(
+                cases(target, [RUN, WRITE, REPLACE], before=reset),
+                exit_code_0_means_uploaded_and_noted_and_no_other_does,
+                the_note_names_a_backup_that_was_uploaded,
+                no_dump_is_left_in_the_folder,
+            )
 
 
 if __name__ == "__main__":
@@ -212,7 +242,7 @@ The model's answer is a stream, which fails at each item. What is still open is 
 import asyncio
 from contextlib import aclosing
 
-from footfault import Boundary, cases, raises, restores
+from footfault import Boundary, cases, check, raises, restores
 
 
 async def reply(model, chat, question):
@@ -256,7 +286,7 @@ class Chat:
         self.messages[message] = text
 
 
-def test_the_user_sees_the_whole_answer_or_that_it_broke_off():
+def test_a_reply_ends_whole_or_marked_and_leaves_no_stream_open():
     model, chat = Model(), Chat()
     boundaries = [
         Boundary(model, "answer", failures=[raises(ConnectionError)]),
@@ -270,9 +300,17 @@ def test_the_user_sees_the_whole_answer_or_that_it_broke_off():
             await reply(model, chat, "What is it?")
         return model.open
 
-    before = restores(model, chat)
-    for case in cases(target, boundaries, before=before, second_failures=True):
+    def the_user_sees_the_whole_answer_or_that_it_broke_off(case):
         whole = chat.messages == ["It is tea."]
         assert whole or chat.messages[-1].endswith("[broken off]")
+
+    def the_stream_of_the_answer_is_closed(case):
         assert case.result == 0
+
+    before = restores(model, chat)
+    check(
+        cases(target, boundaries, before=before, second_failures=True),
+        the_user_sees_the_whole_answer_or_that_it_broke_off,
+        the_stream_of_the_answer_is_closed,
+    )
 ```

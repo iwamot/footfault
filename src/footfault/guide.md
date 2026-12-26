@@ -34,10 +34,10 @@ List what the library really raises and what the service really answers with: `r
 - `lasting=True` for a call the code retries: every later call to the boundary fails too.
 - `when=` for a failure that cannot happen as things stand, such as a bank declining a charge it has already taken: `raises(Declined, when=lambda guest, amount, key: key not in bank.charges)`. It is called with the arguments of each call, as the call is made, so it can look at the fake.
 
-## 4. Write one test for each promise
+## 4. Write each promise as a function, and check them all
 
 ```python
-from footfault import Boundary, cases, raises, restores
+from footfault import Boundary, cases, check, only_when, raises, restores
 
 
 class Store:
@@ -73,20 +73,32 @@ FAILURES = [
 ]
 
 
-def test_both_are_stored_or_neither():
+def test_a_report_is_stored_whole_or_not_at_all():
     store = Store()
     boundaries = [Boundary(store, "put", failures=FAILURES)]
-    runs = cases(lambda: save_report(store), boundaries, before=restores(store))
-    for case in runs:
-        stored = sorted(store.objects)
-        assert stored == (["index", "report"] if case.result else []), case
+
+    def true_means_both_are_stored(case):
+        only_when(case.result)
+        assert sorted(store.objects) == ["index", "report"]
+
+    def false_means_neither_is_stored(case):
+        only_when(not case.result)
+        assert store.objects == {}
+
+    check(
+        cases(lambda: save_report(store), boundaries, before=restores(store)),
+        true_means_both_are_stored,
+        false_means_neither_is_stored,
+    )
 ```
 
+- A promise is a function that takes `case` and asserts, named after what it promises. `check` calls each after every run. A failing test names the promises that broke, and tells the first run that broke each.
 - Assert on `case.result`, which is what the target returned, and on what the run left behind.
+- `only_when(case.result)` leaves out the runs a promise says nothing about. Leave out only those: a promise left with no run is reported as not checked. One that some parameters of the test cannot reach is given to `check` for the others only.
 - An exception the target lets out ends the test. Where raising is right, catch it in the target and return it.
-- `if not case.failed("delete"):` leaves out the runs in which a call to `delete` failed. Leave out only the runs in which the promise cannot hold.
-- `len(case.calls_to("put"))` counts the calls to `put`, failed or not.
-- To check several promises on the same runs, write each as a function that takes `case` and asserts, name it after the promise, and give them all to `check(runs, both_are_stored_or_neither, nothing_is_stored_twice)`. A failing test names those that broke. In such a function, `only_when(case.result)` leaves a run out where `if` would. A promise that some parameters of the test cannot reach is given to `check` for the others only.
+- `case.failed("delete")` is the calls to `delete` that failed, and `len(case.calls_to("put"))` counts the calls to `put`, failed or not.
+- `check` returns how many runs there were, to compare with how many the test is to make.
+- For a single promise, a loop does as well: `for case in cases(...): assert ..., case`.
 
 Once the test passes, give `cases` `second_failures=True`. It also fails the calls the code makes only after a failure: retries, clean-ups, and error reports.
 
