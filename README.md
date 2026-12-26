@@ -166,7 +166,7 @@ def test_publish_keeps_its_promises():
     )
 ```
 
-`check` calls every promise after every run, and a test that fails [names the promises that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-several-promises-on-the-same-runs). `only_when` leaves out the runs a promise says nothing about.
+`check` calls every promise after every run, and a test that fails [names the promises that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-the-promises). `only_when` leaves out the runs a promise says nothing about.
 
 **Retries, clean-ups, and error messages** are called only after a failure. To fail them too, give `second_failures=True`.
 

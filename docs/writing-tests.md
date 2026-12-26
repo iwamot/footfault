@@ -7,12 +7,12 @@ The [examples](examples.md) show whole tests.
 - [Answer the calls](#answer-the-calls)
 - [Choose the failures](#choose-the-failures)
 - [Choose the promise](#choose-the-promise)
+- [Check the promises](#check-the-promises)
 - [Test async code](#test-async-code)
 - [Test code that can hang](#test-code-that-can-hang)
 - [Fail what the code does about a failure](#fail-what-the-code-does-about-a-failure)
 - [Read a failing test](#read-a-failing-test)
 - [See every run that breaks a promise](#see-every-run-that-breaks-a-promise)
-- [Check several promises on the same runs](#check-several-promises-on-the-same-runs)
 - [Check that the test can fail](#check-that-the-test-can-fail)
 
 ## Answer the calls
@@ -170,131 +170,26 @@ Some habits help:
   ```python
   runs = cases(target, boundaries, before=reset)
   whole = next(runs).result
-  for case in runs:
+
+  def a_result_is_whole_or_says_what_failed(case):
       assert case.result == whole or case.result.error
+
+  check(runs, a_result_is_whole_or_says_what_failed)
   ```
 
 - **Check both directions.** "Everything marked as uploaded is there" misses an upload that was never marked. Add "everything there is marked".
 - **Say how each kind of failure must end.** "The reply is whole, or it ends with a note" is kept by code that retries what it should not. Use a test for each, such as one with failures that pass and one with failures that stay, or keep the failures in names and look at `case.failure is TIMED_OUT`. The [HTTP example](examples.md#an-http-client-that-retries) has two tests.
-- **Test one promise at a time.** In a test of several, the first to break hides the others. To make the runs once for all of them, [give each a name and check them together](#check-several-promises-on-the-same-runs).
+- **Say one promise in each function.** An assertion of several is named after none of them, and the first to break hides the others. [Give each a name and check them together](#check-the-promises).
 - **Allow for a lost answer, where nothing can be done about it.** After a failure with `answered=True`, the work may be there or not, and the code cannot know. Allow both only if it can neither check nor undo the work. Code that tells a guest the booking failed can still cancel the room.
-- **Leave out runs in which the promise cannot hold, and no others.** If deleting a file is what failed, the file is still there: `if not case.failed("unlink"):`. Leaving out every run with two failures would hide bugs.
+- **Leave out runs in which the promise cannot hold, and no others.** If deleting a file is what failed, the file is still there: `only_when(not case.failed("unlink"))`. Leaving out every run with two failures would hide bugs.
 - **Read a database through another connection.** The one the code used also sees what it never committed.
-- **Do a second go in `target`.** In the loop, the calls are the real ones again. To check that the code recovers when it is run once more, have `target` run it twice.
+- **Do a second go in `target`.** Once a run has ended, the calls are the real ones again. To check that the code recovers when it is run once more, have `target` run it twice.
 - **Look at every call that failed.** With `lasting` or `second_failures`, more than one does. `case.failed_calls` has them all; `case.failure` is only the first.
 - **Count the attempts.** `case.calls_to("send")` lists every call to `send`, failed or not. After a refusal that is not to be retried, `len(case.calls_to("send")) == 1`.
 
-## Test async code
+## Check the promises
 
-Count what is open **inside `target`**, before it returns. When the event loop ends, it closes what was left open, and it looks as if the code had done it.
-
-A stream the code just drops can be closed even earlier, by the loop, as soon as another task gets a turn. To tell that from the code closing it, note who does:
-
-```python
-async def events():
-    opened_by = asyncio.current_task()
-    try:
-        yield "a"
-        yield "b"
-    finally:
-        if asyncio.current_task() is not opened_by:
-            dropped.append("events")
-```
-
-**To have tasks take turns, let the answers wait.** An answer that awaits nothing gives no other task a turn, so tasks that should overlap run one after the other. Put `await asyncio.sleep(0)` in the methods of the fake. A call that fails returns at once too, unless it is `answered=True` or its `Failure` has an `async def` that waits.
-
-## Test code that can hang
-
-Where a failure can leave the code waiting for something that never comes, set a time limit, and the test fails and names the run rather than hang. In async code, put `async with asyncio.timeout(5):` in `target`. For other code, use [pytest-timeout](https://pypi.org/project/pytest-timeout/), or stop the test with Ctrl-C: both name the run. Each run that hangs waits for the whole limit, so keep it short, and give the code's own time limits a short value in the test.
-
-## Fail what the code does about a failure
-
-After a failure, code does more: it retries, deletes what it made, or posts a note. Those calls succeed unless you ask for them to fail as well:
-
-```python
-for case in cases(target, boundaries, second_failures=True):
-    ...
-```
-
-Once every call has failed alone, this adds runs that fail one call and then, in turn, each extra call the failure caused, one the code does not make when nothing fails. Get the test to pass without it first: a bug that one failure shows is easier to read there.
-
-`second_failures="all"` fails every later call as the second one, whether the failure brought it about or not, such as the second of two stores that are searched in turn. That is many more runs.
-
-Two failures in a run is as far as this goes. When the code handles a failure in several steps, write one more test that starts later: `target` sets up the first failure itself, such as a job stopped halfway, and then calls what handles it. Its two failures come on top of that one.
-
-## Read a failing test
-
-With pytest, a test that fails while looking at a case shows what happened in that run:
-
-```text
-E   footfault: call #2 to subprocess.run(['rsync', 'shop.dump', 'backup:']) failing with exit 23
-E   footfault: call #2 was made at backup.py:42 in run, from backup.py:88 in upload, from backup.py:120 in main
-E   footfault: after that: subprocess.run(['rm', 'shop.dump'])
-E   footfault: the target returned 0
-```
-
-`from then on` after a failure means it was a `lasting` one, and `after answering` an `answered` one. In "after that", `(failed)` marks a later call that met a failure too.
-
-Arguments are shown as they are after the run, and cut to fit the line. Do not put real credentials in a test: they would show here.
-
-With unittest, or for a case kept in a list, give the text yourself. `str(case)` is the first line, and `case.explain()` all of them:
-
-```python
-class TestBackup(unittest.TestCase):
-    def test_exit_code_is_true(self):
-        for case in cases(main, boundaries):
-            with self.subTest(str(case)):
-                self.assertEqual(case.result == 0, is_backed_up(), case.explain())
-```
-
-### When the log is long
-
-What the code logs is captured from every run of the test, so pytest can show far more log than the failing run wrote. `pytest --show-capture=no` leaves it out, and keeps the lines above.
-
-`check` shows the log of the run it tells, so this is for a loop over the cases. To read the log of the failing run there, mark where each run starts:
-
-```python
-def reset():
-    bucket.objects.clear()
-    logging.warning("---- next run")
-```
-
-Given as `before=reset`, it leaves the failing run's log after the last mark, since a failed `assert` ends the test. Under `check` the runs go on, so the last mark is the last run's.
-
-## Find the failures no test reaches
-
-An `except` that no test enters is a failure the code prepared for and nobody tried. After the tests ran under coverage, list them:
-
-```text
-$ pytest --cov
-$ python -m footfault unentered
-app/reply.py:212 except TimeoutError, in send_reply
-app/store.py:40 except OSError, in Store.save
-2 of 31 places that catch a failure were entered by no test.
-```
-
-Each line is a place to aim a test at: which outside call raises that, and what the code promises when it does. An `except` counts as entered when any line of what it does ran, in any test.
-
-- **It reads the coverage data of the last run**, `.coverage` in the directory it is run in, or the file given: `python -m footfault unentered path/to/.coverage`. It needs `coverage` installed, as `pytest-cov` brings.
-- **A handler that is entered is not thereby checked.** What the code promises there is still for a test to assert.
-- **A failure the code does not catch is not listed.** `cases` is what finds those.
-
-## See every run that breaks a promise
-
-An assertion that fails ends the test at the first run that breaks it. With subtests the others run too, and which ones break often tells the cause. `subTest` above does this for unittest; pytest has `subtests` from version 9:
-
-```python
-def test_exit_code_is_true(subtests):
-    for case in cases(main, boundaries):
-        with subtests.test(str(case)):
-            assert (case.result == 0) == is_backed_up()
-```
-
-Put the `with` in the loop itself. In a helper that yields the cases, it cannot catch what the test raises. What `target` raises still ends the runs: have it catch and return the exception.
-
-## Check several promises on the same runs
-
-A loop that asserts several promises is hard to read, and the first to break hides the others. A test for each promise makes all the runs again each time. `check` makes them once:
+Write each promise as a function, and give them all to `check`. It makes the runs once, and a promise that breaks does not hide the others:
 
 ```python
 def test_the_backup_when_a_call_fails():
@@ -341,6 +236,7 @@ E       assert not ['shop.dump']
 - **`pytest.fail`, and a `pytest.raises` in which nothing was raised,** break a promise as an `assert` that fails does.
 - **What a promise raises otherwise** ends the test at once, as a mistake in the test does. So does what `cases` raises. Either is shown with the promises broken in the runs before it, as these are often what led to it.
 - **A helper of your own named `check`** hides this one in the test file. Give it another name.
+- **For a single promise, a loop does as well**: `for case in cases(...): assert ..., case`. It ends at the first run that breaks the promise, unless [each run is a subtest](#see-every-run-that-breaks-a-promise).
 
 **A promise that some parameters of the test cannot reach** is given to `check` for the others only. With `only_when` alone it would be reported as `not checked` where there is no file to download:
 
@@ -392,6 +288,113 @@ def nothing_is_left_open(slack):
 
 check(runs, *nothing_is_left_open(slack), the_reply_is_whole)
 ```
+
+## Test async code
+
+Count what is open **inside `target`**, before it returns. When the event loop ends, it closes what was left open, and it looks as if the code had done it.
+
+A stream the code just drops can be closed even earlier, by the loop, as soon as another task gets a turn. To tell that from the code closing it, note who does:
+
+```python
+async def events():
+    opened_by = asyncio.current_task()
+    try:
+        yield "a"
+        yield "b"
+    finally:
+        if asyncio.current_task() is not opened_by:
+            dropped.append("events")
+```
+
+**To have tasks take turns, let the answers wait.** An answer that awaits nothing gives no other task a turn, so tasks that should overlap run one after the other. Put `await asyncio.sleep(0)` in the methods of the fake. A call that fails returns at once too, unless it is `answered=True` or its `Failure` has an `async def` that waits.
+
+## Test code that can hang
+
+Where a failure can leave the code waiting for something that never comes, set a time limit, and the test fails and names the run rather than hang. In async code, put `async with asyncio.timeout(5):` in `target`. For other code, use [pytest-timeout](https://pypi.org/project/pytest-timeout/), or stop the test with Ctrl-C: both name the run. Each run that hangs waits for the whole limit, so keep it short, and give the code's own time limits a short value in the test.
+
+## Fail what the code does about a failure
+
+After a failure, code does more: it retries, deletes what it made, or posts a note. Those calls succeed unless you ask for them to fail as well:
+
+```python
+check(cases(target, boundaries, second_failures=True), ...)
+```
+
+Once every call has failed alone, this adds runs that fail one call and then, in turn, each extra call the failure caused, one the code does not make when nothing fails. Get the test to pass without it first: a bug that one failure shows is easier to read there.
+
+`second_failures="all"` fails every later call as the second one, whether the failure brought it about or not, such as the second of two stores that are searched in turn. That is many more runs.
+
+Two failures in a run is as far as this goes. When the code handles a failure in several steps, write one more test that starts later: `target` sets up the first failure itself, such as a job stopped halfway, and then calls what handles it. Its two failures come on top of that one.
+
+## Read a failing test
+
+A promise that breaks under `check` is told with [the first run that broke it](#check-the-promises). A test that fails in any other way while looking at a case, as in a loop, shows with pytest what happened in that run:
+
+```text
+E   footfault: call #2 to subprocess.run(['rsync', 'shop.dump', 'backup:']) failing with exit 23
+E   footfault: call #2 was made at backup.py:42 in run, from backup.py:88 in upload, from backup.py:120 in main
+E   footfault: after that: subprocess.run(['rm', 'shop.dump'])
+E   footfault: the target returned 0
+```
+
+`from then on` after a failure means it was a `lasting` one, and `after answering` an `answered` one. In "after that", `(failed)` marks a later call that met a failure too.
+
+Arguments are shown as they are after the run, and cut to fit the line. Do not put real credentials in a test: they would show here.
+
+In a loop under unittest, or for a case kept in a list, give the text yourself. `str(case)` is the first line, and `case.explain()` all of them:
+
+```python
+class TestBackup(unittest.TestCase):
+    def test_exit_code_is_true(self):
+        for case in cases(main, boundaries):
+            with self.subTest(str(case)):
+                self.assertEqual(case.result == 0, is_backed_up(), case.explain())
+```
+
+### When the log is long
+
+What the code logs is captured from every run of the test, so pytest can show far more log than the failing run wrote. `pytest --show-capture=no` leaves it out, and keeps the lines above.
+
+`check` shows the log of the run it tells, so this is for a loop over the cases. To read the log of the failing run there, mark where each run starts:
+
+```python
+def reset():
+    bucket.objects.clear()
+    logging.warning("---- next run")
+```
+
+Given as `before=reset`, it leaves the failing run's log after the last mark, since a failed `assert` ends the test. Under `check` the runs go on, so the last mark is the last run's.
+
+## Find the failures no test reaches
+
+An `except` that no test enters is a failure the code prepared for and nobody tried. After the tests ran under coverage, list them:
+
+```text
+$ pytest --cov
+$ python -m footfault unentered
+app/reply.py:212 except TimeoutError, in send_reply
+app/store.py:40 except OSError, in Store.save
+2 of 31 places that catch a failure were entered by no test.
+```
+
+Each line is a place to aim a test at: which outside call raises that, and what the code promises when it does. An `except` counts as entered when any line of what it does ran, in any test.
+
+- **It reads the coverage data of the last run**, `.coverage` in the directory it is run in, or the file given: `python -m footfault unentered path/to/.coverage`. It needs `coverage` installed, as `pytest-cov` brings.
+- **A handler that is entered is not thereby checked.** What the code promises there is still for a test to assert.
+- **A failure the code does not catch is not listed.** `cases` is what finds those.
+
+## See every run that breaks a promise
+
+`check` goes on after a promise breaks, and tells how many runs broke it. In a loop, an assertion that fails ends the test at the first run that breaks it. With subtests the others run too, and which ones break often tells the cause. `subTest` above does this for unittest; pytest has `subtests` from version 9:
+
+```python
+def test_exit_code_is_true(subtests):
+    for case in cases(main, boundaries):
+        with subtests.test(str(case)):
+            assert (case.result == 0) == is_backed_up()
+```
+
+Put the `with` in the loop itself. In a helper that yields the cases, it cannot catch what the test raises. What `target` raises still ends the runs: have it catch and return the exception.
 
 ## Check that the test can fail
 
