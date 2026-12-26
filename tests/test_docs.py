@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import runpy
+import sys
 from pathlib import Path
 
 import pytest
@@ -77,9 +78,15 @@ def test_the_examples_pass(number: int, pytester: pytest.Pytester):
     assert set(outcomes) <= {"subtests passed"}
 
 
-def test_running_the_package_prints_the_guide(capsys: pytest.CaptureFixture[str]):
-    runpy.run_module("footfault", run_name="__main__")
+def test_running_the_package_prints_the_guide(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(sys, "argv", ["footfault"])
 
+    with pytest.raises(SystemExit) as ended:
+        runpy.run_module("footfault", run_name="__main__")
+
+    assert ended.value.code == 0
     assert capsys.readouterr().out == GUIDE
 
 
