@@ -12,6 +12,7 @@ The [examples](examples.md) show whole tests.
 - [Test code that can hang](#test-code-that-can-hang)
 - [Fail what the code does about a failure](#fail-what-the-code-does-about-a-failure)
 - [Read a failing test](#read-a-failing-test)
+- [Find the failures no test reaches](#find-the-failures-no-test-reaches)
 - [See every run that breaks a promise](#see-every-run-that-breaks-a-promise)
 - [Check that the test can fail](#check-that-the-test-can-fail)
 

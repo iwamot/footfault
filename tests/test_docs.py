@@ -207,6 +207,16 @@ def anchors(text: str) -> set[str]:
     }
 
 
+@pytest.mark.parametrize("name", ["boundaries.md", "examples.md", "writing-tests.md"])
+def test_a_document_that_lists_its_sections_lists_each_in_order(name: str):
+    prose = re.sub(r"^```.*?^```", "", DOCS[name], flags=re.DOTALL | re.MULTILINE)
+    opening, *_ = re.split(r"^## ", prose, maxsplit=1, flags=re.MULTILINE)
+
+    listed = re.findall(r"^- \[(.+?)\]\(#", opening, re.MULTILINE)
+
+    assert listed == re.findall(r"^## (.*)$", prose, re.MULTILINE)
+
+
 def test_the_links_between_the_documents_lead_somewhere():
     home = "https://github.com/iwamot/footfault/blob/main/docs/"
     linked = re.findall(r"\]\(([^)]+)\)", README)
