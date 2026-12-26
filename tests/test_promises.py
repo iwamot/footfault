@@ -236,6 +236,85 @@ def test_what_a_promise_raises_other_than_from_an_assert_gets_out():
     assert results == ["saved"]
 
 
+def test_pytest_fail_breaks_a_promise_as_an_assert_does():
+    store = Store()
+    results: list[str] = []
+
+    def nothing_is_left_unless_saved(case: Case[str]) -> None:
+        if case.result != "saved" and store.objects:
+            pytest.fail("left behind")
+
+    def looked_at(case: Case[str]) -> None:
+        results.append(case.result)
+
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(store), nothing_is_left_unless_saved, looked_at)
+
+    assert results == ["saved", "failed", "failed"]
+    lines = str(told.value).splitlines()
+    assert (
+        lines[1] == "broken: nothing is left unless saved, in 1 of 3 runs, the first:"
+    )
+    assert re.fullmatch(
+        r'    broken at tests/test_promises\.py:\d+: pytest\.fail\("left behind"\)',
+        lines[-3],
+    )
+    assert lines[-2:] == ["    left behind", "kept: looked at, in 3 runs"]
+
+
+def test_a_pytest_raises_in_which_nothing_was_raised_breaks_a_promise():
+    store = Store()
+
+    def no_second_object_is_there(case: Case[str]) -> None:
+        with pytest.raises(IndexError):
+            store.objects[1]
+
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(store), no_second_object_is_there)
+
+    lines = str(told.value).splitlines()
+    assert lines[1] == "broken: no second object is there, in 1 of 3 runs, the first:"
+    assert lines[2] == "    no call failing"
+    assert re.fullmatch(
+        r"    broken at tests/test_promises\.py:\d+: with pytest\.raises\(IndexError\):",
+        lines[-2],
+    )
+    assert lines[-1] == "    DID NOT RAISE IndexError"
+
+
+def test_check_tells_a_broken_promise_where_pytest_is_not_loaded(
+    pytester: pytest.Pytester,
+):
+    script = """
+import sys
+from footfault import Boundary, cases, check, raises
+
+class Store:
+    def put(self): pass
+
+store = Store()
+
+def save():
+    try:
+        store.put()
+    except OSError:
+        return False
+    return True
+
+def never_kept(case):
+    assert False, "never"
+
+try:
+    check(cases(save, [Boundary(store, "put", failures=[raises(OSError)])]), never_kept)
+except AssertionError as error:
+    print(str(error).splitlines()[0])
+print("pytest" in sys.modules)
+"""
+    done = pytester.runpython_c(script)
+
+    assert done.outlines == ["1 broken, of 1 promises: never kept", "False"]
+
+
 def test_what_ends_the_runs_early_tells_the_promises_broken_before_it():
     store = Store()
 
