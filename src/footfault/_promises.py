@@ -230,7 +230,32 @@ def _told(case: Case[_R], error: BaseException, logged: list[str]) -> list[str]:
             path = path.relative_to(here)
         source = f": {frame.line}" if frame.line else ""
         lines.append(f"broken at {path.as_posix()}:{frame.lineno}{source}")
-    return [*lines, *str(error).splitlines()]
+    return [*lines, *_without(str(case), str(error).splitlines())]
+
+
+# How long pytest lets what it shows of a value be, before it cuts the middle
+# out.
+_SHOWN = 240
+
+
+def _without(run: str, said: list[str]) -> list[str]:
+    """What an assertion said, with `case` where pytest showed the case.
+
+    pytest explains a failed `assert case.result ...` with what `case` is, as
+    `+  where 'failed' = <the case>.result`. That is the run, which the report
+    has told already, at the length of a line.
+    """
+    shown = [run]
+    if len(run) > _SHOWN:
+        head = (_SHOWN - 3) // 2
+        shown.append(f"{run[:head]}...{run[len(run) - (_SHOWN - 3 - head) :]}")
+    lines = []
+    for line in said:
+        if line.lstrip().startswith("+"):
+            for each in shown:
+                line = line.replace(f"= {each}", "= case")
+        lines.append(line)
+    return lines
 
 
 def _report(checked: list[_Checked]) -> str:

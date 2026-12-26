@@ -111,6 +111,46 @@ def test_a_broken_promise_is_told_by_name_with_the_first_run_that_broke_it():
     assert lines[8].startswith("    left behind")
 
 
+def shown_of_the_case(told: pytest.ExceptionInfo[AssertionError]) -> list[str]:
+    """The lines on which pytest explains a value an assertion read."""
+    return [line.strip() for line in str(told.value).splitlines() if "where" in line]
+
+
+def test_the_run_is_told_once_and_not_again_where_pytest_shows_the_case():
+    store = Store()
+
+    def every_save_is_whole(case: Case[str]) -> None:
+        assert case.result != "failed", f"broken by {case}"
+
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(store), every_save_is_whole)
+
+    run = "call #0 to Store.put('a') failing with OSError()"
+    assert shown_of_the_case(told) == ["+  where 'failed' = case.result"]
+    # What the promise itself says of the run is its own to say.
+    assert [line.strip() for line in str(told.value).splitlines() if run in line] == [
+        run,
+        f"broken by {run}",
+    ]
+
+
+def test_a_run_too_long_for_pytest_to_show_whole_is_not_told_again_either():
+    store = Store()
+    long = raises(lambda: OSError("disk full " * 40))
+
+    def every_save_is_whole(case: Case[str]) -> None:
+        assert case.result != "failed"
+
+    with pytest.raises(AssertionError) as told:
+        check(
+            cases(lambda: save(store), [Boundary(store, "put", failures=[long])]),
+            every_save_is_whole,
+        )
+
+    assert len(str(told.value).splitlines()[2].strip()) > 240
+    assert shown_of_the_case(told) == ["+  where 'failed' = case.result"]
+
+
 def logging_save(store: Store, lines: int = 1) -> str:
     """Save, and log each failure."""
     try:
