@@ -7,7 +7,7 @@ A boundary is a call to the outside world. Give the function or the method itsel
 - [Streams, context managers, and other calls that work later](#streams-context-managers-and-other-calls-that-work-later)
 - [`NoBoundaryCalled`: the call was not replaced](#noboundarycalled-the-call-was-not-replaced)
 - [`RunsDiffer`: the runs did not make the same calls](#runsdiffer-the-runs-did-not-make-the-same-calls)
-- [Calls that cannot be replaced](#calls-that-cannot-be-replaced)
+- [Which call to give in special cases](#which-call-to-give-in-special-cases)
 - [One run at a time](#one-run-at-a-time)
 
 ## Choose the calls
@@ -41,7 +41,7 @@ An `async def` is replaced by an `async def`. Its `answer` can return a value or
 
 Make the target an `async def`, or have it return the coroutine, and `cases` runs it on a new asyncio event loop for each run. Write the test itself as a plain `def`, also with pytest-asyncio or AnyIO: `cases` cannot start its loop where one is already running. For another loop, start it in the target: `lambda: trio.run(main)`.
 
-Work the code hands to a thread with `asyncio.to_thread`, or to the loop's default executor, runs to its end before the loop goes on, so that the calls come in the same order in every run. If that work waits for the loop, it would wait forever: give `real_threads=True`.
+Work the code hands to a thread with `asyncio.to_thread`, or to the loop's default executor, runs to its end before the loop goes on, so that the calls come in the same order in every run.
 
 ## Streams, context managers, and other calls that work later
 
@@ -81,9 +81,9 @@ footfault fails a call by its place in the order: the third call of the first ru
 
 Calls are compared by boundary, not by arguments.
 
-## Calls that cannot be replaced
+## Which call to give in special cases
 
-- **A method of an instance that cannot be changed**, such as a frozen dataclass or a pydantic model: give that of its class.
+- **A method of a frozen dataclass or a pydantic model**: give that of its class.
 - **A method of a class written in C**, such as `sqlite3.Connection`: have the code use a subclass, and give the method of that. `sqlite3.connect` takes one as `factory`.
 - **The `__new__` a class has from `object`**: give its `__init__`.
 - **A call the class makes anew each time**, as with `functools.singledispatchmethod`: give what makes it, `vars(Client)["send"]`. A property that gives the call is given as `Client.send`, and is then read when the code reads it.

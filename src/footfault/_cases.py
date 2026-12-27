@@ -539,7 +539,6 @@ def cases[R](
     boundaries: Sequence[Boundary],
     *,
     before: Callable[[], object] = ...,
-    real_threads: bool = ...,
 ) -> Iterator[Case[R]]: ...
 
 
@@ -549,7 +548,6 @@ def cases[R](
     boundaries: Sequence[Boundary],
     *,
     before: Callable[[], object] = ...,
-    real_threads: bool = ...,
 ) -> Iterator[Case[R]]: ...
 
 
@@ -558,7 +556,6 @@ def cases(
     boundaries: Sequence[Boundary],
     *,
     before: Callable[[], object] = lambda: None,
-    real_threads: bool = False,
 ) -> Iterator[Case[object]]:
     """
     Run `target` with no call failing, then once per call and failure.
@@ -570,8 +567,8 @@ def cases(
     is not itself running on one. Work the coroutine hands to a thread
     through the loop's default executor, as `asyncio.to_thread` does, runs
     to its end when it is handed, before anything else does, so that it
-    makes its calls in the same order every run, unless `real_threads` is
-    given. What it raises comes out where it is awaited, as from a thread.
+    makes its calls in the same order every run. What it raises comes out
+    where it is awaited, as from a thread.
 
     The cases failing one call are followed by those that fail what the code
     does about it. A call the failure brought about is one left over once the
@@ -615,8 +612,6 @@ def cases(
             what an earlier run left behind, such as a cache; `restores`
             makes one that puts fakes back as they were. Its calls go to
             the real boundaries: they are not the run's, and none fails.
-        real_threads (bool): Run work a coroutine hands to a thread
-            alongside the loop, for code that waits on the loop meanwhile.
 
     Returns:
         Iterator[Case]: The runs, the one with no call failing first.
@@ -643,7 +638,7 @@ def cases(
             what it gives.
     """
     started: list[bool] = []
-    runs = _followed(_cases(target, boundaries, before, real_threads, started))
+    runs = _followed(_cases(target, boundaries, before, started))
     weakref.finalize(runs, _warn_unless, started, *_called_from()).atexit = False
     return runs
 
@@ -676,7 +671,6 @@ def _cases(
     target: Callable[[], object],
     boundaries: Sequence[Boundary],
     before: Callable[[], object],
-    real_threads: bool,
     started: list[bool],
 ) -> Generator[Case[object]]:
     __tracebackhide__ = True
@@ -710,7 +704,7 @@ def _cases(
                 " one at a time."
             )
         try:
-            return _run(target, boundaries, before, real_threads, case, plan, places)
+            return _run(target, boundaries, before, case, plan, places)
         finally:
             _RUNNING.release()
 
@@ -1398,7 +1392,6 @@ def _run(
     target: Callable[[], object],
     boundaries: Sequence[Boundary],
     before: Callable[[], object],
-    real_threads: bool,
     case: Case[object],
     plan: _Plan | None,
     places: list[_Known],
@@ -1440,8 +1433,7 @@ def _run(
             if inspect.iscoroutine(result):
                 _refuse_in_a_loop(result)
                 with asyncio.Runner() as runner:
-                    if not real_threads:
-                        _take_turns(runner.get_loop())
+                    _take_turns(runner.get_loop())
                     with THEIRS:
                         result = runner.run(result)
             case.result = result
