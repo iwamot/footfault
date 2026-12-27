@@ -11,6 +11,7 @@ For whole tests to start from, see the [examples](examples.md).
 - [Test async code](#test-async-code)
 - [Read a failing test](#read-a-failing-test)
 - [Check that the test can fail](#check-that-the-test-can-fail)
+- [Find what has no test](#find-what-has-no-test)
 
 ## Answer the calls
 
@@ -290,14 +291,29 @@ A test that passes may have reached nothing. To find out:
   not patched: os.remove('/backups/shop.dump') at backup.py:22 in compress
   ```
 
-- **Look for failures no test reaches.** After the tests ran under coverage, list each `except` that none of them entered:
+## Find what has no test
 
-  ```text
-  $ pytest --cov
-  $ python -m footfault untested
-  app/reply.py:212 except TimeoutError, in send_reply
-  app/store.py:40 except OSError, in Store.save
-  2 of 31 places that catch a failure were entered by no test.
-  ```
+After the tests, `--footfault-untested` lists the functions of a folder that do more than build what they return from what they are given, and that no test gave to `run` as the target:
 
-  Each is a place to aim the next test at. The coverage data is read from `.coverage`, or from the file you give after `untested`.
+```text
+$ pytest --footfault-untested src
+src/shop/reply.py:40 send_reply: is async
+src/shop/reply.py:71 note_failure: calls post, which uses httpx.post
+src/shop/seen.py:12 Seen.add: may change self._names
+3 of the 8 functions that do more than build what they return are the target of no test.
+```
+
+Each says why it is listed. What to do about one:
+
+- **It makes calls that can fail.** Write a test with it as the target.
+- **It is hard to test, or has no call that can fail.** Change the function: have it return a value where it changes one, or move the part that decides something to a function of its own.
+- **It does only build what it returns.** Say so in the settings of pytest.
+
+The code is read, not run, and a function is listed unless all it does is known to be harmless. What a library does is not known, so name those that only build values, and functions of your own that are listed for no good reason:
+
+```toml
+[tool.pytest.ini_options]
+footfault_pure = ["yarl", "slack_sdk.models.blocks", "shop.price.total"]
+```
+
+A few effects go unseen, such as one of an operator that a class defines.

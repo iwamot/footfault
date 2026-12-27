@@ -169,7 +169,7 @@ print(next(run(target, patches)).explain())
 | [Patches](https://github.com/iwamot/footfault/blob/main/docs/patches.md) | Async code, threads, and streams, and what to do about `NoCallToFailError` and `InconsistentCallsError` |
 | [Reference](https://github.com/iwamot/footfault/blob/main/docs/reference.md) | Every argument and attribute |
 | `python -m footfault guide` | The steps of writing a test, printed for you or your coding agent |
-| `python -m footfault untested` | Each `except` that no test entered, from the data of `pytest --cov` |
+| `pytest --footfault-untested src` | [Each function](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#find-what-has-no-test) that does more than build what it returns, and that no test runs |
 
 ## What it finds
 
