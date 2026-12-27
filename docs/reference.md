@@ -2,26 +2,53 @@
 
 Everything here is imported from `footfault`.
 
-- [`run`](#runtarget-patches--reset): run the code with each call failing
+- [`run`](#runtarget-patches--args-kwargsnone-reset): run the code with each call failing
 - [`check`](#checkresults-assertions): check several assertions on those runs
 - [`Patch`](#patchfunction--fakenone-failures) and [`Failure`](#failureeffect--labelnone-whennone): what is replaced, and how it fails
 - [`Result`](#result) and [`Call`](#call): what happened in a run
 - [With pytest](#with-pytest)
 
-## `run(target, patches, *, reset=())`
+## `run(target, patches, *, args=(), kwargs=None, reset=())`
 
 Runs `target` once with nothing failing, then once for each way its outside calls can fail. It yields a [`Result`](#result) after each run.
 
 ```python
-for result in run(target, patches, reset=[slack, bucket, lookup.cache_clear]):
+for result in run(
+    reply,
+    args=[slack, "What is it?"],
+    kwargs={"channel": "C1"},
+    patches=[Patch(slack.send, failures=[Failure(TimeoutError)])],
+    reset=[slack, lookup.cache_clear],
+):
     assert not slack.open_streams
 ```
 
 | Argument | |
 |---|---|
-| `target` | A function of no arguments that runs the code under test. It can be an `async def`. |
+| `target` | The function under test. It can be an `async def`, or a generator, whose items are then taken. |
 | `patches` | A list with a [`Patch`](#patchfunction--fakenone-failures) for each outside call. |
+| `args` | A list of the positional arguments to call `target` with, or [a function that makes it](#what-the-target-is-called-with). |
+| `kwargs` | A dict of the keyword arguments. |
 | `reset` | A list of what to put back ahead of every run. [How it works.](#what-each-run-starts-from) |
+
+### What the target is called with
+
+Every run gets the same arguments. Put back what a run changes with `reset`.
+
+Where that is not enough, give `args` a function. It is called ahead of every run, after `reset`, and returns the list. Use it for something a run uses up, such as a message that is half sent:
+
+```python
+async def begun():
+    message = Message(slack)
+    await message.append("Hel")
+    return [message, "lo"]
+
+
+runs = run(Message.append, args=begun, patches=patches, reset=[slack])
+```
+
+- It can be an `async def`, and runs on the same event loop as the target.
+- The calls it makes to patched functions are answered as usual. They never fail, and are not in `result.calls()`.
 
 ### What each run starts from
 
@@ -67,7 +94,7 @@ To test one of these, make it happen in `target` or in a `fake`.
 | `ValueError` | The same function is patched twice. |
 | `RuntimeError` | [Another run is going on](patches.md#one-run-at-a-time) in the process. |
 
-What `target` raises comes out as it is, with notes that tell which run it was.
+What `target` raises with nothing failing comes out as it is. In the other runs it is in [`result.raised`](#result), and comes out if the test goes on to the next run without looking at it. Notes on it tell which run it was.
 
 ## `check(results, *assertions)`
 
@@ -127,7 +154,8 @@ What came of one run.
 
 | | |
 |---|---|
-| `return_value` | What `target` returned. |
+| `return_value` | What `target` returned. For a generator, a list of its items, up to where it raised. |
+| `raised` | The exception `target` raised, or `None`. |
 | `calls(*, to=None)` | The calls to patched functions, in order, whether they failed or not. `to` keeps those to one function: `result.calls(to=bucket.put)`. |
 | `failed_calls(*, to=None)` | Those of them that failed. |
 | `failures(*, to=None)` | How each of those failed, in the same order: `REFUSED in result.failures()`. |

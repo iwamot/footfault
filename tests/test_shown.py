@@ -171,6 +171,7 @@ def test_it():
             "footfault: call #0 to SimpleNamespace.put('a') failing with KeyError()",
             "footfault: call #0 was made at test_it.py:14 in publish",
             "footfault: after that: no more calls",
+            "footfault: where raising this is right, say so with `result.raised`",
         ],
     ),
     "a test's own failure in a run": (
@@ -204,6 +205,7 @@ def test_it(tmp_path, monkeypatch):
             "footfault: call #0 to SimpleNamespace.put('a') failing with KeyError()",
             "footfault: call #0 was made at {here}/test_it.py:14 in publish",
             "footfault: after that: no more calls",
+            "footfault: where raising this is right, say so with `result.raised`",
         ],
     ),
     "a later test": (

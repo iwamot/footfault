@@ -18,6 +18,7 @@ from collections import Counter, deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
+    AsyncIterator,
     Callable,
     Coroutine,
     Generator,
@@ -302,7 +303,7 @@ class _Start:
 class Result[R]:
     """
     What came of one run: the calls it made, which failed and how, and what the
-    target returned.
+    target returned or raised.
 
     A run may fail more than one call, and `failed_calls` and `failures` tell of
     all of them: each later try of the one it failed first, or a call the code makes only once something has failed.
@@ -314,6 +315,15 @@ class Result[R]:
     # What the target returned, once it has ended; a result is yielded only
     # then.
     return_value: R = field(default_factory=lambda: cast("R", None))
+    # What the target raised in a run that failed a call, and whether the test
+    # looked at that: what no one looked at is raised as the next run is asked for.
+    _raised: Exception | asyncio.CancelledError | SystemExit | None = field(
+        default=None, init=False, repr=False
+    )
+    _looked: bool = field(default=False, init=False, repr=False, compare=False)
+    # Whether what the target is given is still being made: no call is the run's
+    # until then.
+    _preparing: bool = field(default=False, init=False, repr=False, compare=False)
     # The calls it is to fail, in order.
     _starts: list[_Start] = field(
         default_factory=list, init=False, repr=False, compare=False
@@ -365,6 +375,18 @@ class Result[R]:
     _outside: Outside | None = field(
         default=None, init=False, repr=False, compare=False
     )
+
+    @property
+    def raised(self) -> Exception | asyncio.CancelledError | SystemExit | None:
+        """
+        What the target raised, or None when it returned.
+
+        A run that fails a call keeps it here. Unless the test looks at it before
+        the next run, it is raised there, as an error no one expected. What the run
+        with no call failing raises always comes out.
+        """
+        self._looked = True
+        return self._raised
 
     def calls(self, *, to: Patch | Callable[..., object] | None = None) -> list[Call]:
         """
@@ -440,7 +462,8 @@ class Result[R]:
 
         For a run that failed a call, this is what pytest shows when a test
         fails looking at the run: the call and its failure, the lines of code
-        that made it, the calls made after it, and what the target returned.
+        that made it, the calls made after it, and what the target returned or
+        raised.
         For the run with none failing, it lists every call, which are those
         the other runs fail, the patched functions it did not call, and what it called
         outside the process that is not among them, such as a file it opened.
@@ -463,13 +486,18 @@ class Result[R]:
             if missed:
                 lines.append(f"not called: {', '.join(missed)}")
             lines += [f"not patched: {each}" for each in _beyond(self)]
-        return "\n".join(
-            [*lines, f"the target returned {_brief(self.return_value, _RESULT)}"]
-        )
+        return "\n".join([*lines, ending(self)])
 
     # pytest shows an assertion message that is not a string by its repr,
     # so a result passed as one is named only if its repr does.
     __repr__ = __str__
+
+
+def ending[R](result: Result[R]) -> str:
+    """How the target ended, in a line."""
+    if result._raised is not None:
+        return f"the target raised {_brief(result._raised, _RESULT)}"
+    return f"the target returned {_brief(result.return_value, _RESULT)}"
 
 
 def _shown_as_given(patch: object) -> str:
@@ -523,26 +551,54 @@ class NoCallToFailError(Exception):
 
 @overload
 def run[R](
-    target: Callable[[], Coroutine[object, object, R]],
+    target: Callable[..., Coroutine[object, object, R]],
     patches: Sequence[Patch],
     *,
+    args: Sequence[object] | Callable[[], object] = ...,
+    kwargs: Mapping[str, object] | None = ...,
     reset: Sequence[object] = ...,
 ) -> Iterator[Result[R]]: ...
 
 
 @overload
 def run[R](
-    target: Callable[[], R],
+    target: Callable[..., AsyncIterator[R]],
     patches: Sequence[Patch],
     *,
+    args: Sequence[object] | Callable[[], object] = ...,
+    kwargs: Mapping[str, object] | None = ...,
+    reset: Sequence[object] = ...,
+) -> Iterator[Result[list[R]]]: ...
+
+
+@overload
+def run[R](
+    target: Callable[..., Generator[R, None, object]],
+    patches: Sequence[Patch],
+    *,
+    args: Sequence[object] | Callable[[], object] = ...,
+    kwargs: Mapping[str, object] | None = ...,
+    reset: Sequence[object] = ...,
+) -> Iterator[Result[list[R]]]: ...
+
+
+@overload
+def run[R](
+    target: Callable[..., R],
+    patches: Sequence[Patch],
+    *,
+    args: Sequence[object] | Callable[[], object] = ...,
+    kwargs: Mapping[str, object] | None = ...,
     reset: Sequence[object] = ...,
 ) -> Iterator[Result[R]]: ...
 
 
 def run(
-    target: Callable[[], object],
+    target: Callable[..., object],
     patches: Sequence[Patch],
     *,
+    args: Sequence[object] | Callable[[], object] = (),
+    kwargs: Mapping[str, object] | None = None,
     reset: Sequence[object] = (),
 ) -> Iterator[Result[object]]:
     """
@@ -556,7 +612,12 @@ def run(
     through the loop's default executor, as `asyncio.to_thread` does, runs
     to its end when it is handed, before anything else does, so that it
     makes its calls in the same order every run. What it raises comes out
-    where it is awaited, as from a thread.
+    where it is awaited, as from a thread. A target that returns a generator, async
+    or not, has its items taken, and they are what it returned, as a list.
+
+    What the target raises in a run that fails a call is kept in `Result.raised`.
+    Where the test does not look at it before it asks for the next run, it is
+    raised then.
 
     The runs failing one call are followed by those that fail what the code
     does about it. A call the failure brought about is one left over once the
@@ -594,8 +655,14 @@ def run(
     `NoCallToFailError` rather than yield it alone.
 
     Args:
-        target (Callable[[], object]): Runs the code under test.
+        target (Callable[..., object]): The function under test.
         patches (Sequence[Patch]): The calls to answer and fail.
+        args (Sequence[object] | Callable[[], object]): The positional arguments to
+            call it with. Where a run uses them up, a function that gives them, async
+            or not, which is called ahead of every run, after `reset` and on the event
+            loop of the run. The patched functions it calls are answered, but those
+            calls are not the run's, and none fails.
+        kwargs (Mapping[str, object] | None): The keyword arguments.
         reset (Sequence[object]): What a run changes and the next is to find as
             it is now, such as a fake: each is put back ahead of every run, with
             what it holds. Every object stays the one it is. A function is called
@@ -613,7 +680,8 @@ def run(
             patched functions, or none of those that list failures.
         ValueError: Two patches are of the same call, or one is of
             `object.__new__`, before anything runs.
-        TypeError: A function of `reset` gave a coroutine, before the target runs, or a
+        TypeError: `args` is no list and no function that gives one. Or a function
+            of `reset` gave a coroutine, before the target runs, or a
             fake does not take the arguments of a call, whether or not the
             code under test caught what that raised. Or, before anything runs,
             one of `reset` holds nothing that can be put back, such as a string or a
@@ -622,19 +690,42 @@ def run(
         RuntimeError: A run starts while another is going on in the
             process, before it replaces any call, or other tools have taken
             every place `sys.monitoring` has for one.
-        BaseException: What escapes `target`, or stops it, as Ctrl-C does,
-            with notes naming the run and where its failed calls were made.
+        BaseException: What `target` raises with no call failing, or in another run
+            where the test does not look at `Result.raised`, or what stops it, as
+            Ctrl-C does, with notes naming the run and where its failed calls were
+            made.
 
     Warns:
         RuntimeWarning: The results are dropped with none of them taken, so
             nothing ran, as when a test calls `run` without looping over
             what it gives.
     """
+    if not callable(args):
+        _refuse_no_list(args)
+    call = _Target(target, args, dict(kwargs or {}))
     resets = resetting(reset, _is_code)
     started: list[bool] = []
-    runs = _followed(_each_run(target, patches, resets, started))
+    runs = _followed(_each_run(call, patches, resets, started))
     weakref.finalize(runs, _warn_unless, started, *_called_from()).atexit = False
     return runs
+
+
+@dataclass(frozen=True)
+class _Target:
+    """The function under test, with what to call it with."""
+
+    function: Callable[..., object]
+    args: Sequence[object] | Callable[[], object]
+    kwargs: dict[str, object]
+
+
+def _refuse_no_list(args: object) -> Sequence[object]:
+    if isinstance(args, Sequence) and not isinstance(args, str | bytes | bytearray):
+        return args
+    raise TypeError(
+        "`args` takes a list of what to call the target with, or a function that"
+        f" gives one, and not {_brief(args)}."
+    )
 
 
 def _called_from() -> tuple[str, int]:
@@ -662,7 +753,7 @@ def _warn_unless(started: list[bool], filename: str, line: int) -> None:
 
 
 def _each_run(
-    target: Callable[[], object],
+    target: _Target,
     patches: Sequence[Patch],
     resets: Sequence[Callable[[], object]],
     started: list[bool],
@@ -703,7 +794,7 @@ def _each_run(
             _RUNNING.release()
 
     happy = Result[object]()
-    happy._outside = Outside(_run.__code__)
+    happy._outside = Outside(_runners())
     happy = perform(happy)
     # Patches that only answer are left out when some list failures.
     failing = [patch for patch in patches if patch.failures]
@@ -726,7 +817,7 @@ def _each_run(
         names = ", ".join(str(patch) for patch in missed)
         raise NoCallToFailError(
             f"The run with no call failing called none of {names}."
-            + _why_missed(target, missed, happy.return_value)
+            + _why_missed(target.function, missed)
             + instead
         )
     yield _shown(happy)
@@ -988,6 +1079,13 @@ def _followed(runs: Generator[Result[object]]) -> Generator[Result[object]]:
         _LATEST[:] = [result]
         _TALLY.count(result)
         yield result
+        if result._raised is not None and not result._looked:
+            _LATEST.clear()
+            _tell(result._raised, result)
+            result._raised.add_note(
+                "footfault: where raising this is right, say so with `result.raised`"
+            )
+            raise result._raised
         _LATEST.clear()
 
 
@@ -1002,9 +1100,7 @@ def name_latest(error: BaseException, here: Path) -> None:
             error.add_note(f"footfault: {result}")
         for line in _story(result, here):
             error.add_note(f"footfault: {line}")
-        error.add_note(
-            f"footfault: the target returned {_brief(result.return_value, _RESULT)}"
-        )
+        error.add_note(f"footfault: {ending(result)}")
 
 
 def _tell(error: BaseException, result: Result[object]) -> None:
@@ -1012,6 +1108,16 @@ def _tell(error: BaseException, result: Result[object]) -> None:
     calls it replaced are back by then."""
     for line in (str(result), *_story(result, _here())):
         error.add_note(f"footfault: {line}")
+
+
+def _tell_ahead(
+    error: BaseException, given: str, result: Result[object], plan: _Plan | None
+) -> None:
+    """Note on what was raised ahead of a run which run that is. It has made no calls
+    yet: it is named by those it is to fail."""
+    if plan is not None:
+        result._calls = list(plan.from_run._calls)
+    error.add_note(f"footfault: in `{given}`, ahead of the run with {result}")
 
 
 def _here() -> Path | None:
@@ -1133,7 +1239,7 @@ def _beyond[R](result: Result[R], *, given: bool = True) -> list[str]:
     lines led to it."""
     here = _here()
     found: dict[str, str] = {}
-    outside = result._outside or Outside(_run.__code__)
+    outside = result._outside or Outside(_runners())
     for steps, call in list(outside.calls.items()):
         whose = [_whose(step.file) for step in steps]
         if any(
@@ -1238,17 +1344,9 @@ def let_through() -> list[str]:
     return [f"let through after failing {each}" for each in _TALLY.let_through]
 
 
-def _why_missed(
-    target: Callable[[], object], missed: Sequence[Patch], result: object
-) -> str:
+def _why_missed(target: Callable[..., object], missed: Sequence[Patch]) -> str:
     """What to change, for the likely reasons the run did not call any of
     `missed`."""
-    if inspect.isgenerator(result) or inspect.isasyncgen(result):
-        taking = "list(...)" if inspect.isgenerator(result) else "[... async for ...]"
-        return (
-            " The target gave a generator, which runs nothing until its items"
-            f" are taken: take them in the target, as `{taking}` does."
-        )
     for patch in missed:
         if _function_of(target) is _function_of(patch.function):
             return (
@@ -1308,6 +1406,7 @@ def _shown[R](result: Result[R]) -> Result[R]:
     shown._outside = result._outside
     shown._starts = result._starts
     shown._let_through = result._let_through
+    shown._raised = result._raised
     return shown
 
 
@@ -1387,8 +1486,93 @@ def _more_of[K: Hashable](expected: Sequence[K], after: Sequence[K]) -> list[int
     return over
 
 
+def _call_target(
+    target: _Target, result: Result[object], begin: Callable[[], object]
+) -> object:
+    """Call the target with what it takes, and give what it returned, or a coroutine
+    that does the rest on an event loop. `begin` is called once what the target takes
+    is made: from then on the calls are the run's."""
+    __tracebackhide__ = True
+    given = target.args
+    if callable(given):
+        result._preparing = True
+        if any(map(_runs_on_a_loop, (given, target.function))):
+            return _call_on_a_loop(target, given, result, begin)
+        with THEIRS:
+            given = given()
+        if inspect.iscoroutine(given):
+            coroutine = given
+            return _call_on_a_loop(target, lambda: coroutine, result, begin)
+    args = _refuse_no_list(given)
+    result._preparing = False
+    begin()
+    with THEIRS:
+        returned = target.function(*args, **target.kwargs)
+    if inspect.isgenerator(returned):
+        result.return_value = items = []
+        with THEIRS:
+            items.extend(returned)
+        return items
+    if inspect.isasyncgen(returned):
+        return _all_items(returned, result)
+    return returned
+
+
+def _from_the_code(traceback: TracebackType | None) -> TracebackType | None:
+    """The part of a traceback from the first line of the code on. The frames ahead of
+    it hold the result, which holds what was raised."""
+    part = traceback
+    while part is not None and _whose(part.tb_frame.f_code.co_filename) == "python":
+        part = part.tb_next
+    return part or traceback
+
+
+def _runs_on_a_loop(function: object) -> bool:
+    return inspect.iscoroutinefunction(function) or inspect.isasyncgenfunction(function)
+
+
+def _runners() -> frozenset[CodeType]:
+    """The code that calls the target and takes what it gives."""
+    by = (_run, _call_target, _call_on_a_loop, _all_items)
+    return frozenset(each.__code__ for each in by)
+
+
+async def _call_on_a_loop(
+    target: _Target,
+    give: Callable[[], object],
+    result: Result[object],
+    begin: Callable[[], object],
+) -> object:
+    __tracebackhide__ = True
+    given = give()
+    if isinstance(given, Coroutine):
+        given = await given
+    with OURS:
+        args = _refuse_no_list(given)
+        result._preparing = False
+        begin()
+    returned = target.function(*args, **target.kwargs)
+    if type(returned) is AsyncGeneratorType:
+        return await _all_items(returned, result)
+    if isinstance(returned, Coroutine):
+        return await returned
+    return returned
+
+
+async def _all_items(
+    given: AsyncIterable[object], result: Result[object]
+) -> list[object]:
+    """The items of `given`, those that came before it raised too."""
+    __tracebackhide__ = True
+    items: list[object] = []
+    result.return_value = items
+    async for item in given:
+        items.append(item)
+    return items
+
+
 def _run(
-    target: Callable[[], object],
+    target: _Target,
     patches: Sequence[Patch],
     resets: Sequence[Callable[[], object]],
     result: Result[object],
@@ -1416,21 +1600,20 @@ def _run(
                     " the target."
                 )
     except BaseException as error:
-        # The run has made no calls yet: it is named by those it is to fail.
-        if plan is not None:
-            result._calls = list(plan.from_run._calls)
-        error.add_note(f"footfault: in `reset`, ahead of the run with {result}")
+        _tell_ahead(error, "reset", result, plan)
         raise
     replaced = False
     paths = Paths((*_python(), "<"))
+
+    def begin() -> None:
+        if result._outside is not None:
+            watch(result._outside)
+        paths.watch()
+
     try:
         with OURS, _replaced(patches, result, places):
             replaced = True
-            if result._outside is not None:
-                watch(result._outside)
-            paths.watch()
-            with THEIRS:
-                returned = target()
+            returned = _call_target(target, result, begin)
             if inspect.iscoroutine(returned):
                 _refuse_in_a_loop(returned)
                 with asyncio.Runner() as runner:
@@ -1443,14 +1626,19 @@ def _run(
     except (Exception, asyncio.CancelledError, SystemExit) as error:
         if not replaced:
             raise
+        if result._preparing:
+            _tell_ahead(error, "args", result, plan)
+            raise
         if result._mistakes and error is not result._mistakes[0]:
             _tell(result._mistakes[0], result)
             raise result._mistakes[0] from None
         differs = None if plan is None else plan.differs(result)
         if differs is not None:
             raise InconsistentCallsError(differs) from error
-        _tell(error, result)
-        raise
+        if plan is None or error in result._mistakes:
+            _tell(error, result)
+            raise
+        result._raised = error.with_traceback(_from_the_code(error.__traceback__))
     except BaseException as error:
         # Stopped from outside, as by Ctrl-C or a time limit, or by a test's
         # own `pytest.fail`: wherever the run was, that is what to tell.
@@ -2016,8 +2204,14 @@ def _stand_in(
         if is_ours():
             return original(*args[unrecorded:], **kwargs)
         args = (*bound_to, *args[unrecorded:])
-        if _called_within(result) is not None:
-            return answer(*args, **kwargs)
+        if _is_no_call_of_the_run(result):
+            given = answer(*args, **kwargs)
+            # A stream the target takes on from there fails as any other.
+            if result._preparing and type(given) is AsyncGeneratorType:
+                return streaming(lambda *_, **__: given)(*args, **kwargs)
+            if result._preparing and _is_generator(given):
+                return iterating(lambda *_, **__: given)(*args, **kwargs)
+            return given
         at = _record(result, patch, args, kwargs)
         failure = result._calls[at].failure
         if failure is None:
@@ -2044,7 +2238,7 @@ def _stand_in(
     async def call_async(*args: object, **kwargs: object) -> object:
         __tracebackhide__ = True
         args = (*bound_to, *args[unrecorded:])
-        if _called_within(result) is not None:
+        if _is_no_call_of_the_run(result):
             return await _resolved(answer(*args, **kwargs))
         failure = result._calls[_record(result, patch, args, kwargs)].failure
         if failure is None:
@@ -2077,7 +2271,7 @@ def _stand_in(
                 take = partial(anext, items)
                 for step in itertools.count():
                     failure = None
-                    if recorded:
+                    if recorded and not result._preparing:
                         at = _record(result, patch, args, kwargs, step)
                         failure = result._calls[at].failure
                     item: object = None
@@ -2133,7 +2327,7 @@ def _stand_in(
                 take = partial(next, items)
                 for step in itertools.count():
                     failure = None
-                    if recorded:
+                    if recorded and not result._preparing:
                         at = _record(result, patch, args, kwargs, step)
                         failure = result._calls[at].failure
                     item: object = None
@@ -2206,6 +2400,12 @@ def _stand_in(
     for name in _methods(original):
         setattr(stand_in, name, getattr(original, name))
     return stand_in
+
+
+def _is_no_call_of_the_run(result: Result[object]) -> bool:
+    """Whether the call being made is one of what makes the arguments of the target,
+    or of what stands for the outside."""
+    return result._preparing or _called_within(result) is not None
 
 
 @ours

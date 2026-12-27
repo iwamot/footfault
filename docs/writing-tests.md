@@ -30,7 +30,7 @@ patches = [
     Patch(function, failures=[Failure(TimeoutError)])
     for function in (slack.chat_postMessage, slack.chat_update, slack.reactions_add)
 ]
-for result in run(lambda: reply(slack), patches, reset=[slack]):
+for result in run(reply, args=[slack], patches=patches, reset=[slack]):
     assert not slack.reactions
 ```
 
@@ -134,7 +134,7 @@ An ending you would not accept is a bug, and what it breaks is the promise to te
 | Nothing happens twice | Count what arrived for each thing sent | A retry of a whole batch, part of which had gone through |
 | It says so when it fails | A result that is not whole says it is not | An error reported as "nothing found" |
 | It recovers | After a failure that passes, the result is whole | A retry that skips an item |
-| The error tells the cause | The error that gets out names the failure | A clean-up that fails, and whose error hides the first one |
+| The error tells the cause | `result.raised` names the failure | A clean-up that fails, and whose error hides the first one |
 | What it remembers is true | A status or a cache matches what the other side holds | A bucket noted as created, when creating it failed |
 
 ### Look at what failed
@@ -145,6 +145,7 @@ Often what must hold depends on the failure:
 |---|---|
 | Did it fail in this way? | `if TIMED_OUT in result.failures():` |
 | Did a call to this function fail? | `if result.failed_calls(to=Path.unlink):` |
+| Did it raise? | `if result.raised is not None:` |
 | Did it pass on a later try, or stay? | `len(result.failed_calls(to=slack.send))` is 1, or more |
 | How many times was it tried? | `len(result.calls(to=slack.send))` |
 
@@ -230,9 +231,9 @@ check(results, *nothing_is_left_open(slack), the_reply_is_whole)
 
 ## Test async code
 
-Give `run` an `async def` as the target, and write the test itself as a plain `def`.
+Give `run` an `async def` as the target, and write the test itself as a plain `def`. An async generator can be the target too: its items are in `result.return_value`, as a list.
 
-- **Count what is open inside `target`, before it returns.** When the event loop ends, it closes what was left open, and it looks as if the code had done it.
+- **Count what is open before the event loop ends**, in a target that calls the function under test and then counts. When the loop ends, it closes what was left open, and it looks as if the code had done it.
 - **To have tasks take turns, wait in the fake.** Put `await asyncio.sleep(0)` in its methods. Without it, tasks that should overlap run one after the other.
 - **Where a failure can leave the code waiting, set a time limit**, such as `async with asyncio.timeout(5):` in `target`. The test then fails and names the run, rather than hang. For code that is not async, use [pytest-timeout](https://pypi.org/project/pytest-timeout/).
 

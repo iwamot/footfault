@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from footfault._asserts import Asserts
-from footfault._runs import _RESULT, Result, _brief, _here, _story, count_assertion
+from footfault._runs import Result, _brief, _here, _story, count_assertion, ending
 
 # How many lines of a run's log the report shows; the last ones, which are
 # the nearest to what the assertion saw.
@@ -191,7 +191,7 @@ def _told[R](result: Result[R], error: BaseException, logged: list[str]) -> list
     lines = [
         str(result),
         *_story(result, here),
-        f"the target returned {_brief(result.return_value, _RESULT)}",
+        ending(result),
     ]
     if logged:
         left_out = len(logged) - _LOG_LINES

@@ -78,16 +78,17 @@ def test_a_report_is_stored_whole_or_not_at_all():
             assert store.objects == {}
 
     check(
-        run(lambda: save_report(store), patches, reset=[store]),
+        run(save_report, args=[store], patches=patches, reset=[store]),
         true_means_both_are_stored,
         false_means_neither_is_stored,
     )
 ```
 
 - An assertion is a function that takes `result` and asserts, named after what must hold. `check` calls each after every run. A failing test names the assertions that broke, and tells the first run that broke each.
-- Assert on `result.return_value`, which is what the target returned, and on what the run left behind.
+- The target is the function under test. `args` and `kwargs` are what to call it with. Where a run uses an argument up, such as a message half sent, give `args` a function, async or not, that makes the list anew for every run.
+- Assert on `result.return_value`, which is what the target returned, on `result.raised`, which is what it raised or `None`, and on what the run left behind.
 - Leave out the runs an assertion says nothing about with `if`, and only those: an assertion is reported as not checked when no run gets to one of its `assert`s. So use `assert`, not `pytest.fail` under an `if`. One that some parameters of the test cannot reach is given to `check` for the others only.
-- An exception the target lets out ends the test. Where raising is right, catch it in the target and return it.
+- An exception the target raises ends the test unless it looks at it. Where raising is right, say so: `assert isinstance(result.raised, OSError)`.
 - `result.failed_calls(to=store.delete)` is the calls to `delete` that failed, and `len(result.calls(to=store.put))` counts the calls to `put`, failed or not.
 - `check` returns how many runs there were, to compare with how many the test is to make.
 - For a single assertion, a loop does as well: `for result in run(...): assert ..., result`.
