@@ -5,9 +5,9 @@
 
 Test what your code does when the calls it makes to the outside world fail.
 
-You name the outside calls (a subprocess, an HTTP request, a write to a bucket) and the ways each can fail. footfault runs your code once with nothing failing to see which calls it makes, then runs it again for each call and each way it can fail. Your test checks, after every run, what the code promises whatever fails: nothing is left open, nothing is sent twice, a failure is reported as one.
+You name the outside calls, such as a subprocess, an HTTP request, or a write to a bucket, and the ways each can fail. footfault runs your code once with nothing failing, then again for each call and each way it can fail. After every run, your test checks what must hold: nothing is left open, nothing is sent twice, a failure is reported as one.
 
-You do not pick the calls to fail, so a call added to the code later is tested too.
+You do not pick which call fails, so a call added to the code later is tested too.
 
 ## Quick start
 
@@ -15,11 +15,9 @@ You do not pick the calls to fail, so a call added to the code later is tested t
 pip install footfault
 ```
 
-It needs Python 3.12 or later and nothing else, and works with pytest, unittest, or any other test runner.
+It needs Python 3.12 or later, and works with pytest, unittest, or any other test runner.
 
-`publish` puts two objects in a bucket. It promises that both are there when it returns `True`, and neither when it returns `False`.
-
-In the test, a `Patch` is an outside call with the ways it can fail, and `run` runs the code, its target, once with nothing failing and then once for each failure. After each run, `result.return_value` is what the target returned.
+`publish` puts two objects in a bucket. It promises that both are there when it returns `True`, and neither when it returns `False`. The test says which outside call can fail with `Patch`, and `run` calls the target, your code, once for each failure:
 
 ```python
 from footfault import Failure, Patch, run
@@ -55,7 +53,7 @@ def test_publish_leaves_all_or_nothing():
         assert bucket.objects == ({"a", "b"} if result.return_value else set())
 ```
 
-Save it as `test_publish.py` and run `pytest test_publish.py`. `publish` runs three times: with nothing failing, with the first `put` failing, and with the second. The last one breaks the promise:
+Run it with `pytest test_publish.py`. `publish` runs three times: with nothing failing, with the first `put` failing, and with the second. The last one breaks the promise:
 
 ```text
 E           AssertionError: assert {'a'} == set()
@@ -67,7 +65,7 @@ E           footfault: after that: no more calls
 E           footfault: the target returned False
 ```
 
-The second `put` failed (calls are counted from 0), and the code never deleted `"a"`. With the clean-up added, every run passes:
+The second `put` failed (calls are counted from 0), and `"a"` was never deleted. With a clean-up, every run passes:
 
 ```python
 def publish(bucket):
@@ -85,60 +83,37 @@ def publish(bucket):
 
 ## Writing a test
 
-A test has three parts: the outside calls, the ways they fail, and what must hold.
+### Name the calls and how they fail
 
 ```python
-import subprocess
-
-from footfault import Failure, Patch, run
-
-import mytool
-
 RUN = Patch(
     subprocess.run,
     fake=lambda args, **_: subprocess.CompletedProcess(args, 0, "", ""),
     failures=[
-        Failure(subprocess.CompletedProcess([], 1, "", "boom"), label="exit 1"),
         Failure(subprocess.TimeoutExpired("uv", 180)),
         Failure(FileNotFoundError),
+        Failure(subprocess.CompletedProcess([], 1, "", "boom"), label="exit 1"),
     ],
 )
-
-
-def test_every_failing_call_is_reported_not_raised():
-    for result in run(lambda: mytool.audit("uv.lock"), [RUN]):
-        assert result.return_value.exit_code in (0, 2)
 ```
 
-**`Patch(function, fake=, failures=)`** is an outside call: the function or the method itself, which is replaced while the code runs, however the code imports it. `fake` is called with the call's arguments, and returns what the call returns when it does not fail. Without it, the real one is called: leave it out for a method of a fake you wrote, or for a file in a temporary directory. Async functions, generators, and context managers work too.
+A `Patch` takes the function or the method itself, and replaces it however the code imports it. `fake` answers when the call does not fail. Leave it out to call the real one, such as a method of a fake you wrote.
 
-**A failure** is one way the call fails:
+A `Failure` takes what happens instead:
 
 | | |
 |---|---|
-| `Failure(TimeoutError)`, `Failure(httpx.ReadTimeout("timed out"))` | An exception, or the class of one: the call raises it. |
-| `Failure(half_written)` | A function: it runs in place of the call, with its arguments. |
-| `Failure(httpx.Response(503))` | Anything else: the call returns it, for failures reported in the return value. |
-| `label="exit 1"` | Added to any of these: how the failure is named in the output, in place of the exception, the value, or the name of the function. |
-| `when=lambda args, **_: args[0] == "git"` | Added to any of these: only the calls for which this is true fail. Here, only `git` among the programs that `subprocess.run` runs. |
+| `Failure(TimeoutError)` | An exception, or the class of one, is raised. |
+| `Failure(httpx.Response(503))` | A value is returned. |
+| `Failure(half_written)` | [A function of your own](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#write-a-failure-of-your-own) runs in place of the call. |
 
-For a call that does part of its work, such as a file written halfway, [write a failure of your own](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#write-a-failure-of-your-own).
+`label` names the failure in the output, and `when` picks the calls it applies to.
 
-**`run(target, patches, reset=)`** calls `target` once per run and yields a `Result` after each, the one with nothing failing first. `reset` lists what to put back ahead of every run: a fake, or a function that does it, as in `reset=[bucket, lookup.cache_clear]`. If `target` returns a coroutine, `run` runs it, so the test itself is a plain function.
+### Say what must hold
 
-**What must hold** is what you assert in the loop, on `result.return_value` (what `target` returned) and on what the run left behind. An exception that `target` lets out ends the test, naming the run. Where raising is right, catch it in `target` and return it:
+`run` yields a `Result` after each run. Look at `result.return_value`, which is what the target returned, and at what the run left behind.
 
-```python
-def target():
-    try:
-        return load_config(client)
-    except ConfigError as error:
-        return error
-```
-
-An assertion can depend on what failed: `if not result.failed_calls(to=bucket.delete):` skips the runs in which a call to `delete` failed.
-
-**Several assertions** can be checked on the same runs. Write each as a function named after what must hold, and give them to `check`. Here are the two promises of `publish` from the quick start:
+To check several promises, write each as a function and give them to `check`. These are the two of `publish`:
 
 ```python
 from footfault import check
@@ -166,28 +141,37 @@ def test_publish_keeps_its_promises():
     )
 ```
 
-`check` calls every assertion after every run, and a test that fails [names the assertions that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-the-assertions). Leave out the runs an assertion says nothing about with `if`: an assertion that gets to its `assert` in no run is reported too.
+A failing test [names the promises that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-the-assertions).
 
-**Retries, clean-ups, and error messages** are called only after a failure. They are failed too: a call the code tries again fails once, and in another run until the code gives up.
+- **`reset`** lists what to put back ahead of each run: a fake, or a function that does it, such as `lookup.cache_clear`.
+- **When what must hold depends on what failed**, ask the result: `if not result.failed_calls(to=bucket.delete):`.
+- **Where raising is right**, catch the exception in the target and return it. One that gets out ends the test.
+- **Async code works too.** Give an `async def` as the target, and write the test as a plain function.
 
-**Several calls to one patched function**, such as a search of each store, fail one at a time, and then all in one run, as when the service is down.
+### What gets failed
 
-**To see what is tested**, print the first result: `print(next(run(target, patches)).explain())` lists the calls that the other runs fail, and the files, programs, and connections the code used that you gave no patch for. `pytest -v` ends with how many runs each test made, and what they failed.
+Each call fails on its own. Retries, clean-ups, and error reports, which are called only after a failure, fail too. When several calls are to one function, they also fail all at once, as when a service is down.
+
+To see the calls, and what the code used that you gave no patch for:
+
+```python
+print(next(run(target, patches)).explain())
+```
 
 ## Going further
 
-| Read | When |
+| | |
 |---|---|
-| `python -m footfault guide` | You want the steps of writing a test, from finding the promises to checking that the test can fail. It prints them, for the version installed |
-| `python -m footfault untested` | You want to know where to aim the next test. After the tests ran under coverage, as with `pytest --cov`, it lists each `except` that no test entered. |
-| [Examples](https://github.com/iwamot/footfault/blob/main/docs/examples.md) | You want a whole test to start from: an HTTP client, a script that runs programs (with unittest), an async bot |
-| [Writing tests that find bugs](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md) | You are choosing the failures and the assertions, or reading what a failing test shows |
-| [Patches](https://github.com/iwamot/footfault/blob/main/docs/patches.md) | The calls are async, streams, or made from threads; a call is not replaced; or you got `InconsistentCallsError` or `NoCallToFailError` |
-| [Reference](https://github.com/iwamot/footfault/blob/main/docs/reference.md) | You want to know exactly what an argument or an attribute does |
+| [Examples](https://github.com/iwamot/footfault/blob/main/docs/examples.md) | Whole tests to start from: an HTTP client, a script that runs programs, an async bot |
+| [Writing tests that find bugs](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md) | Choosing failures and assertions, and reading a failing test |
+| [Patches](https://github.com/iwamot/footfault/blob/main/docs/patches.md) | Async code, threads, and streams, and what to do about `NoCallToFailError` and `InconsistentCallsError` |
+| [Reference](https://github.com/iwamot/footfault/blob/main/docs/reference.md) | Every argument and attribute |
+| `python -m footfault guide` | The steps of writing a test, printed for you or your coding agent |
+| `python -m footfault untested` | Each `except` that no test entered, from the data of `pytest --cov` |
 
 ## What it finds
 
-In a study of failures that took distributed systems down, "the majority of catastrophic failures could easily have been prevented by performing simple testing on error handling code" ([Yuan et al., OSDI '14](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/yuan)). These are kinds of bug footfault has found in real code:
+In a study of failures that took distributed systems down, "the majority of catastrophic failures could easily have been prevented by performing simple testing on error handling code" ([Yuan et al., OSDI '14](https://www.usenix.org/conference/osdi14/technical-sessions/presentation/yuan)). footfault has found these in real code:
 
 - **Something left open** when the code stops early because a later call failed. ([collmbo#1313](https://github.com/iwamot/collmbo/pull/1313))
 - **One failure taken for another**: a dropped connection was taken to mean that a credential was revoked, and the credential was deleted. ([collmbo#1315](https://github.com/iwamot/collmbo/pull/1315), [collmbo#1320](https://github.com/iwamot/collmbo/pull/1320))
@@ -199,7 +183,7 @@ In a study of failures that took distributed systems down, "the majority of cata
 ## How it compares
 
 - **A mock with a side effect** fails the call you name in the scenario you wrote. footfault finds the calls by running the code, and fails every one.
-- **Property-based testing**, as with Hypothesis, varies the inputs. footfault varies what fails, and always makes the same runs. The two combine: loop over the inputs, and call `run` for each.
+- **Property-based testing**, as with Hypothesis, varies the inputs. footfault varies what fails. The two combine: call `run` for each input.
 - **Chaos tools** break the network or a service around a running system. footfault works inside a test, on your code alone.
 
 SQLite is tested this way: [its tests](https://sqlite.org/testing.html) make the first memory allocation or disk operation fail, then the second, and so on: once alone, and once with every later one failing too.
