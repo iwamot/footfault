@@ -16,7 +16,7 @@ from footfault._cases import (
     raises,
     returns,
 )
-from footfault._promises import check, only_when
+from footfault._promises import check
 from footfault._restores import restores
 
 try:
@@ -34,7 +34,6 @@ __all__ = [
     "__version__",
     "cases",
     "check",
-    "only_when",
     "raises",
     "restores",
     "returns",

@@ -17,7 +17,7 @@ import json
 
 import httpx
 
-from footfault import Boundary, cases, check, only_when, raises, returns
+from footfault import Boundary, cases, check, raises, returns
 
 
 class OrderFailed(Exception):
@@ -92,21 +92,20 @@ def test_an_order_gets_through_or_says_whether_it_may_have_been_placed():
         assert shop.orders in ({}, {"k1": "tea"})
 
     def an_outage_that_passes_leaves_the_caller_with_the_order(case):
-        only_when(passed(case))
-        assert case.result == "k1"
+        if passed(case):
+            assert case.result == "k1"
 
     def an_order_the_caller_has_is_held_by_the_shop(case):
-        only_when(case.result == "k1")
-        assert shop.orders == {"k1": "tea"}
+        if case.result == "k1":
+            assert shop.orders == {"k1": "tea"}
 
     def a_failure_that_stays_fails_the_order(case):
-        only_when(case.failure is not None and not passed(case))
-        assert isinstance(case.result, OrderFailed)
+        if case.failure is not None and not passed(case):
+            assert isinstance(case.result, OrderFailed)
 
     def an_order_that_failed_but_is_held_is_said_to_be_uncertain(case):
-        only_when(case.result != "k1")
-        only_when(shop.orders)
-        assert isinstance(case.result, OrderUncertain)
+        if case.result != "k1" and shop.orders:
+            assert isinstance(case.result, OrderUncertain)
 
     check(
         cases(order, [create], before=shop.orders.clear),

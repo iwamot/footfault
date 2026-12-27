@@ -29,6 +29,18 @@ _EVENTS = _MONITORING.events
 _IDS = (4, 3, 5, 2, 1, 0)
 
 
+def taken_tool() -> int:
+    """Take a place of `sys.monitoring`, to be given back with `free_tool_id`."""
+    free = next((each for each in _IDS if _MONITORING.get_tool(each) is None), None)
+    if free is None:
+        raise RuntimeError(
+            "footfault follows the code with `sys.monitoring`, and other tools have"
+            " taken every place it has."
+        )
+    _MONITORING.use_tool_id(free, "footfault")
+    return free
+
+
 class Paths:
     """Keeps the paths taken in the files that are not known to be others'."""
 
@@ -39,14 +51,7 @@ class Paths:
 
     def watch(self) -> None:
         """Keep the paths taken from now on, in any thread, until `unwatch`."""
-        free = next((each for each in _IDS if _MONITORING.get_tool(each) is None), None)
-        if free is None:
-            raise RuntimeError(
-                "`cases` follows the code with `sys.monitoring`, and other tools have"
-                " taken every place it has."
-            )
-        _MONITORING.use_tool_id(free, "footfault")
-        self._id = free
+        self._id = free = taken_tool()
         for event, callback in self._callbacks().items():
             _MONITORING.register_callback(free, event, callback)
         _MONITORING.set_events(free, sum(self._callbacks()))

@@ -349,7 +349,7 @@ def test_the_promises_a_passing_test_checked_are_listed_when_pytest_is_more_verb
     pytester.makepyfile(
         test_it=SETTING
         + """
-from footfault import check, only_when
+from footfault import check
 
 
 def a_failed_publish_says_so(case):
@@ -357,8 +357,8 @@ def a_failed_publish_says_so(case):
 
 
 def a_second_put_that_timed_out_says_so(case):
-    only_when(case.failed_at == 1 and "TimeoutError" in str(case.failure))
-    assert case.result is False
+    if case.failed_at == 1 and "TimeoutError" in str(case.failure):
+        assert case.result is False
 
 
 def every_publish_ends(case):

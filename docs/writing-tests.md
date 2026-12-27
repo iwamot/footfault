@@ -182,7 +182,7 @@ Some habits help:
 - **Say how each kind of failure must end.** "The reply is whole, or it ends with a note" is kept by code that retries what it should not. Write a promise for each: `len(case.failed("send")) == 1` is a failure that passed, and more than one is one that stayed. To tell kinds apart, keep the failures in names and look at `case.failure is TIMED_OUT`. The [HTTP example](examples.md#an-http-client-that-retries) does both.
 - **Say one promise in each function.** An assertion of several is named after none of them, and the first to break hides the others. [Give each a name and check them together](#check-the-promises).
 - **Allow for a lost answer, where nothing can be done about it.** After a failure with `answered=True`, the work may be there or not, and the code cannot know. Allow both only if it can neither check nor undo the work. Code that tells a guest the booking failed can still cancel the room.
-- **Leave out runs in which the promise cannot hold, and no others.** If deleting a file is what failed, the file is still there: `only_when(not case.failed("unlink"))`. Leaving out every run with several failures would hide bugs.
+- **Leave out runs in which the promise cannot hold, and no others.** If deleting a file is what failed, the file is still there: `if not case.failed("unlink"):`. Leaving out every run with several failures would hide bugs.
 - **Read a database through another connection.** The one the code used also sees what it never committed.
 - **Do a second go in `target`.** Once a run has ended, the calls are the real ones again. To check that the code recovers when it is run once more, have `target` run it twice.
 - **Look at every call that failed.** More than one can. `case.failed_calls` has them all; `case.failure` is only the first.
@@ -198,9 +198,8 @@ def test_the_backup_when_a_call_fails():
         assert (case.result == 0) == is_backed_up()
 
     def a_failed_backup_leaves_no_dump(case):
-        only_when(case.result != 0)
-        only_when(not case.failed("unlink"))
-        assert not dumps()
+        if case.result != 0 and not case.failed("unlink"):
+            assert not dumps()
 
     check(
         cases(main, boundaries, before=reset),
@@ -232,8 +231,9 @@ E       assert not ['shop.dump']
 ```
 
 - **What that run logged is shown with it**, its last 20 lines, and for a logged exception its last line. The log pytest captures is of every run.
-- **`only_when` leaves out the runs a promise says nothing about**, as `if` does in a loop. [Leave out no others.](#shapes-of-promises)
-- **A promise left with no run is reported**, as `not checked`. It passed without looking at anything: the failure it is about is not among those listed.
+- **Leave out the runs a promise says nothing about** with `if`, [and no others](#shapes-of-promises). A run counts for a promise when it got to an `assert` in it.
+- **A promise that got to none in any run is reported**, as `not checked`. It passed without looking at anything: the failure it is about is not among those listed, its condition is wrong, or it loops over nothing.
+- **Say what must hold with `assert`**, rather than with a `pytest.fail` under an `if`. A run in which that is not called does not count. [What else counts.](reference.md#checkruns-promises)
 - **To compare with the run in which nothing fails**, take it first: `runs = cases(...)`, `whole = next(runs).result`, then `check(runs, ...)`.
 - **To be sure how many runs were made**, compare what `check` returns, the number of runs it was given: `assert check(runs, ...) == 2 * len(FAILURES)`.
 - **`pytest.fail`, and a `pytest.raises` in which nothing was raised,** break a promise as an `assert` that fails does.
@@ -241,7 +241,7 @@ E       assert not ['shop.dump']
 - **A helper of your own named `check`** hides this one in the test file. Give it another name.
 - **For a single promise, a loop does as well**: `for case in cases(...): assert ..., case`. It ends at the first run that breaks the promise, unless [each run is a subtest](#see-every-run-that-breaks-a-promise).
 
-**A promise that some parameters of the test cannot reach** is given to `check` for the others only. With `only_when` alone it would be reported as `not checked` where there is no file to download:
+**A promise that some parameters of the test cannot reach** is given to `check` for the others only. Otherwise it is reported as `not checked` where there is no file to download:
 
 ```python
 @pytest.mark.parametrize("files", [[], ["notes.txt"]])
@@ -267,8 +267,8 @@ def ending(case):
 
 
 def a_failed_backup_leaves_no_dump(case):
-    only_when(ending(case) == "failed")
-    assert not dumps()
+    if ending(case) == "failed":
+        assert not dumps()
 
 
 def no_backup_is_claimed_that_is_not_there(case):
@@ -283,8 +283,8 @@ def nothing_is_left_open(slack):
         assert not slack.open
 
     def the_reaction_comes_off(case):
-        only_when(not case.failed("reactions_remove"))
-        assert not slack.reacted
+        if not case.failed("reactions_remove"):
+            assert not slack.reacted
 
     return no_message_is_left_streaming, the_reaction_comes_off
 
@@ -410,7 +410,7 @@ A passing test does not show whether a path was reached. Five checks do:
   test_backup.py::test_the_exit_code_is_true: 13 runs, failing subprocess.run x9, os.replace x3, Path.unlink x0
   ```
 
-- **Run pytest with `-vv`.** Each promise given to `check` follows, with the runs it was checked on. One about a single failure is checked on few. One meant for most runs that is checked on few leaves too many out with `only_when`:
+- **Run pytest with `-vv`.** Each promise given to `check` follows, with the runs it was checked on. One about a single failure is checked on few. One meant for most runs that is checked on few leaves too many out:
 
   ```text
   test_backup.py::test_a_failed_backup_leaves_no_file: 13 runs, failing subprocess.run x9, os.replace x3
