@@ -47,7 +47,7 @@ def test_a_case_gives_the_calls_to_a_boundary_that_failed():
 
     seen = [
         [names(case.failed(which)) for which in ("put", to_store, to_mirror, drop)]
-        for case in cases(target, boundaries, second_failures=True)
+        for case in cases(target, boundaries)
     ]
 
     assert seen == [
@@ -55,7 +55,6 @@ def test_a_case_gives_the_calls_to_a_boundary_that_failed():
         [["a"], ["a"], [], []],
         [["b"], [], ["b"], []],
         [["a"], ["a"], [], ["a"]],
-        [["b"], [], ["b"], ["a"]],
     ]
 
 
@@ -72,7 +71,8 @@ def test_a_case_gives_every_call_to_a_boundary():
             try:
                 store.put(name)
             except OSError:
-                store.put(name)
+                with contextlib.suppress(OSError):
+                    store.put(name)
             mirror.put(name.upper())
 
     def names(calls: list[Call]) -> list[object]:
@@ -87,6 +87,7 @@ def test_a_case_gives_every_call_to_a_boundary():
         [["a", "A", "b", "B"], ["a", "b"], ["A", "B"], []],
         [["a", "a", "A", "b", "B"], ["a", "a", "b"], ["A", "B"], []],
         [["a", "A", "b", "b", "B"], ["a", "b", "b"], ["A", "B"], []],
+        [["a", "a", "A", "b", "B"], ["a", "a", "b"], ["A", "B"], []],
     ]
 
 
@@ -275,12 +276,12 @@ def test_the_first_value_that_cannot_be_built_is_told_as_it_was_raised(
                 if not caught_by_code:
                     raise
 
-    lost = returns("lost", unbuilt, lasting=True)
+    lost = returns("lost", unbuilt)
 
     with pytest.raises(KeyError) as caught:
         list(cases(target, [Boundary(outside, "read", failures=[lost])]))
 
-    assert len(raised) == (2 if caught_by_code else 1)
+    assert len(raised) == 1
     assert caught.value is raised[0]
     assert len(caught.value.__notes__) == 4
     if not caught_by_code:

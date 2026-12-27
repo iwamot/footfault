@@ -42,13 +42,6 @@ def test_failures_that_are_not_ones_are_told_how_to_be_given(given: object):
         untyped(Boundary)(SimpleNamespace(), "get", failures=given)
 
 
-def test_a_misspelt_second_failures_is_refused():
-    api = SimpleNamespace(get=lambda: None)
-
-    with pytest.raises(ValueError, match="`second_failures` is True, False, or 'all'"):
-        untyped(cases)(api.get, [Boundary(api, "get")], second_failures="All")
-
-
 def test_asking_for_a_boundary_by_what_is_shown_is_told_its_name():
     api = SimpleNamespace(get=lambda: None)
     case = next(cases(lambda: api.get(), [Boundary(api, "get")]))

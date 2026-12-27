@@ -16,4 +16,4 @@ jobs:
       cancel-in-progress: true
     uses: iwamot/workflows/.github/workflows/compatibility-python.yml@dcd8f2960110c81d3d646e4fa3da32c9e93830fa # v8.25.1
     with:
-      python-versions: '["3.11","3.12","3.13","3.14","3.15"]'
+      python-versions: '["3.12","3.13","3.14","3.15"]'

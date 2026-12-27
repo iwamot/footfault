@@ -21,8 +21,7 @@ import itertools
 import os
 import sys
 import weakref
-from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -353,10 +352,10 @@ STREAMS = [name for name, style in CALLS.items() if style == "stream"]
 
 FAILURES = [
     failing
-    for lasting, answered in itertools.product([False, True], repeat=2)
+    for answered in (False, True)
     for failing in (
-        raises(Refused, lasting=lasting, answered=answered),
-        returns("bad", lambda: "bad", lasting=lasting, answered=answered),
+        raises(Refused, answered=answered),
+        returns("bad", lambda: "bad", answered=answered),
     )
 ]
 
@@ -400,19 +399,13 @@ Met = tuple[str, int | None, Failure | None]
 class ByHand:
     """The calls, with the failures at the positions in `plan` put in."""
 
-    def __init__(self, log: list[str], plan: Sequence[tuple[int, Failure]]) -> None:
+    def __init__(self, log: list[str], plan: Mapping[int, Failure]) -> None:
         self.answers = answers(log)
         self.plan = plan
         self.made: list[Met] = []
 
     def meets(self, name: str, step: int | None = None) -> Failure | None:
-        at = len(self.made)
-        met = None
-        for fails_at, failure in self.plan:
-            gone = failure.lasting and fails_at < at
-            if fails_at == at or (gone and self.made[fails_at][0] == name):
-                met = failure
-                break
+        met = self.plan.get(len(self.made))
         self.made.append((name, step, met))
         return met
 
@@ -573,42 +566,23 @@ class Service:
 
 setattr(Service, "break", lambda self: None)
 
-Planned = tuple[tuple[int, Failure], ...]
-Run = tuple[Planned, list[str], list[Met]]
+Run = tuple[list[str], list[Met]]
 
 
-def expected_cases(
-    program: Sequence[Step], failures: dict[str, list[Failure]]
-) -> list[Run]:
-    """Every case with one or two failures, in the order promised."""
+def by_hand(program: Sequence[Step], plan: Mapping[int, Failure]) -> Run:
+    log: list[str] = []
+    hand = ByHand(log, plan)
 
-    def by_hand(*plan: tuple[int, Failure]) -> Run:
-        log: list[str] = []
-        hand = ByHand(log, plan)
+    async def run() -> None:
+        asyncio.get_running_loop().set_default_executor(AtOnce())
+        await run_all(program, hand.calls().__getitem__, log)
 
-        async def run() -> None:
-            asyncio.get_running_loop().set_default_executor(AtOnce())
-            await run_all(program, hand.calls().__getitem__, log)
-
-        asyncio.run(run())
-        return plan, log, hand.made
-
-    happy = by_hand()
-    expected = [happy]
-    for at, (name, _, _) in enumerate(happy[2]):
-        for failure in failures[name]:
-            first = by_hand((at, failure))
-            expected.append(first)
-            for then_at, (then, _, _) in enumerate(first[2][at + 1 :], at + 1):
-                if not (failure.lasting and then == name):
-                    expected += [
-                        by_hand((at, failure), (then_at, then_failure))
-                        for then_failure in failures[then]
-                    ]
-    return expected
+    asyncio.run(run())
+    return log, hand.made
 
 
 def test_every_case_is_the_run_with_its_failures_put_in_by_hand():
+    failing_more = 0
     for number in PROGRAMS:
         choices = Choices(number)
         failures = {
@@ -616,11 +590,8 @@ def test_every_case_is_the_run_with_its_failures_put_in_by_hand():
             for name in CALLS
         }
         program = program_of(choices)
-        # Those failing two calls come once every call has failed alone.
-        expected = sorted(
-            expected_cases(program, failures), key=lambda run: len(run[0])
-        )
-        if not any(failures[name] for name, _, _ in expected[0][2]):
+        happy = by_hand(program, {})
+        if not any(failures[name] for name, _, _ in happy[1]):
             continue
         log: list[str] = []
         service = Service()
@@ -638,37 +609,29 @@ def test_every_case_is_the_run_with_its_failures_put_in_by_hand():
             await run_all(program, functools.partial(getattr, service), log)
             return list(log)
 
-        def runs(
-            second_failures: bool,
-            target: Callable[[], Coroutine[object, object, list[str]]] = target,
-            boundaries: Sequence[Boundary] = boundaries,
-            log: list[str] = log,
-        ) -> list[Run]:
-            return [
-                (
-                    tuple(
-                        (at, failure)
-                        for at, failure in (
-                            (case.failed_at, case.failure),
-                            (case.then_at, case.then_failure),
-                        )
-                        if at is not None and failure is not None
-                    ),
-                    case.result,
-                    [(c.boundary.name, c.step, c.failure) for c in case.calls],
-                )
-                for case in cases(
-                    target,
-                    boundaries,
-                    before=log.clear,
-                    second_failures="all" if second_failures else False,
-                )
-            ]
+        runs = [
+            (case.result, [(c.boundary.name, c.step, c.failure) for c in case.calls])
+            for case in cases(target, boundaries, before=log.clear)
+        ]
 
         shown = f"program {number}: {program}, {failures}"
-        assert runs(second_failures=True) == expected, shown
-        alone = [run for run in expected if len(run[0]) < 2]
-        assert runs(second_failures=False) == alone, shown
+        # Every call fails alone in every way first.
+        alone = [
+            by_hand(program, {at: failure})
+            for at, (name, _, _) in enumerate(happy[1])
+            for failure in failures[name]
+        ]
+        assert runs[: 1 + len(alone)] == [happy, *alone], shown
+        plans = [
+            {at: failure for at, (_, _, failure) in enumerate(made) if failure}
+            for _, made in runs
+        ]
+        for run, plan in zip(runs, plans, strict=True):
+            assert run == by_hand(program, plan), shown
+        assert all(len(plan) > 1 for plan in plans[1 + len(alone) :]), shown
+        assert len({tuple(plan.items()) for plan in plans}) == len(plans), shown
+        failing_more += len(plans) - 1 - len(alone)
+    assert failing_more
 
 
 @dataclass(frozen=True)
@@ -684,7 +647,6 @@ class Attempt:
 
 # A call by its name, and whether a failure brought it about.
 How = Literal["", "retrying", "recovering"]
-Made = tuple[str, How]
 
 
 def attempts_of(choices: Choices) -> list[Attempt]:
@@ -704,91 +666,72 @@ RECOVERED = ("fetch", "store", "notify")
 
 def attempted(
     program: Sequence[Attempt],
-    call: Callable[[str, How], None],
+    call: Callable[[int, str, How], None],
 ) -> None:
     skips = 0
-    for step in program:
+    for at, step in enumerate(program):
         if skips:
             skips -= 1
             continue
         for time in range(step.times):
             try:
-                call(step.name, "retrying" if time else "")
+                call(at, step.name, "retrying" if time else "")
             except Refused:
                 continue
             break
         else:
             for name in step.recover:
                 with contextlib.suppress(Refused):
-                    call(name, "recovering")
+                    call(at, name, "recovering")
             skips = step.skips
 
 
-def made_by_hand(program: Sequence[Attempt], lasting: bool, *failed: int) -> list[Made]:
-    """The calls made when those at `failed` fail."""
-    made: list[Made] = []
-    gone: set[str] = set()
-
-    def call(name: str, brought_about: How) -> None:
-        fails = len(made) in failed
-        made.append((name, brought_about))
-        if fails and lasting:
-            gone.add(name)
-        if fails or name in gone:
-            raise Refused
-
-    attempted(program, call)
-    return made
+def noted(
+    made: list[tuple[int, How]], service: object, step: int, name: str, how: How
+) -> None:
+    made.append((step, how))
+    getattr(service, name)()
 
 
-def any_taken_for_another(happy: Sequence[Made], after: Sequence[Made]) -> bool:
-    """Whether a call the failure brought about is promised to be taken for one
-    made without it: one the failure left out, or an earlier call alike. Only a
-    retry can be, as what a recovery calls is called from a line of its own."""
-    after = [(name, how) for name, how in after if how != "recovering"]
-    own = Counter(name for name, brought_about in after if not brought_about)
-    left_out = Counter(name for name, _ in happy) - own
-    seen: set[str] = set()
-    for name, brought_about in after:
-        if not brought_about:
-            seen.add(name)
-        elif name in seen or left_out[name]:
-            return True
-    return False
-
-
-def test_a_second_failure_meets_each_call_the_first_brought_about():
+def test_what_code_does_about_a_failure_fails_somewhere():
+    """Whatever the code does only once something has failed is failed in some run,
+    and each call it tries again fails, in some run, on every try."""
     for number in PROGRAMS:
         choices = Choices(number)
         program = attempts_of(choices)
-        lasting = choices.of((True, False))
         service = SimpleNamespace(**dict.fromkeys(RECOVERED, lambda: None))
-        failures = [raises(Refused, lasting=lasting)]
-        boundaries = [Boundary(service, name, failures=failures) for name in RECOVERED]
+        boundaries = [
+            Boundary(service, name, failures=[raises(Refused)]) for name in RECOVERED
+        ]
 
         def target(
             program: Sequence[Attempt] = program, service: object = service
-        ) -> None:
-            attempted(program, lambda called, _: getattr(service, called)())
+        ) -> list[tuple[int, How]]:
+            made: list[tuple[int, How]] = []
+            attempted(program, functools.partial(noted, made, service))
+            return made
 
-        runs = [
-            ((case.failed_at, case.then_at), [c.boundary.name for c in case.calls])
-            for case in cases(target, boundaries, second_failures=True)
-        ]
+        runs = list(cases(target, boundaries))
 
-        happy = made_by_hand(program, lasting)
-        for at, (failed, _) in enumerate(happy):
-            first = made_by_hand(program, lasting, at)
-            after = first[at + 1 :]
-            if any_taken_for_another(happy[at + 1 :], after):
-                continue
-            expected = [((at, None), [name for name, _ in first])]
-            for then_at, (then, brought_about) in enumerate(after, at + 1):
-                if brought_about and not (lasting and then == failed):
-                    second = made_by_hand(program, lasting, at, then_at)
-                    expected.append(((at, then_at), [name for name, _ in second]))
-            shown = f"program {number}: {program}, lasting {lasting}, call {at} failing"
-            assert [run for run in runs if run[0][0] == at] == expected, shown
+        shown = f"program {number}: {program}"
+        made: set[How] = set()
+        failed: set[How] = set()
+        for case in runs:
+            for (_, how), call in zip(case.result, case.calls, strict=True):
+                made.add(how)
+                if call.failure is not None:
+                    failed.add(how)
+        assert made == failed, shown
+        for step, attempt in enumerate(program):
+            tries = [
+                [
+                    call.failure is not None
+                    for (at, how), call in zip(case.result, case.calls, strict=True)
+                    if at == step and how != "recovering"
+                ]
+                for case in runs
+            ]
+            assert [True] * attempt.times in tries, (shown, step)
 
 
 class Jobs:
@@ -823,7 +766,7 @@ JOBS = [
 
 @pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("first", JOBS)
-def test_a_second_failure_meets_what_the_task_that_met_the_first_does_about_it(
+def test_what_the_task_that_met_a_failure_does_about_it_is_failed_too(
     first: Sequence[tuple[int, bool]], answered: bool
 ):
     """Whatever turns the tasks take, which a failure changes."""
@@ -834,27 +777,24 @@ def test_a_second_failure_meets_what_the_task_that_met_the_first_does_about_it(
         async def target(second: Sequence[tuple[int, bool]] = second) -> None:
             await asyncio.gather(job(service, 0, first), job(service, 1, second))
 
-        runs = list(
-            cases(
-                target,
-                [Boundary(service, "ask", failures=[fails])],
-                second_failures=True,
-            )
-        )
-
-        met = [(case.failed_at, case.then_at) for case in runs if case.then_at]
-        brought_about = [
-            (case.failed_at, at)
-            for case in runs
-            if case.failed_at is not None and case.then_at is None
-            for at, call in enumerate(case.calls)
-            if call.args[2]
+        failed = [
+            [call.args for call in case.failed_calls]
+            for case in cases(target, [Boundary(service, "ask", failures=[fails])])
         ]
-        assert met == brought_about, second
+
+        # What another task does is never taken for what the failure led to.
+        assert all(len({args[:2] for args in run}) <= 1 for run in failed), second
+        for number, steps in enumerate((first, second)):
+            for step, (times, _) in enumerate(steps):
+                tries = [(number, step, how) for how in ("", "retrying")[:times]]
+                assert tries in failed, second
+        tells = any(tells for _, tells in (*first, *second))
+        told = any(args[2] == "telling" for run in failed for args in run)
+        assert told == tells, second
 
 
 @pytest.mark.parametrize("sent", [0, 1, 2])
-def test_a_second_failure_meets_what_other_tasks_do_about_the_first(sent: int):
+def test_what_other_tasks_do_about_a_failure_is_failed_too(sent: int):
     """A task that reports what others met makes its reports from the line it
     makes its other ones from."""
     service = SimpleNamespace(fetch=lambda: None, report=lambda text: None)
@@ -886,45 +826,13 @@ def test_a_second_failure_meets_what_other_tasks_do_about_the_first(sent: int):
     ]
 
     met = [
-        (case.failed_at, case.then_call.args)
-        for case in cases(target, boundaries, second_failures=True)
-        if case.then_call is not None
+        (case.failed_at, case.failed_calls[1].args)
+        for case in cases(target, boundaries)
+        if len(case.failed_calls) > 1
     ]
 
-    assert met == [(at, (text,)) for at in (0, 1) for text in ("failed", "retrying")]
-
-
-def test_the_later_of_two_calls_alike_is_the_one_made_without_the_failure():
-    """With one that lasts, code goes on to calls that fail and are recovered
-    from as well, so a note about it comes before the note always sent."""
-    service = SimpleNamespace(**dict.fromkeys(RECOVERED, lambda: None))
-
-    def target() -> None:
-        for recover in ([], ["notify"]):
-            with contextlib.suppress(Refused):
-                try:
-                    service.fetch()
-                except Refused:
-                    for name in recover:
-                        getattr(service, name)()
-        with contextlib.suppress(Refused):
-            service.notify()
-
-    boundaries = [
-        Boundary(service, name, failures=[raises(Refused, lasting=True)])
-        for name in ("fetch", "notify")
-    ]
-
-    first_failed = [
-        (case.then_at, [call.boundary.name for call in case.calls])
-        for case in cases(target, boundaries, second_failures=True)
-        if case.failed_at == 0
-    ]
-
-    assert first_failed == [
-        (None, ["fetch", "fetch", "notify", "notify"]),
-        (2, ["fetch", "fetch", "notify", "notify"]),
-    ]
+    # The second fetch that fails leads down no path that is new.
+    assert met == [(0, ("failed",)), (0, ("retrying",))]
 
 
 def left_over(expected: Sequence[str], after: Sequence[str]) -> list[int]:
@@ -954,7 +862,7 @@ ORDERS = [order for size in range(5) for order in itertools.product("ab", repeat
 
 
 @pytest.mark.parametrize("expected", ORDERS, ids="".join)
-def test_a_second_failure_meets_each_call_left_over(expected: Sequence[str]):
+def test_each_call_left_over_is_failed_too(expected: Sequence[str]):
     service = SimpleNamespace(**dict.fromkeys(("first", "a", "b"), lambda: None))
     boundaries = [
         Boundary(service, name, failures=[raises(Refused)])
@@ -973,9 +881,12 @@ def test_a_second_failure_meets_each_call_left_over(expected: Sequence[str]):
                     getattr(service, name)()
 
         failed = [
-            case.then_at
-            for case in cases(target, boundaries, second_failures=True)
+            [at for at, call in enumerate(case.calls) if call.failure is not None]
+            for case in cases(target, boundaries)
             if case.failed_at == 0
         ]
 
-        assert failed == [None, *(at + 1 for at in left_over(expected, after))], after
+        assert failed == [
+            [0],
+            *([0, at + 1] for at in left_over(expected, after)),
+        ], after

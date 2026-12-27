@@ -5,7 +5,6 @@ from __future__ import annotations
 import itertools
 from collections.abc import Callable, Sequence
 from types import SimpleNamespace
-from typing import Literal
 
 import pytest
 
@@ -55,30 +54,26 @@ def undone(run: Callable[[str], object]) -> object:
             return "not undone"
 
 
-@pytest.mark.parametrize("second", [False, True, "all"])
-@pytest.mark.parametrize("lasting", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("program", [once, retried, undone])
 def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
     program: Callable[[Callable[[str], object]], object],
     answered: bool,
-    lasting: tuple[bool, bool],
-    second: Literal["all"] | bool,
 ):
     """One function that runs two programs, whose failures say which program
     they are of, against a function for each."""
 
-    def failures(name: str, lasts: bool, *, told: bool) -> list[Failure]:
+    def failures(name: str, *, told: bool) -> list[Failure]:
         def when(given: str) -> bool:
             return given == name
 
         only = when if told else None
         return [
-            raises(Refused, lasting=lasts, answered=answered, when=only),
-            returns("bad", lambda: "bad", lasting=lasts, answered=answered, when=only),
+            raises(Refused, answered=answered, when=only),
+            returns("bad", lambda: "bad", answered=answered, when=only),
         ]
 
-    names = dict(zip(("git", "rsync"), lasting, strict=True))
+    names = ("git", "rsync")
     one = SimpleNamespace(run=nothing)
     each = SimpleNamespace(git=nothing, rsync=nothing)
     of_one = [
@@ -86,15 +81,12 @@ def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
             one,
             "run",
             failures=[
-                failure
-                for name, lasts in names.items()
-                for failure in failures(name, lasts, told=True)
+                failure for name in names for failure in failures(name, told=True)
             ],
         )
     ]
     of_each = [
-        Boundary(each, name, failures=failures(name, lasts, told=False))
-        for name, lasts in names.items()
+        Boundary(each, name, failures=failures(name, told=False)) for name in names
     ]
 
     def runs(
@@ -109,14 +101,13 @@ def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
         return [
             (
                 case.failed_at,
-                case.then_at,
                 [
                     (call.args, call.failure and call.failure.label)
                     for call in case.calls
                 ],
                 case.result,
             )
-            for case in cases(target, boundaries, second_failures=second)
+            for case in cases(target, boundaries)
         ]
 
     split = runs(lambda name: getattr(each, name)(name), of_each)

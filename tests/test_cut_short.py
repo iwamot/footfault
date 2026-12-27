@@ -65,26 +65,5 @@ def test_a_generator_ends_where_it_is_cut_short_with_the_value_it_is_given():
     ]
 
 
-def test_a_stream_that_lasts_in_being_cut_short_gives_nothing_more():
-    async def lines() -> AsyncIterator[str]:
-        yield "a"
-        yield "b"
-
-    api = SimpleNamespace(lines=lines)
-
-    async def target() -> list[list[str]]:
-        return [[line async for line in api.lines()] for _ in range(2)]
-
-    ends = raises(StopAsyncIteration, lasting=True)
-    runs = cases(target, [Boundary(api, "lines", failures=[ends])])
-    whole = ["a", "b"]
-
-    assert [case.result for case in runs] == [
-        [whole, whole],
-        *([got, []] for got in EACH_END[1:]),
-        *([whole, got] for got in EACH_END[1:]),
-    ]
-
-
 def test_a_failure_is_shown_as_its_label():
     assert str(raises(StopAsyncIteration)) == "StopAsyncIteration()"

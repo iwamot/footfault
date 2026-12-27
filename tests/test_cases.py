@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import ModuleType
-from typing import Literal, assert_type, cast
+from typing import assert_type, cast
 
 import pytest
 
@@ -43,6 +43,11 @@ class Lost(Exception):
 def met(case: Case) -> list[str | None]:
     """The label of the failure each call of a run met, None where none."""
     return [None if c.failure is None else c.failure.label for c in case.calls]
+
+
+def failed_at(case: Case) -> list[int]:
+    """The positions of the calls a run failed."""
+    return [at for at, call in enumerate(case.calls) if call.failure is not None]
 
 
 def module(**functions: object) -> ModuleType:
@@ -595,7 +600,7 @@ def test_what_before_raises_names_the_run_it_was_to_start():
             made[0] += 1
 
         with pytest.raises(OSError) as caught:
-            list(cases(target, [boundary], before=before, second_failures=True))
+            list(cases(target, [boundary], before=before))
 
         assert caught.value.__notes__ == [
             f"footfault: in `before`, ahead of the run with {run}"
@@ -664,7 +669,7 @@ def test_a_run_that_makes_another_call_where_it_was_to_fail_one_fails_neither():
         failed.append("read")
         raise Refused
 
-    gone = Failure("gone", refuse, lasting=True)
+    gone = Failure("gone", refuse)
     read = Boundary(outside, "read", failures=[gone])
     write = Boundary(outside, "write", failures=[])
 
@@ -672,7 +677,6 @@ def test_a_run_that_makes_another_call_where_it_was_to_fail_one_fails_neither():
         try:
             if len(runs_made) == 1:
                 return outside.read()
-            # A lasting failure goes on only from a call it failed.
             return outside.write() + outside.write()
         except Refused:
             return "refused"
@@ -714,7 +718,7 @@ def test_a_failing_step_of_a_stream_takes_its_item_from_the_answer_first():
     ]
 
 
-def test_all_second_failures_fail_every_later_call_as_well():
+def test_failures_that_have_nothing_to_do_with_each_other_are_not_put_together():
     # Two stores are searched one after the other; a failed one is skipped.
     outside = module(read=lambda store: store)
     failures = [raises(TimeoutError), raises(ConnectionError)]
@@ -729,49 +733,17 @@ def test_all_second_failures_fail_every_later_call_as_well():
                 pass
         return found or "all failed"
 
-    recovering = list(cases(search, [boundary], second_failures=True))
-    every = list(cases(search, [boundary], second_failures="all"))
+    runs = list(cases(search, [boundary]))
 
     # Searching "b" is not brought about by "a" failing: it is searched anyway.
-    assert [(r.failed_at, r.then_at) for r in recovering] == [
-        (None, None),
-        (0, None),
-        (0, None),
-        (1, None),
-        (1, None),
+    assert [(r.failed_at, r.failure, r.result) for r in runs] == [
+        (None, None, ["a", "b"]),
+        (0, failures[0], ["b"]),
+        (0, failures[1], ["b"]),
+        (1, failures[0], ["a"]),
+        (1, failures[1], ["a"]),
     ]
-    assert [(r.failed_at, r.failure, r.then_failure, r.result) for r in every] == [
-        (None, None, None, ["a", "b"]),
-        (0, failures[0], None, ["b"]),
-        (0, failures[1], None, ["b"]),
-        (1, failures[0], None, ["a"]),
-        (1, failures[1], None, ["a"]),
-        # Those failing two calls come once every call has failed alone.
-        (0, failures[0], failures[0], "all failed"),
-        (0, failures[0], failures[1], "all failed"),
-        (0, failures[1], failures[0], "all failed"),
-        (0, failures[1], failures[1], "all failed"),
-    ]
-
-
-def test_all_second_failures_leave_out_calls_the_first_failure_did_away_with():
-    outside = module(read=lambda store: store)
-    boundary = Boundary(outside, "read", failures=[raises(Refused)])
-
-    def search() -> list[str] | str:
-        # A failed store ends the search.
-        try:
-            return [outside.read(store) for store in ("a", "b")]
-        except Refused:
-            return "refused"
-
-    every = list(cases(search, [boundary], second_failures="all"))
-
-    assert [(r.failed_at, r.then_at) for r in every] == [
-        (None, None),
-        (0, None),
-        (1, None),
-    ]
+    assert all(len(r.failed_calls) == 1 for r in runs[1:])
 
 
 def test_a_call_holds_the_arguments_themselves_as_the_code_leaves_them():
@@ -803,12 +775,12 @@ def test_changing_a_case_leaves_the_runs_still_to_come_as_planned():
                 return "refused"
 
     planned = []
-    for case in cases(target, [read, note], second_failures=True):
-        planned.append((case.failed_at, case.then_at))
+    for case in cases(target, [read, note]):
+        planned.append(failed_at(case))
         case.calls.clear()
         case.failed_at = None
 
-    assert planned == [(None, None), (0, None), (0, 1)]
+    assert planned == [[], [0], [0, 1]]
 
 
 def test_a_run_started_while_another_is_going_on_is_refused():
@@ -887,19 +859,20 @@ def test_a_long_run_tells_the_note_a_failure_brought_about_from_its_other_calls(
             except Refused:
                 pass
 
-    runs = cases(target, [read, note], second_failures=True)
+    runs = cases(target, [read, note])
 
-    assert [(r.failed_at, r.then_at) for r in runs] == [
-        (None, None),
-        *((at, None) for at in range(250)),
-        *((at, 250) for at in range(250)),
+    # The note is failed once, as the later runs take no path that is new.
+    assert [failed_at(r) for r in runs] == [
+        [],
+        *([at] for at in range(250)),
+        [0, 250],
     ]
 
 
 def test_a_case_gives_every_call_that_met_a_failure():
-    # Reading fails for good, and the note saying so fails as well.
+    # Reading fails each time, and the note saying so fails as well.
     outside = module(read=lambda n: n, note=lambda: "noted")
-    gone = raises(Refused, lasting=True)
+    gone = raises(Refused)
     lost = raises(TimeoutError)
     read = Boundary(outside, "read", failures=[gone])
     note = Boundary(outside, "note", failures=[lost])
@@ -916,13 +889,14 @@ def test_a_case_gives_every_call_that_met_a_failure():
                 except TimeoutError:
                     pass
 
-    runs = cases(target, [read, note], second_failures=True)
+    runs = cases(target, [read, note])
 
     assert [
         [(call.boundary, call.args, call.failure) for call in case.failed_calls]
         for case in runs
     ] == [
         [],
+        [(read, (1,), gone)],
         [(read, (1,), gone), (read, (2,), gone)],
         [(read, (1,), gone), (read, (2,), gone), (note, (), lost)],
     ]
@@ -945,74 +919,29 @@ def test_a_result_has_the_type_the_target_returns():
     assert assert_type(run_here.result, int) == 1
 
 
-Plan = tuple[tuple[int, str], ...]
-
-
-def expected_runs(row: tuple[str, ...], *, second: bool) -> dict[Plan, object]:
-    """What each run of a fixed row of calls gives, by the failures planned.
-
-    Worked out from what is promised alone: each call is failed in each way,
-    a lasting failure goes on to the later calls to its boundary, and a second
-    failure goes to each later call the first does not fail already.
-    """
-
-    def met(plan: Plan, at: int) -> str:
-        for failed_at, way in plan:
-            goes_on = way == "gone" and failed_at < at and row[failed_at] == row[at]
-            if failed_at == at or goes_on:
-                return way
-        return "ok"
-
-    ways = ("once", "gone")
-    ones: list[Plan] = [((at, way),) for at in range(len(row)) for way in ways]
-    twos: list[Plan] = [
-        (*one, (at, way))
-        for one in ones
-        for at in range(one[0][0] + 1, len(row))
-        if met(one, at) == "ok"
-        for way in ways
-    ]
-    plans: list[Plan] = [(), *ones, *(twos if second else [])]
-    return {plan: tuple(met(plan, at) for at in range(len(row))) for plan in plans}
-
-
-@pytest.mark.parametrize("second_failures", [False, True, "all"])
-def test_every_short_row_of_calls_is_failed_in_every_way_promised(
-    second_failures: bool | Literal["all"],
-):
+def test_every_short_row_of_calls_is_failed_one_at_a_time_in_every_way():
     outside = module(a=lambda: "ok", b=lambda: "ok")
-    failures = [
-        returns("once", lambda: "once"),
-        returns("gone", lambda: "gone", lasting=True),
-    ]
+    failures = [returns("bad", lambda: "bad"), returns("worse", lambda: "worse")]
     boundaries = [Boundary(outside, name, failures=failures) for name in "ab"]
 
     for length in range(1, 6):
         for row in itertools.product("ab", repeat=length):
             runs = [
-                (
-                    tuple(
-                        (at, failure.label)
-                        for at, failure in (
-                            (case.failed_at, case.failure),
-                            (case.then_at, case.then_failure),
-                        )
-                        if at is not None and failure is not None
-                    ),
-                    case.result,
-                )
+                case.result
                 for case in cases(
                     lambda row=row: tuple(getattr(outside, name)() for name in row),
                     boundaries,
-                    second_failures=second_failures,
                 )
             ]
 
-            # The row is the same whatever fails, so no call is brought about
-            # by a failure, and only "all" fails a second one.
-            expected = expected_runs(row, second=second_failures == "all")
-            assert len(runs) == len(expected), row
-            assert dict(runs) == expected, row
+            # The row is the same whatever fails, so no failure brings about a
+            # call, and none is failed along with another.
+            alone = [
+                tuple(way if at == each else "ok" for each in range(length))
+                for at in range(length)
+                for way in ("bad", "worse")
+            ]
+            assert runs == [("ok",) * length, *alone], row
 
 
 class Tools:
@@ -1366,7 +1295,7 @@ def test_a_stream_closes_its_answer_when_it_is_closed_or_fails():
     ]
 
 
-def test_second_failures_fail_the_calls_a_failure_brought_about():
+def test_the_calls_a_failure_brought_about_are_failed_as_well():
     outside = module(read=lambda: "real", log=lambda text: None)
     read = Boundary(outside, "read", answer=lambda: "data", failures=[raises(Refused)])
     log = Boundary(
@@ -1388,14 +1317,18 @@ def test_second_failures_fail_the_calls_a_failure_brought_about():
         outside.log("done")
         return got
 
-    single = [(str(r), r.result) for r in cases(target, [read, log])]
-    made = list(cases(target, [read, log], second_failures=True))
-    runs = [(str(r), r.result) for r in made]
-    assert [(r.failed_call, r.then_call) for r in made[3:]] == [
-        (made[3].calls[0], made[3].calls[1]),
-        (made[4].calls[0], made[4].calls[2]),
+    made = list(cases(target, [read, log]))
+
+    first = "call #0 to outside.read() failing with Refused()"
+    # The note and the second read come only from the failure, so they fail too;
+    # the closing log is made either way, so it does not fail twice.
+    assert [(str(r), r.result) for r in made] == [
+        ("no call failing", "data"),
+        (first, "data"),
+        ("call #1 to outside.log('done') failing with lost", "data"),
+        (f"{first}, then call #1 to outside.log('retrying') failing with lost", "data"),
+        (f"{first}, then call #2 to outside.read() failing with Refused()", "gave up"),
     ]
-    assert made[1].then_call is None
     assert [met(r) for r in made] == [
         [None, None],
         ["Refused()", None, None, None],
@@ -1404,21 +1337,50 @@ def test_second_failures_fail_the_calls_a_failure_brought_about():
         ["Refused()", None, "Refused()", None],
     ]
 
-    first = "call #0 to outside.read() failing with Refused()"
-    assert single == [
-        ("no call failing", "data"),
-        (first, "data"),
-        ("call #1 to outside.log('done') failing with lost", "data"),
+
+def test_what_is_done_about_a_failure_of_what_was_done_about_one_is_failed_too():
+    outside = module(**dict.fromkeys(("save", "undo", "tell", "log"), lambda: None))
+    boundaries = [
+        Boundary(outside, name, failures=[raises(Refused)])
+        for name in ("save", "undo", "tell", "log")
     ]
-    # The note and the retry come only from the failure, so they fail too;
-    # the closing log is made either way, so it does not fail twice.
-    assert runs == [
-        ("no call failing", "data"),
-        (first, "data"),
-        ("call #1 to outside.log('done') failing with lost", "data"),
-        (f"{first}, then call #1 to outside.log('retrying') failing with lost", "data"),
-        (f"{first}, then call #2 to outside.read() failing with Refused()", "gave up"),
-    ]
+
+    def target() -> str:
+        for name in ("save", "undo", "tell", "log"):
+            try:
+                getattr(outside, name)()
+            except Refused:
+                continue
+            return name
+        return "nothing worked"
+
+    def written_out() -> str:
+        try:
+            outside.save()
+        except Refused:
+            try:
+                outside.undo()
+            except Refused:
+                try:
+                    outside.tell()
+                except Refused:
+                    try:
+                        outside.log()
+                    except Refused:
+                        return "nothing worked"
+                    return "log"
+                return "tell"
+            return "undo"
+        return "save"
+
+    for code in (target, written_out):
+        assert [(failed_at(r), r.result) for r in cases(code, boundaries)] == [
+            ([], "save"),
+            ([0], "undo"),
+            ([0, 1], "tell"),
+            ([0, 1, 2], "log"),
+            ([0, 1, 2, 3], "nothing worked"),
+        ]
 
 
 def test_a_run_that_strays_before_its_second_failure_stops_the_runs():
@@ -1436,7 +1398,7 @@ def test_a_run_that_strays_before_its_second_failure_stops_the_runs():
             if retry:
                 outside.read()
 
-    runs = cases(target, [read], second_failures=True)
+    runs = cases(target, [read])
     next(runs)
     next(runs)
 
@@ -1610,19 +1572,15 @@ def test_a_boundary_with_no_answer_is_answered_by_what_it_replaced():
     ]
 
 
-def test_a_lasting_failure_fails_every_later_call_to_its_boundary():
+@pytest.mark.parametrize("times", [2, 3, 50, 100])
+def test_a_call_tried_again_is_failed_once_and_then_until_the_code_gives_up(times: int):
     outside = module(read=lambda: "real", log=lambda text: None)
     logged: list[str] = []
-    read = Boundary(
-        outside,
-        "read",
-        answer=lambda: "data",
-        failures=[raises(Refused), raises(Refused, lasting=True)],
-    )
+    read = Boundary(outside, "read", answer=lambda: "data", failures=[raises(Refused)])
     log = Boundary(outside, "log", answer=logged.append)
 
     def target() -> str:
-        for _ in range(3):
+        for _ in range(times):
             try:
                 return outside.read()
             except Refused:
@@ -1630,139 +1588,199 @@ def test_a_lasting_failure_fails_every_later_call_to_its_boundary():
         return "gave up"
 
     made = list(cases(target, [read, log]))
-    runs = [(str(r), r.result) for r in made]
 
-    assert runs == [
+    assert [(str(r), r.result) for r in made] == [
         ("no call failing", "data"),
         ("call #0 to outside.read() failing with Refused()", "data"),
-        ("call #0 to outside.read() failing with Refused() from then on", "gave up"),
+        ("call #0 to outside.read() failing with Refused() on every try", "gave up"),
     ]
-    # Every read meets the lasting failure, and is recorded as meeting it.
-    assert met(made[2]) == ["Refused()", None] * 3
+    assert met(made[2]) == ["Refused()", None] * times
     # The log is answered every time; only the read keeps failing.
-    assert logged == ["retrying", "retrying", "retrying", "retrying"]
+    assert logged == ["retrying"] * (1 + times)
 
 
-def test_a_lasting_failure_returned_keeps_being_returned():
-    outside = module(status=lambda: "real")
-    status = Boundary(
-        outside,
-        "status",
-        answer=lambda: 200,
-        failures=[returns("503", lambda: 503, lasting=True)],
+def test_code_that_never_gives_up_gets_through_after_a_hundred_tries():
+    outside = module(read=lambda: "data")
+    read = Boundary(outside, "read", failures=[raises(Refused)])
+
+    def target() -> str:
+        while True:
+            with contextlib.suppress(Refused):
+                return outside.read()
+
+    *_, last = cases(target, [read])
+
+    assert last.result == "data"
+    assert met(last) == ["Refused()"] * 100 + [None]
+    assert str(last) == (
+        "call #0 to outside.read() failing with Refused() on 100 tries, and let"
+        " through after them"
     )
 
-    def target() -> list[int]:
-        return [outside.status() for _ in range(3)]
 
-    assert [r.result for r in cases(target, [status])] == [
-        [200, 200, 200],
-        [503, 503, 503],
-        [200, 503, 503],
-        [200, 200, 503],
+def test_each_of_some_things_is_given_up_on_while_the_others_get_through():
+    """What they have in common tells the tries of one from those of another."""
+
+    def save(name: str, *, into: str) -> None: ...
+
+    outside = module(save=save)
+    boundary = Boundary(outside, "save", failures=[raises(Refused)])
+
+    def target() -> list[str]:
+        saved = []
+        for name in ("a", "b"):
+            for _ in range(3):
+                with contextlib.suppress(Refused):
+                    outside.save(name, into="store")
+                    saved.append(name)
+                    break
+        return saved
+
+    assert [(failed_at(r), r.result) for r in cases(target, [boundary])] == [
+        ([], ["a", "b"]),
+        ([0], ["a", "b"]),
+        ([1], ["a", "b"]),
+        ([0, 1, 2], ["b"]),
+        ([1, 2, 3], ["a"]),
     ]
 
 
-def test_a_lasting_failure_is_not_failed_again_as_a_second_failure():
-    outside = module(read=lambda: "real", log=lambda text: None)
-    read = Boundary(
-        outside, "read", answer=lambda: "data", failures=[raises(Refused, lasting=True)]
-    )
-    log = Boundary(outside, "log", answer=lambda text: None, failures=[raises(Lost)])
+def test_tries_are_told_by_what_stays_the_same_in_their_arguments():
+    """An object made anew in each run, a value that differs from try to try, and
+    one that cannot be compared."""
+
+    class Session:
+        pass
+
+    class Odd:
+        def __eq__(self, other: object) -> bool:
+            raise ValueError
+
+        __hash__ = None
+
+    sent: list[int] = []
+    outside = module(send=lambda session, attempt, odd: sent.append(attempt))
+    boundary = Boundary(outside, "send", failures=[raises(Refused)])
+
+    def target() -> str:
+        session = Session()
+        for attempt in range(4):
+            with contextlib.suppress(Refused):
+                outside.send(session, attempt, Odd())
+                return "sent"
+        return "gave up"
+
+    assert [r.result for r in cases(target, [boundary])] == ["sent", "sent", "gave up"]
+
+
+def test_a_last_try_made_from_another_line_fails_with_those_before_it():
+    """The arguments tell it. Another call to the boundary gets through."""
+    outside = module(get=lambda url, *, timeout: url)
+    boundary = Boundary(outside, "get", failures=[raises(Refused)])
+
+    def fetched(url: str) -> str:
+        for _ in range(2):
+            with contextlib.suppress(Refused):
+                return outside.get(url, timeout=5)
+        return outside.get(url, timeout=5)
 
     def target() -> str:
         try:
-            return outside.read()
+            return fetched("page")
         except Refused:
-            try:
-                outside.log("retrying")
-            except Lost:
-                return "lost"
-            try:
-                return outside.read()
-            except Refused:
-                return "gave up"
+            with contextlib.suppress(Refused):
+                return outside.get("copy", timeout=5)
+        return "nothing"
 
-    runs = [
-        (str(r), r.result) for r in cases(target, [read, log], second_failures=True)
-    ]
-
-    first = "call #0 to outside.read() failing with Refused() from then on"
-    assert runs == [
-        ("no call failing", "data"),
-        (first, "gave up"),
-        (
-            f"{first}, then call #1 to outside.log('retrying') failing with Lost()",
-            "lost",
-        ),
+    assert [(failed_at(r), r.result) for r in cases(target, [boundary])] == [
+        ([], "page"),
+        ([0], "page"),
+        ([0, 1, 2], "copy"),
+        ([0, 1, 2, 3], "nothing"),
     ]
 
 
-def test_a_lasting_failure_of_a_stream_fails_each_later_step():
-    async def real() -> AsyncIterator[str]:
-        yield "real"
+def test_a_call_with_no_arguments_from_another_line_is_not_another_try():
+    """Nothing tells it from a call that has nothing to do with the failure."""
+    outside = module(commit=lambda: None)
+    boundary = Boundary(outside, "commit", failures=[raises(Refused)])
 
-    async def answer() -> AsyncIterator[str]:
-        for line in ("one", "two", "three"):
-            yield line
+    def target() -> str:
+        for _ in range(2):
+            with contextlib.suppress(Refused):
+                outside.commit()
+                break
+        with contextlib.suppress(Refused):
+            outside.commit()
+            return "done"
+        return "gave up"
 
-    outside = module(lines=real)
-    lines = Boundary(
-        outside,
-        "lines",
-        answer=answer,
-        failures=[returns("blank", lambda: "", lasting=True)],
-    )
+    tried = [failed_at(r) for r in cases(target, [boundary])]
 
-    async def target() -> list[str]:
-        return [line async for line in outside.lines()]
+    assert [0, 1] in tried
 
-    assert [r.result for r in cases(target, [lines])][:3] == [
-        ["one", "two", "three"],
-        ["", "", "", ""],
-        ["one", "", "", ""],
+
+def test_a_call_a_library_tries_again_is_failed_until_it_gives_up():
+    """The lines of a library, here one of Python's, are no path of the code."""
+    outside = module(read=lambda nth: "data")
+    boundary = Boundary(outside, "read", failures=[returns("503", lambda: None)])
+
+    def target() -> object:
+        return next(filter(None, map(outside.read, range(3))), "gave up")
+
+    results = [r.result for r in cases(target, [boundary])]
+
+    assert results == ["data", "data", "gave up"]
+
+
+def test_a_clean_up_that_is_tried_again_is_failed_until_the_code_gives_up():
+    outside = module(save=lambda: None, undo=lambda: None)
+    boundaries = [
+        Boundary(outside, name, failures=[raises(Refused)]) for name in ("save", "undo")
+    ]
+
+    def tried(call: Callable[[], object]) -> bool:
+        for _ in range(3):
+            with contextlib.suppress(Refused):
+                call()
+                return True
+        return False
+
+    def target() -> str:
+        if tried(lambda: outside.save()):
+            return "saved"
+        return "undone" if tried(lambda: outside.undo()) else "left behind"
+
+    assert [(failed_at(r), r.result) for r in cases(target, boundaries)] == [
+        ([], "saved"),
+        ([0], "saved"),
+        ([0, 1, 2], "undone"),
+        ([0, 1, 2, 3], "undone"),
+        ([0, 1, 2, 3, 4, 5], "left behind"),
     ]
 
 
-def test_a_lasting_second_failure_fails_every_later_call_to_its_boundary():
-    outside = module(read=lambda: "real", log=lambda text: None)
-    read = Boundary(outside, "read", answer=lambda: "data", failures=[raises(Refused)])
-    log = Boundary(
-        outside, "log", answer=lambda text: None, failures=[raises(Lost, lasting=True)]
-    )
+def test_a_stream_opened_again_fails_at_the_same_step_until_the_code_gives_up():
+    async def lines() -> AsyncIterator[str]:
+        yield "one"
+        yield "two"
 
-    def target() -> list[str]:
-        kept: list[str] = []
-        try:
-            outside.read()
-        except Refused:
-            for text in ("a", "b", "c"):
-                try:
-                    outside.log(text)
-                    kept.append(text)
-                except Lost:
-                    pass
-        return kept
+    outside = module(lines=lines)
+    boundary = Boundary(outside, "lines", failures=[raises(Refused)])
 
-    made = [
-        r
-        for r in cases(target, [read, log], second_failures=True)
-        if r.then_at is not None
-    ]
-    runs = [(str(r), r.result) for r in made]
+    async def target() -> object:
+        for _ in range(3):
+            with contextlib.suppress(Refused):
+                return [line async for line in outside.lines()]
+        return "gave up"
 
-    first = "call #0 to outside.read() failing with Refused()"
-    lasting = "failing with Lost() from then on"
-    assert runs == [
-        (f"{first}, then call #1 to outside.log('a') {lasting}", []),
-        (f"{first}, then call #2 to outside.log('b') {lasting}", ["a"]),
-        (f"{first}, then call #3 to outside.log('c') {lasting}", ["a", "b"]),
-    ]
-    assert [met(r) for r in made] == [
-        ["Refused()", "Lost()", "Lost()", "Lost()"],
-        ["Refused()", None, "Lost()", "Lost()"],
-        ["Refused()", None, None, "Lost()"],
-    ]
+    given_up = [case for case in cases(target, [boundary]) if case.result == "gave up"]
+
+    assert [
+        [call.step for call in case.failed_calls]
+        for case in given_up
+        if len({call.step for call in case.failed_calls}) == 1
+    ] == [[0, 0, 0], [1, 1, 1], [2, 2, 2]]
 
 
 def test_an_answered_failure_does_what_was_asked_before_failing():
@@ -1774,7 +1792,6 @@ def test_an_answered_failure_does_what_was_asked_before_failing():
         failures=[
             raises(TimeoutError),
             raises(TimeoutError, answered=True),
-            raises(TimeoutError, lasting=True, answered=True),
         ],
     )
 
@@ -1800,9 +1817,14 @@ def test_an_answered_failure_does_what_was_asked_before_failing():
             ["hi", "hi"],
         ),
         (
+            "call #0 to outside.send('hi') failing with TimeoutError() on every try",
+            "gave up",
+            [],
+        ),
+        (
             (
                 "call #0 to outside.send('hi') failing with TimeoutError()"
-                " after answering from then on"
+                " after answering on every try"
             ),
             "gave up",
             ["hi", "hi", "hi"],
@@ -1813,14 +1835,11 @@ def test_an_answered_failure_does_what_was_asked_before_failing():
 @pytest.mark.parametrize(
     "make", [raises, lambda make, **how: returns("503", make, **how)]
 )
-@pytest.mark.parametrize(
-    ("lasting", "answered"), list(itertools.product([False, True], repeat=2))
-)
-@pytest.mark.parametrize("made", list(itertools.product([False, True], repeat=2)))
+@pytest.mark.parametrize("answered", [False, True])
+@pytest.mark.parametrize("made", [False, True])
 def test_a_failure_changed_with_replace_is_told_like_one_made_that_way(
     make: Callable[..., Failure],
-    made: tuple[bool, bool],
-    lasting: bool,
+    made: bool,
     answered: bool,
 ):
     def told(failure: Failure) -> list[str]:
@@ -1833,11 +1852,11 @@ def test_a_failure_changed_with_replace_is_told_like_one_made_that_way(
         send = Boundary(outside, "send", failures=[failure])
         return [str(case) for case in cases(target, [send])]
 
-    first = make(TimeoutError, lasting=made[0], answered=made[1])
+    first = make(TimeoutError, answered=made)
 
-    changed = replace(first, lasting=lasting, answered=answered)
+    changed = replace(first, answered=answered)
 
-    assert told(changed) == told(make(TimeoutError, lasting=lasting, answered=answered))
+    assert told(changed) == told(make(TimeoutError, answered=answered))
 
 
 def test_an_answered_failure_of_an_async_call_waits_for_its_answer():

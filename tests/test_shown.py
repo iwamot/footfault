@@ -275,9 +275,8 @@ def test_nothing_looked_at():
     assert not cases.__doc__.startswith("x")
 
 
-@pytest.mark.parametrize("second", [False, True])
-def test_tried(second):
-    for case in cases(target, undone(), second_failures=second):
+def test_tried():
+    for case in cases(target, undone()):
         pass
 
 
@@ -299,20 +298,49 @@ def test_failing():
 
     assert tried(pytester, "-v") == [
         (
-            "test_it.py::test_tried[False]: 3 runs, failing"
-            " SimpleNamespace.put x2, SimpleNamespace.undo x0"
+            "test_it.py::test_tried: 4 runs, failing"
+            " SimpleNamespace.put x3, SimpleNamespace.undo x1"
         ),
         (
-            "test_it.py::test_tried[True]: 5 runs, failing"
-            " SimpleNamespace.put x4, SimpleNamespace.undo x2"
-        ),
-        (
-            "test_it.py::test_twice: 6 runs, failing"
-            " SimpleNamespace.put x4, SimpleNamespace.undo x0"
+            "test_it.py::test_twice: 8 runs, failing"
+            " SimpleNamespace.put x6, SimpleNamespace.undo x2"
         ),
         "test_it.py::test_only_answered: 1 run, failing nothing",
     ]
     assert tried(pytester) == []
+
+
+def test_a_call_let_through_after_many_tries_is_listed_when_pytest_is_verbose(
+    pytester: pytest.Pytester,
+):
+    pytester.makepyfile(
+        test_it=SETTING
+        + """
+
+@pytest.mark.parametrize("tries", [100, 101])
+def test_tried(tries):
+    def target():
+        for _ in range(tries):
+            try:
+                return store.put("a")
+            except OSError:
+                pass
+
+    list(cases(target, [Boundary(store, "put", failures=[raises(OSError)])]))
+"""
+    )
+
+    shown = pytester.runpytest_inprocess("-v").stdout.lines
+    line = next(at for at, line in enumerate(shown) if "[101]: " in line)
+    told = [line for line in shown if "let through" in line]
+
+    assert len(told) == 1
+    assert shown[line + 1] == told[0]
+    assert re.fullmatch(
+        r"    let through after failing 100 tries: SimpleNamespace\.put at"
+        r" test_it\.py:\d+ in target",
+        told[0],
+    )
 
 
 def test_the_promises_a_passing_test_checked_are_listed_when_pytest_is_more_verbose(
