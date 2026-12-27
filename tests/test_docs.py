@@ -136,7 +136,7 @@ def upload():
 
 
 def test_upload():
-    put = Boundary(bucket, "put", failures=[raises(OSError)])
+    put = Boundary(bucket.put, failures=[raises(OSError)])
     for case in cases(upload, [put], before=reset):
         assert not any(call.args == ("b",) for call in case.failed_calls)
 """
@@ -181,7 +181,7 @@ def target():
     return "stored"
 
 
-boundaries = [Boundary(bucket, "put", failures=[raises(OSError)])]
+boundaries = [Boundary(bucket.put, failures=[raises(OSError)])]
 {listing}"""
     )
 

@@ -128,13 +128,13 @@ def before():
     lookup.cache_clear()
 ```
 
-## `Boundary(owner, name, answer=None, failures=())`
+## `Boundary(call, answer=None, failures=())`
 
 An outside call. See [Boundaries](boundaries.md).
 
 | Argument | |
 |---|---|
-| `owner`, `name` | The call is `owner.name`. |
+| `call` | The function or the method itself, such as `subprocess.run` or `client.send`. |
 | `answer` | Called with the arguments of the call, to give what it returns. Without it, the call that was replaced answers. |
 | `failures` | The ways the call fails. A boundary without any is only answered and recorded, and if none has any, only the run with nothing failing is made. |
 
@@ -174,7 +174,7 @@ One run.
 
 In the run with nothing failing, footfault notes what the code opens, changes, starts, or connects to, and lists what no boundary covers: files and directories, programs, sockets, and SQLite databases. Each line of code is listed once for each function it calls.
 
-- The name is that of the function your code calls, such as `subprocess.run` or `Path.write_text`. Name its owner as [your code looks it up](boundaries.md#choose-the-owner). A bare `open` is `Boundary(builtins, "open")`.
+- The name is that of the function your code calls, such as `subprocess.run` or `Path.write_text`. Give it [as a boundary](boundaries.md#choose-the-calls): `Boundary(Path.write_text)`.
 - Python reports these calls to [audit hooks](https://docs.python.org/3/library/audit_events.html). A library written in C may not report its own.
 - Left out are what a boundary's own call does, imports, what coverage.py does to measure, and files read from Python, a library, or the system, such as certificates and time zones.
 

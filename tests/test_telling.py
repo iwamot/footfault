@@ -30,7 +30,7 @@ def test_a_case_gives_the_calls_to_a_boundary_that_failed():
     store = SimpleNamespace(put=lambda name: None, drop=lambda name: None)
     mirror = SimpleNamespace(put=lambda name: None)
     to_store, to_mirror, drop = boundaries = [
-        Boundary(owner, name, failures=[raises(OSError)])
+        Boundary(getattr(owner, name), failures=[raises(OSError)])
         for owner, name in ((store, "put"), (mirror, "put"), (store, "drop"))
     ]
 
@@ -63,7 +63,9 @@ def test_a_case_gives_every_call_to_a_boundary():
     store = SimpleNamespace(put=lambda name: None, drop=lambda name: None)
     mirror = SimpleNamespace(put=lambda name: None)
     to_store, to_mirror, drop = boundaries = [
-        Boundary(owner, name, failures=[raises(OSError)] if owner is store else [])
+        Boundary(
+            getattr(owner, name), failures=[raises(OSError)] if owner is store else []
+        )
         for owner, name in ((store, "put"), (mirror, "put"), (store, "drop"))
     ]
 
@@ -102,8 +104,8 @@ def test_each_step_of_a_stream_is_a_call_to_its_boundary():
         api.close()
         return got
 
-    stream = Boundary(api, "lines", answer=lambda: (line for line in ("x", "y")))
-    (case,) = cases(target, [stream, Boundary(api, "close")])
+    stream = Boundary(api.lines, answer=lambda: (line for line in ("x", "y")))
+    (case,) = cases(target, [stream, Boundary(api.close)])
 
     steps = case.calls_to("lines")
     assert case.result == ["x", "y"]
@@ -117,7 +119,7 @@ def test_asking_for_a_boundary_that_is_not_given_is_refused(
     ask: Callable[[Case[str], Boundary | str], list[Call]],
 ):
     outside = SimpleNamespace(read=lambda: "real", close=lambda: None)
-    given = [Boundary(outside, "read"), Boundary(outside, "close")]
+    given = [Boundary(outside.read), Boundary(outside.close)]
     (case,) = cases(lambda: outside.read(), given)
 
     # One that is given and was not called, or did not fail, is no mistake.
@@ -127,7 +129,7 @@ def test_asking_for_a_boundary_that_is_not_given_is_refused(
     with pytest.raises(
         ValueError, match=r"No boundary given to `cases` is SimpleNamespace.r"
     ):
-        ask(case, Boundary(outside, "read"))
+        ask(case, Boundary(outside.read))
 
 
 class Sender:
@@ -165,9 +167,7 @@ def let_through() -> str:
 def test_an_answer_that_does_not_take_the_arguments_stops_the_runs(
     answer: str, target: Callable[[], str]
 ):
-    boundary = Boundary(
-        Sender, "send", answer=ANSWERS[answer], failures=[raises(Refused)]
-    )
+    boundary = Boundary(Sender.send, answer=ANSWERS[answer], failures=[raises(Refused)])
 
     with pytest.raises(TypeError, match="argument") as caught:
         next(cases(target, [boundary]))
@@ -175,8 +175,8 @@ def test_an_answer_that_does_not_take_the_arguments_stops_the_runs(
     assert caught.value.__notes__ == [
         (
             "footfault: the answer of Sender.send does not take the arguments the"
-            " call was made with. With a class as the owner, they start with the"
-            " instance, or the class for a class method."
+            " call was made with. For a method of a class, they start with the"
+            " instance, or with the class for a class method."
         ),
         "footfault: no call failing",
     ]
@@ -189,13 +189,13 @@ def test_an_answer_that_raises_of_itself_is_left_to_the_code():
     unbound = cast("Callable[..., str]", Sender.send)
 
     for answer in (refuse, lambda *_: unbound("a")):
-        boundary = Boundary(Sender, "send", answer=answer)
+        boundary = Boundary(Sender.send, answer=answer)
         assert [case.result for case in cases(swallowed, [boundary])] == ["failed"]
 
 
 def test_an_answer_an_instance_holds_is_not_told_of_the_class():
     sender = Sender()
-    boundary = Boundary(sender, "send", answer=lambda: "a")
+    boundary = Boundary(sender.send, answer=lambda: "a")
 
     with pytest.raises(TypeError) as caught:
         next(cases(lambda: sender.send("a"), [boundary]))
@@ -240,7 +240,8 @@ def test_a_return_value_that_cannot_be_built_stops_the_runs(reaction: str, kind:
             raise
 
     lost = returns("lost", unbuilt)
-    runs = cases(target, [Boundary(outside, "read", failures=[lost, raises(Refused)])])
+    boundary = Boundary(outside.read, failures=[lost, raises(Refused)])
+    runs = cases(target, [boundary])
     next(runs)
 
     with pytest.raises(KeyError, match="text") as caught:
@@ -250,7 +251,7 @@ def test_a_return_value_that_cannot_be_built_stops_the_runs(reaction: str, kind:
     # callers there are differs.
     built, run, made, *callers, _ = caught.value.__notes__
     assert built.startswith("footfault: raised by the `make` of `returns` for 'lost'")
-    assert run.startswith("footfault: call #0 to SimpleNamespace.read")
+    assert run.startswith(f"footfault: call #0 to {boundary}")
     assert made.startswith("footfault: call #0 was made at ")
     assert callers
     assert all(caller.startswith("footfault:     from ") for caller in callers)
@@ -279,7 +280,7 @@ def test_the_first_value_that_cannot_be_built_is_told_as_it_was_raised(
     lost = returns("lost", unbuilt)
 
     with pytest.raises(KeyError) as caught:
-        list(cases(target, [Boundary(outside, "read", failures=[lost])]))
+        list(cases(target, [Boundary(outside.read, failures=[lost])]))
 
     assert len(raised) == 1
     assert caught.value is raised[0]
@@ -295,7 +296,7 @@ def test_an_exception_a_failure_of_ones_own_raises_is_left_to_the_code():
         raise TypeError
 
     refused = Failure("refused", refuse)
-    _, *failed = cases(swallowed, [Boundary(Sender, "send", failures=[refused])])
+    _, *failed = cases(swallowed, [Boundary(Sender.send, failures=[refused])])
 
     assert [case.result for case in failed] == ["failed", "failed"]
 
@@ -356,7 +357,7 @@ def test_pytest_leaves_footfault_out_of_what_it_shows_of_an_escape(
 
     runs = cases(
         target,
-        [Boundary(outside, "read", failures=[raises(Refused)])],
+        [Boundary(outside.read, failures=[raises(Refused)])],
     )
     next(runs)
     with pytest.raises(Refused) as caught:

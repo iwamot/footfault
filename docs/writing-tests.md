@@ -25,8 +25,8 @@ For a service that remembers things, write a fake that remembers them too, and m
 ```python
 slack = FakeSlack()
 boundaries = [
-    Boundary(slack, name, failures=[raises(TimeoutError)])
-    for name in ("chat_postMessage", "chat_update", "reactions_add")
+    Boundary(call, failures=[raises(TimeoutError)])
+    for call in (slack.chat_postMessage, slack.chat_update, slack.reactions_add)
 ]
 for case in cases(lambda: reply(slack), boundaries, before=restores(slack)):
     assert not slack.reactions
@@ -35,8 +35,6 @@ for case in cases(lambda: reply(slack), boundaries, before=restores(slack)):
 `restores(slack)` puts the fake back as it is now ahead of each run, so that no run sees what another left in it. Give it all the fakes: `restores(slack, bucket)`. A cache that the code keeps, or a file, is for [a function of your own](reference.md#restoresthing-more).
 
 Keep as much of the real client as you can, so that its own code runs too: subclass it, or give it a fake transport, as in the [HTTP example](examples.md#an-http-client-that-retries). With a method of the fake for each thing the service does, the output says which of them failed. A real thing that can run in the test, such as a file in a temporary directory or a local HTTP server, needs no fake: name the call that reaches it, and leave out `answer`.
-
-**A fake must not call a boundary itself.** Its calls are counted and failed like those of the code. This is easy to miss with files: if `Path.write_text` is a boundary, a fake build tool that writes its output with it fails too. Have it use `open`.
 
 ## Choose the failures
 
@@ -55,10 +53,10 @@ Fail as the real call would with the arguments it gets. `shutil.rmtree(path, ign
 
 Then go through these:
 
-- **A call the code retries** needs nothing added: it fails once, and in another run until the code gives up. Make the wait between retries short in the test, or answer it: `Boundary(time, "sleep", answer=lambda seconds: None)`.
+- **A call the code retries** needs nothing added: it fails once, and in another run until the code gives up. Make the wait between retries short in the test, or answer it: `Boundary(time.sleep, answer=lambda seconds: None)`.
 - **A call the code makes again, or something it reads twice,** also needs a failure during which the other side changes, since someone else can change it between the two. [Write that one yourself](#write-a-failure-of-your-own).
 - **An answer the code is meant to act on is not a failure.** If a 404 means "not published yet", answer with it in a test of its own.
-- **A failure of some calls only**, such as one program among those `subprocess.run` runs, takes `when`. It is called with the arguments of each call, which start with the instance where the owner is a class. The calls it does not hold for get no run:
+- **A failure of some calls only**, such as one program among those `subprocess.run` runs, takes `when`. It is called with the arguments of each call, which start with the instance for a method of a class. The calls it does not hold for get no run:
 
   ```python
   returns(
@@ -89,7 +87,7 @@ def half_written(path, text, *args, **kwargs):
     raise OSError(errno.ENOSPC, "No space left on device")
 
 
-Boundary(Path, "write_text", failures=[Failure("half written", half_written)])
+Boundary(Path.write_text, failures=[Failure("half written", half_written)])
 ```
 
 or, for an async call or a stream, never come back:
@@ -110,7 +108,7 @@ def replaced(*args, **kwargs):
     raise ConnectionError("cut off")
 
 
-boundary = Boundary(store, "read", failures=[Failure("cut off, and replaced", replaced)])
+boundary = Boundary(store.read, failures=[Failure("cut off, and replaced", replaced)])
 for case in cases(download, [boundary], before=restores(store)):
     assert case.result in (OLD, NEW), case
 ```

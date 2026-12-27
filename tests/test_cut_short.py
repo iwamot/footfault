@@ -28,7 +28,7 @@ def test_a_stream_ends_where_it_is_cut_short():
         return got
 
     ends = raises(StopAsyncIteration)
-    runs = cases(target, [Boundary(api, "lines", failures=[ends])], before=closed.clear)
+    runs = cases(target, [Boundary(api.lines, failures=[ends])], before=closed.clear)
 
     assert [case.result for case in runs] == EACH_END
 
@@ -55,7 +55,7 @@ def test_a_generator_ends_where_it_is_cut_short_with_the_value_it_is_given():
                 return got, end.value
 
     ends = raises(lambda: StopIteration("cut"))
-    runs = cases(target, [Boundary(api, "lines", failures=[ends])])
+    runs = cases(target, [Boundary(api.lines, failures=[ends])])
 
     assert [case.result for case in runs] == [
         (got, "cut" if at else "whole") for at, got in enumerate(EACH_END)

@@ -27,7 +27,7 @@ from footfault import Boundary, NoBoundaryCalled, cases, raises
 pytest_plugins = ["pytester"]
 
 api = SimpleNamespace(send=lambda: None)
-SEND = Boundary(api, "send", failures=[raises(OSError)])
+SEND = Boundary(api.send, failures=[raises(OSError)])
 
 
 def listed(target: Callable[[], object], *boundaries: Boundary) -> list[str]:
@@ -124,7 +124,7 @@ def nameless(line: str) -> str:
 def test_an_outside_call_is_listed_by_the_name_its_boundary_has(
     owner: object, name: str, code: str, fill: Callable[[], None]
 ):
-    boundary = Boundary(owner, name)
+    boundary = Boundary(getattr(owner, name))
 
     first, *more = listed(running(code))
     fill()
@@ -206,10 +206,10 @@ def test_a_line_reached_in_two_ways_is_listed_once():
 
 
 def test_what_a_boundary_does_is_its_own():
-    copy = Boundary(shutil, "copyfile")
+    copy = Boundary(shutil.copyfile)
     stand_in = SimpleNamespace(save=lambda: Path("b").write_text("x"))
-    save = Boundary(stand_in, "save")
-    answered = Boundary(os, "remove", answer=lambda path: Path(path).unlink())
+    save = Boundary(stand_in.save)
+    answered = Boundary(os.remove, answer=lambda path: Path(path).unlink())
     remove = running("os.remove('a')")
 
     def target() -> None:
@@ -339,7 +339,7 @@ def save():
 
 
 def test_save():
-    for case in cases(save, [Boundary(api, "send", failures=[raises(OSError)])]):
+    for case in cases(save, [Boundary(api.send, failures=[raises(OSError)])]):
         pass
 """
     )
@@ -378,7 +378,7 @@ from footfault import Boundary, cases, raises
 
 
 def test_save():
-    for case in cases(app.save, [Boundary(app.api, "send", failures=[raises(OSError)])]):
+    for case in cases(app.save, [Boundary(app.api.send, failures=[raises(OSError)])]):
         pass
 """,
     )

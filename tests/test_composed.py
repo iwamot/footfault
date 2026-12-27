@@ -185,6 +185,14 @@ class World:
             "bottom": lowest,
         }
 
+    def call_of(self, name: str) -> Callable[..., object]:
+        """The call as a test gives it: where a class makes one each time it is
+        asked, what makes them."""
+        owner = self.owners[name]
+        if self.kind == "partialmethod" or self.kind in DATA:
+            return vars(owner)[READ]
+        return get(owner)
+
     def named(self, given: object) -> object:
         for name, owner in self.owners.items():
             if owner is given:
@@ -281,8 +289,13 @@ def told_apart(kind: str, owners: Sequence[str], step: tuple[str, str]) -> bool:
 
 def owners_of(kind: str) -> list[tuple[str, ...]]:
     """Sets of owners with a boundary, in every order. The topmost class is in
-    each, so that every call that counts is one to a boundary."""
-    others = ("Middle",) if kind == "metaclass" else ("Middle", *INSTANCES)
+    each, so that every call that counts is one to a boundary. The others are
+    those whose call is another than that of the topmost class."""
+    others = {
+        "function": INSTANCES,
+        "classmethod": ("Middle",),
+        "metaclass": ("Middle",),
+    }.get(kind, ())
     return [
         order
         for size in range(len(others) + 1)
@@ -320,8 +333,7 @@ def test_code_sees_a_replaced_call_as_the_real_one_until_it_fails():
         alone = [happy, *map(by_hand, range(happy[1]))]
         world.reset()
         boundaries = [
-            Boundary(world.owners[name], READ, failures=[raises(Refused)])
-            for name in owners
+            Boundary(world.call_of(name), failures=[raises(Refused)]) for name in owners
         ]
         runs = cases(world.target(program), boundaries, before=world.reset)
         if not happy[1]:
@@ -619,7 +631,9 @@ def test_every_case_is_the_run_with_its_failures_put_in_by_hand():
         service = Service()
         answer = answers(log)
         boundaries = [
-            Boundary(service, name, answer=answer[name], failures=failures[name])
+            Boundary(
+                getattr(service, name), answer=answer[name], failures=failures[name]
+            )
             for name in CALLS
         ]
 
@@ -721,9 +735,10 @@ def test_what_code_does_about_a_failure_fails_somewhere():
     for number in PROGRAMS:
         choices = Choices(number)
         program = attempts_of(choices)
-        service = SimpleNamespace(**dict.fromkeys(RECOVERED, lambda: None))
+        service = SimpleNamespace(**{name: lambda _=name: None for name in RECOVERED})
         boundaries = [
-            Boundary(service, name, failures=[raises(Refused)]) for name in RECOVERED
+            Boundary(getattr(service, name), failures=[raises(Refused)])
+            for name in RECOVERED
         ]
 
         def target(
@@ -800,7 +815,7 @@ def test_what_the_task_that_met_a_failure_does_about_it_is_failed_too(
 
         failed = [
             [call.args for call in case.failed_calls]
-            for case in cases(target, [Boundary(service, "ask", failures=[fails])])
+            for case in cases(target, [Boundary(service.ask, failures=[fails])])
             # One in which every call fails, whatever led to it.
             if case.failed_at is None or len(case.failed_calls) < len(case.calls)
         ]
@@ -844,7 +859,7 @@ def test_what_other_tasks_do_about_a_failure_is_failed_too(sent: int):
         await asyncio.gather(fetching(), reporting())
 
     boundaries = [
-        Boundary(service, name, failures=[raises(Refused)])
+        Boundary(getattr(service, name), failures=[raises(Refused)])
         for name in ("fetch", "report")
     ]
 
@@ -886,9 +901,9 @@ ORDERS = [order for size in range(5) for order in itertools.product("ab", repeat
 
 @pytest.mark.parametrize("expected", ORDERS, ids="".join)
 def test_each_call_left_over_is_failed_too(expected: Sequence[str]):
-    service = SimpleNamespace(**dict.fromkeys(("first", "a", "b"), lambda: None))
+    service = SimpleNamespace(first=lambda: None, a=lambda: None, b=lambda: None)
     boundaries = [
-        Boundary(service, name, failures=[raises(Refused)])
+        Boundary(getattr(service, name), failures=[raises(Refused)])
         for name in ("first", "a", "b")
     ]
     for after in ORDERS:

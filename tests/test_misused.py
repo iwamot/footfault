@@ -39,12 +39,25 @@ def untyped(made: Callable[..., object]) -> Callable[..., object]:
 @pytest.mark.parametrize("given", [[OSError], raises(OSError), [Refused("x")]])
 def test_failures_that_are_not_ones_are_told_how_to_be_given(given: object):
     with pytest.raises(TypeError, match=r"as `failures=\[raises\(OSError\)\]` does"):
-        untyped(Boundary)(SimpleNamespace(), "get", failures=given)
+        untyped(Boundary)(print, failures=given)
+
+
+def test_a_call_that_nothing_holds_is_told_to_be_given_as_the_code_calls_it():
+    with pytest.raises(ValueError, match="finds nothing that holds <function"):
+        next(cases(lambda: None, [Boundary(lambda: None)]))
+
+
+def test_one_function_under_two_names_is_told_to_be_one_call():
+    api = SimpleNamespace(get=lambda: None)
+    api.fetch = api.get
+
+    with pytest.raises(ValueError, match="more than once"):
+        next(cases(api.get, [Boundary(api.get), Boundary(api.fetch)]))
 
 
 def test_asking_for_a_boundary_by_what_is_shown_is_told_its_name():
     api = SimpleNamespace(get=lambda: None)
-    case = next(cases(lambda: api.get(), [Boundary(api, "get")]))
+    case = next(cases(lambda: api.get(), [Boundary(api.get)]))
 
     with pytest.raises(ValueError, match="have the names 'get'"):
         case.failed("SimpleNamespace.get")

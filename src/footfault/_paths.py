@@ -16,7 +16,11 @@ _LIBRARIES = tuple(
 
 def in_library(file: str) -> bool:
     """Whether a file is where an installer puts those of a library."""
-    return any(folder in file for folder in _LIBRARIES)
+    # Without `any`, which a run may have replaced.
+    for folder in _LIBRARIES:
+        if folder in file:
+            return True
+    return False
 
 
 # A place in a file, and what happened there.

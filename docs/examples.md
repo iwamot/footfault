@@ -85,7 +85,7 @@ OUTAGES = [
 
 
 def test_the_list_is_whole_or_said_to_have_failed():
-    listing = Boundary(shop, "list_items", failures=[*OUTAGES, REFUSED])
+    listing = Boundary(shop.list_items, failures=[*OUTAGES, REFUSED])
 
     def tries_failed(case):
         return len(case.failed("list_items"))
@@ -177,8 +177,7 @@ def half_written(path, text):
 
 
 RUN = Boundary(
-    subprocess,
-    "run",
+    subprocess.run,
     answer=programs,
     failures=[
         exits(1),
@@ -186,8 +185,8 @@ RUN = Boundary(
         raises(lambda: subprocess.TimeoutExpired("rsync", 600), when=runs("rsync")),
     ],
 )
-WRITE = Boundary(Path, "write_text", failures=[Failure("half written", half_written)])
-REPLACE = Boundary(os, "replace", failures=[raises(PermissionError)])
+WRITE = Boundary(Path.write_text, failures=[Failure("half written", half_written)])
+REPLACE = Boundary(os.replace, failures=[raises(PermissionError)])
 
 
 class TestBackUp(unittest.TestCase):
@@ -283,10 +282,10 @@ class Chat:
 def test_a_reply_ends_whole_or_marked_and_leaves_no_stream_open():
     model, chat = Model(), Chat()
     boundaries = [
-        Boundary(model, "answer", failures=[raises(ConnectionError)]),
-        Boundary(chat, "update", failures=[raises(ConnectionError)]),
+        Boundary(model.answer, failures=[raises(ConnectionError)]),
+        Boundary(chat.update, failures=[raises(ConnectionError)]),
         # The first post is not tested here: without it, there is no reply.
-        Boundary(chat, "post"),
+        Boundary(chat.post),
     ]
 
     async def target():

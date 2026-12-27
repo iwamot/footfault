@@ -22,7 +22,9 @@ def failed(
     target: Callable[[], object], api: SimpleNamespace, *names: str
 ) -> list[list[str]]:
     """The names of the calls each run failed, in order."""
-    boundaries = [Boundary(api, name, failures=[raises(Refused)]) for name in names]
+    boundaries = [
+        Boundary(getattr(api, name), failures=[raises(Refused)]) for name in names
+    ]
     return [
         [call.boundary.name for call in case.failed_calls]
         for case in cases(target, boundaries)
@@ -30,15 +32,15 @@ def failed(
 
 
 def service(*names: str) -> SimpleNamespace:
-    return SimpleNamespace(**dict.fromkeys(names, lambda: None))
+    return SimpleNamespace(**{name: lambda _=name: None for name in names})
 
 
 def test_the_same_clean_up_is_failed_in_every_way_once_and_then_in_the_first():
     api = service("save", "undo")
     ways = [raises(Refused), raises(TimeoutError)]
     boundaries = [
-        Boundary(api, "save", failures=[raises(Refused)]),
-        Boundary(api, "undo", failures=ways),
+        Boundary(api.save, failures=[raises(Refused)]),
+        Boundary(api.undo, failures=ways),
     ]
 
     def target() -> None:
@@ -72,7 +74,9 @@ def test_a_clean_up_whose_first_failure_opens_a_path_is_failed_in_every_way():
     api = service("open", "send", "note", "close")
     ways = [raises(Refused), raises(TimeoutError)]
     failures = {"open": ways[:1], "send": ways[:1], "note": ways, "close": ways}
-    boundaries = [Boundary(api, name, failures=failures[name]) for name in failures]
+    boundaries = [
+        Boundary(getattr(api, name), failures=failures[name]) for name in failures
+    ]
     held: list[str] = []
 
     def work() -> None:
@@ -151,8 +155,8 @@ def follows(file: Path) -> bool:
     code = save.__code__.replace(co_filename=str(file))
     placed = FunctionType(code, globals())
     api = service("save", "undo")
-    boundary = Boundary(api, "save", failures=[raises(Refused)])
-    undo = Boundary(api, "undo", failures=[raises(Refused), raises(OSError)])
+    boundary = Boundary(api.save, failures=[raises(Refused)])
+    undo = Boundary(api.undo, failures=[raises(Refused), raises(OSError)])
 
     def target() -> None:
         with contextlib.suppress(Refused):
