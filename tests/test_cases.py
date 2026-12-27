@@ -1485,25 +1485,6 @@ def test_what_work_handed_to_a_thread_raises_comes_out_where_it_is_awaited():
     assert [r.result for r in cases(target, [boundary])] == ["real", "refused"]
 
 
-def test_real_threads_run_handed_work_on_threads_of_their_own():
-    threads: list[int] = []
-
-    def read() -> str:
-        threads.append(threading.get_ident())
-        return "ok"
-
-    outside = module(read=lambda: "real")
-    boundary = Boundary(outside.read, answer=read, failures=[])
-
-    async def target() -> str:
-        return await asyncio.to_thread(outside.read)
-
-    runs = cases(target, [boundary], real_threads=True)
-
-    assert [r.result for r in runs] == ["ok"]
-    assert threading.get_ident() not in threads
-
-
 def test_work_handed_by_a_loop_method_held_on_to_runs_one_at_a_time():
     threads: set[int] = set()
     outside = module(read=lambda: threads.add(threading.get_ident()))

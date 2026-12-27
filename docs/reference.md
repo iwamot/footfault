@@ -2,7 +2,7 @@
 
 Everything here is imported from `footfault`.
 
-## `cases(target, boundaries, *, before=…, real_threads=False)`
+## `cases(target, boundaries, *, before=…)`
 
 Yields a [`Case`](#case) after each run of `target`.
 
@@ -11,7 +11,6 @@ Yields a [`Case`](#case) after each run of `target`.
 | `target` | A function of no arguments that runs the code under test. A coroutine it returns is run on a new asyncio event loop. |
 | `boundaries` | The outside calls to answer and fail. The same call twice raises `ValueError`. |
 | `before` | A plain function called ahead of each run, to put back what the last one changed. [`restores`](#restoresthing-more) makes one for fakes. The boundaries are not replaced yet, so its calls are real, and are not counted. |
-| `real_threads` | Let work that async code hands to a thread run alongside the event loop. |
 
 **Order of the runs.** First the one with nothing failing. Then, for each call it made and each failure of that call's boundary, a run failing that one. After those come the runs that fail several calls: what the code did about a failure, and every call to one boundary. The runs and their order are the same every time.
 
@@ -54,7 +53,7 @@ Python's own files, and those in a folder named `site-packages` or `dist-package
 
 ## `check(runs, *promises)`
 
-Checks several promises on the same runs. `runs` is what [`cases`](#casestarget-boundaries--before-real_threadsfalse) gives, and each promise is a function that takes a [`Case`](#case), asserts what must hold, and returns nothing:
+Checks several promises on the same runs. `runs` is what [`cases`](#casestarget-boundaries--before) gives, and each promise is a function that takes a [`Case`](#case), asserts what must hold, and returns nothing:
 
 ```python
 def nothing_is_left_open(case):

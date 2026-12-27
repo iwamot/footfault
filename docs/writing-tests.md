@@ -317,7 +317,7 @@ There is nothing to ask for. Give those calls boundaries with failures, as any o
 
 **Calls that have nothing to do with each other** fail together when they are to one boundary, such as searches of several stores in turn. One more run fails all of them, and shows what is said when every search failed. If the code stops when the first fails, that one succeeds and those after it fail. So a promise about `case.failure` alone can break there: look at `case.failed_calls`.
 
-**Calls to different boundaries do not fail together** unless one was made because the other failed. To test what happens when both services are down, have one of them fail in `target` itself. [What else can be missed.](reference.md#casestarget-boundaries--before-real_threadsfalse)
+**Calls to different boundaries do not fail together** unless one was made because the other failed. To test what happens when both services are down, have one of them fail in `target` itself. [What else can be missed.](reference.md#casestarget-boundaries--before)
 
 **Code that never gives up** gets through after 100 tries, so the run ends. For code that gives up later than that, lower its number of tries in the test: `pytest -v` tells which calls were let through.
 
