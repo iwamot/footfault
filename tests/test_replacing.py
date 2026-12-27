@@ -1100,7 +1100,7 @@ def test_what_a_fake_calls_itself_is_neither_recorded_nor_failed(fake: str):
     runs = [
         (case.result, [call.args for call in case.calls_to(written)], [*files.files])
         for case in cases(target, [run, written], before=files.files.clear)
-        if fake != "failure" or case.failed_at is not None
+        if fake != "failure" or case.failed_call is not None
     ]
 
     if fake == "failure":

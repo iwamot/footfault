@@ -326,12 +326,13 @@ class Case[R]:
     """
     One run: the calls it made, which failed and how, and its result.
 
-    `failed_at` and `failure` tell of the call it failed first. It may have
+    `failed_call` and `failure` tell of the call it failed first. It may have
     failed others too, which `failed_calls` tells: each later try of that
     call, or a call the code makes only once something has failed.
     """
 
-    failed_at: int | None = None
+    # The position in `calls` of the call it failed first.
+    _failed_at: int | None = field(default=None, repr=False)
     failure: Failure | None = None
     calls: list[Call] = field(default_factory=list)
     # What the target returned, once its run has ended; a case is yielded only
@@ -395,7 +396,7 @@ class Case[R]:
     @property
     def failed_call(self) -> Call | None:
         """The call this run failed first; None for the run with none failing."""
-        return None if self.failed_at is None else self.calls[self.failed_at]
+        return None if self._failed_at is None else self.calls[self._failed_at]
 
     @property
     def failed_calls(self) -> list[Call]:
@@ -465,7 +466,7 @@ class Case[R]:
             str: The text.
         """
         lines = [str(self), *_story(self, _here())]
-        if self.failed_at is None:
+        if self._failed_at is None:
             here = _here()
             for at, call in enumerate(self.calls):
                 place = _place(call._lines, here)
@@ -919,7 +920,7 @@ def _equal(one: object, other: object) -> bool:
 
 
 def _without_contents(case: Case[object]) -> Case[object]:
-    kept = Case[object](case.failed_at, case.failure)
+    kept = Case[object](case._failed_at, case.failure)
     lines = cache(_code_lines)
     kept.calls = [
         Call(
@@ -965,7 +966,7 @@ class _Tally:
         self.let_through.clear()
 
     def count(self, case: Case[object]) -> None:
-        if case.failed_at is None:
+        if case._failed_at is None:
             self.failed.update(
                 {str(each): 0 for each in case._boundaries if each.failures}
             )

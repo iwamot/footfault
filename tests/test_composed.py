@@ -817,7 +817,7 @@ def test_what_the_task_that_met_a_failure_does_about_it_is_failed_too(
             [call.args for call in case.failed_calls]
             for case in cases(target, [Boundary(service.ask, failures=[fails])])
             # One in which every call fails, whatever led to it.
-            if case.failed_at is None or len(case.failed_calls) < len(case.calls)
+            if case.failed_call is None or len(case.failed_calls) < len(case.calls)
         ]
 
         # What another task does is never taken for what the failure led to.
@@ -864,13 +864,13 @@ def test_what_other_tasks_do_about_a_failure_is_failed_too(sent: int):
     ]
 
     met = [
-        (case.failed_at, case.failed_calls[1].args)
+        (case.failed_call is case.calls[0], case.failed_calls[1].args)
         for case in cases(target, boundaries)
         if {call.boundary.name for call in case.failed_calls} == {"fetch", "report"}
     ]
 
     assert [args for _, args in met] == [("failed",), ("retrying",)] * 2
-    assert [first == 0 for first, _ in met] == [True, True, False, False]
+    assert [first for first, _ in met] == [True, True, False, False]
 
 
 def left_over(expected: Sequence[str], after: Sequence[str]) -> list[int]:
@@ -921,7 +921,7 @@ def test_each_call_left_over_is_failed_too(expected: Sequence[str]):
         failed = [
             [at for at, call in enumerate(case.calls) if call.failure is not None]
             for case in cases(target, boundaries)
-            if case.failed_at == 0
+            if case.failed_call is case.calls[0]
         ]
 
         assert failed == [

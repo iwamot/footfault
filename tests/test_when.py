@@ -100,7 +100,6 @@ def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
 
         return [
             (
-                case.failed_at,
                 [
                     (call.args, call.failure and call.failure.label)
                     for call in case.calls
