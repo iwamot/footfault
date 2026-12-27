@@ -10,31 +10,8 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from footfault._asserts import Asserts
 from footfault._cases import _RESULT, Case, _brief, _here, _story, count_promise
-
-
-class _LeftOut(Exception):
-    """A promise says nothing about the run it was called with."""
-
-
-def only_when(holds: object) -> None:
-    """
-    Leave a run out of the promise that calls this, unless `holds`.
-
-    For a promise given to `check` that is about some of the runs only, such
-    as those in which every search failed. The run is not counted as one the
-    promise was checked on, and a promise left with no run is reported.
-
-    Args:
-        holds (object): Whether the promise says something about the run.
-    """
-    __tracebackhide__ = True
-    if not holds:
-        raise _LeftOut(
-            "`only_when` is for a promise given to `check`. In a loop over the"
-            " cases, leave a run out with `if`."
-        )
-
 
 # How many lines of a run's log the report shows; the last ones, which are
 # the nearest to what the promise saw.
@@ -83,6 +60,8 @@ class _Checked:
     promise: Callable[..., object]
     runs: int = 0
     broken: int = 0
+    # The lines of its `assert`s that no run got to, though some got to others.
+    left: list[int] = field(default_factory=list)
     # What the first run that broke it tells, a line each.
     first: list[str] = field(default_factory=list)
 
@@ -104,9 +83,11 @@ def check[R](runs: Iterable[Case[R]], *promises: Callable[[Case[R]], None]) -> i
     at what the run left behind. One that is broken does not keep the others
     from being checked, nor the later runs from being made.
 
-    A promise that calls `only_when` is checked on the runs it holds for. One
-    left with no run at all passed without looking at anything, and is
-    reported like a broken one.
+    A promise about some of the runs only leaves the others out with `if`. A
+    run counts for it when it got to an `assert`, or to a function that
+    asserts, such as `pytest.raises`. One that got there in no run passed
+    without looking at anything, and is reported like a broken one. So is one
+    with an `assert` of its own that no run got to, by the line of that.
 
     Args:
         runs (Iterable[Case]): The cases, as `cases` gives them. To check the
@@ -119,7 +100,7 @@ def check[R](runs: Iterable[Case[R]], *promises: Callable[[Case[R]], None]) -> i
             checked on, to compare with how many the test is to make.
 
     Raises:
-        AssertionError: A promise was broken, or was checked on no run. It
+        AssertionError: A promise was broken, or was not checked. It
             names each promise and, for a broken one, tells what happened in
             the first run that broke it, with what that run logged. A promise is broken by an `assert`
             that fails, by `pytest.fail`, and by a `pytest.raises` in which
@@ -143,6 +124,7 @@ def check[R](runs: Iterable[Case[R]], *promises: Callable[[Case[R]], None]) -> i
                 f"A promise is a function that takes a case, and not {promise!r}."
             )
     checked = [_Checked(promise) for promise in promises]
+    asserts = Asserts()
     made = 0
     try:
         each_run = iter(runs)
@@ -153,9 +135,8 @@ def check[R](runs: Iterable[Case[R]], *promises: Callable[[Case[R]], None]) -> i
             made += 1
             for each in checked:
                 try:
-                    said = each.promise(case)
-                except _LeftOut:
-                    continue
+                    with asserts.followed(each.promise):
+                        said = each.promise(case)
                 except _breaking() as error:
                     each.broken += 1
                     if not each.first:
@@ -168,6 +149,8 @@ def check[R](runs: Iterable[Case[R]], *promises: Callable[[Case[R]], None]) -> i
                             f"The promise `{each.name}` returned {_brief(said)}. A"
                             " promise asserts what must hold, and returns nothing."
                         )
+                    if not asserts.reached:
+                        continue
                 each.runs += 1
     except BaseException as error:
         # What ends the runs early is often what a broken promise leads to in
@@ -180,8 +163,11 @@ def check[R](runs: Iterable[Case[R]], *promises: Callable[[Case[R]], None]) -> i
                 for line in _broken(each):
                     error.add_note(f"footfault: {line}")
         raise
-    if any(each.broken or not each.runs for each in checked):
-        raise AssertionError(_report(checked))
+    for each in checked:
+        if each.runs and not each.broken:
+            each.left = asserts.left(each.promise)
+    if any(each.broken or each.left or not each.runs for each in checked):
+        raise AssertionError(_report(checked, made))
     for each in checked:
         count_promise(each.name, each.runs)
     return made
@@ -255,9 +241,9 @@ def _without(run: str, said: list[str]) -> list[str]:
     return lines
 
 
-def _report(checked: list[_Checked]) -> str:
+def _report(checked: list[_Checked], made: int) -> str:
     broken = [each.name for each in checked if each.broken]
-    unchecked = [each.name for each in checked if not each.runs]
+    unchecked = [each.name for each in checked if each.left or not each.runs]
     counts = [
         f"{len(names)} {what}"
         for names, what in ((broken, "broken"), (unchecked, "not checked"))
@@ -267,12 +253,24 @@ def _report(checked: list[_Checked]) -> str:
     lines = [f"{' and '.join(counts)}, of {len(checked)} promises: {names}"]
     for each in checked:
         if not each.runs:
-            lines.append(f"not checked: {each.name}, which no run was left for")
+            why = "no run got to an `assert` in it" if made else "there was no run"
+            lines.append(f"not checked: {each.name}, as {why}")
+        elif each.left:
+            which = _either([str(line) for line in each.left])
+            why = f"no run got to the `assert` at line {which}"
+            lines.append(f"not checked: {each.name}, as {why}")
         elif not each.broken:
             lines.append(f"kept: {each.name}, in {_runs(each)}")
         else:
             lines += _broken(each)
     return "\n".join(lines)
+
+
+def _either(names: list[str]) -> str:
+    """The names as they are said: `a`, `a or b`, `a, b, or c`."""
+    if len(names) < 3:
+        return " or ".join(names)
+    return f"{', '.join(names[:-1])}, or {names[-1]}"
 
 
 def _runs(each: _Checked) -> str:

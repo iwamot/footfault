@@ -60,27 +60,39 @@ check(cases(target, boundaries, before=restores(slack)), nothing_is_left_open)
 
 After each run, every promise is called with its case, in the order given. A promise that breaks does not stop the others, or the later runs. When every promise held in every run it was checked on, it returns the number of runs.
 
+**A run counts for a promise** when it got to an assertion in it. What the promise says nothing about is left out with `if`:
+
+```python
+def a_refusal_is_not_retried(case):
+    if case.failure is REFUSED:
+        assert len(case.calls_to("send")) == 1
+```
+
+These are assertions:
+
+- **an `assert`** in the promise, or in a function made in it
+- **a call from the promise to a function whose name starts with `assert`**, such as `assertEqual` of unittest, or to `pytest.raises` or `pytest.warns`
+- **either of these in what the promise calls**, when it has no `assert` of its own. An `assert` in a library does not count. When the promise has its own, those of its helpers do not count, as they can be about something else on the way there.
+
+`pytest.fail` breaks a promise, but a run in which it is not called does not count.
+
+**Every `assert` written in the promise must be got to** in some run. One that is not is told by its line, even when the promise got to others:
+
+```text
+not checked: a press that shows no error signs the person in, as no run got to the `assert` at line 268
+```
+
+Those in the functions it calls are not looked at one by one.
+
 **It raises:**
 
 | | |
 |---|---|
-| `AssertionError` | A promise broke, or was checked on no run. It lists every promise: `kept`, `broken`, or `not checked`, with the number of runs. For a broken one it adds the text of `case.explain()` for the first run that broke it, what that run logged, the line of the `assert`, and its message. A promise is named by its function, with spaces for the underscores. |
+| `AssertionError` | A promise broke, or was not checked: no run got to an assertion in it, or to one of its own `assert`s. It lists every promise: `kept`, `broken`, or `not checked`, with the number of runs. For a broken one it adds the text of `case.explain()` for the first run that broke it, what that run logged, the line of the `assert`, and its message. A promise is named by its function, with spaces for the underscores. |
 | `TypeError` | No promise is given, one is not a function, or one returned something, as `return a == b` does in place of `assert a == b`. |
 | what a promise raises | when that comes from anything but an `assert`, `pytest.fail`, or a `pytest.raises` in which nothing was raised, each of which breaks the promise. The runs end there. |
 
 It also raises what `cases` raises. That, and what a promise raises other than from an `assert`, carries a note of the promises broken in the runs before it.
-
-## `only_when(holds)`
-
-Called in a promise given to `check`. If `holds` is false, the promise says nothing about this run, and the rest of the function is skipped:
-
-```python
-def a_refusal_is_not_retried(case):
-    only_when(case.failure is REFUSED)
-    assert len(case.calls_to("send")) == 1
-```
-
-The run is not counted for that promise. A promise that no run is left for is reported as `not checked`. Outside a promise, use `if`.
 
 ## `restores(thing, *more)`
 

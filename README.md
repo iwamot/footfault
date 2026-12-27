@@ -141,19 +141,19 @@ A promise can depend on what failed: `if not case.failed("delete"):` skips the r
 **Several promises** can be checked on the same runs. Write each as a function named after what it promises, and give them to `check`. Here are the two promises of `publish` from the quick start:
 
 ```python
-from footfault import check, only_when
+from footfault import check
 
 
 def test_publish_keeps_its_promises():
     bucket = Bucket()
 
     def true_means_both_are_there(case):
-        only_when(case.result)
-        assert bucket.objects == {"a", "b"}
+        if case.result:
+            assert bucket.objects == {"a", "b"}
 
     def false_means_neither_is_there(case):
-        only_when(not case.result)
-        assert bucket.objects == set()
+        if not case.result:
+            assert bucket.objects == set()
 
     check(
         cases(
@@ -166,7 +166,7 @@ def test_publish_keeps_its_promises():
     )
 ```
 
-`check` calls every promise after every run, and a test that fails [names the promises that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-the-promises). `only_when` leaves out the runs a promise says nothing about.
+`check` calls every promise after every run, and a test that fails [names the promises that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-the-promises). Leave out the runs a promise says nothing about with `if`: a promise that gets to its `assert` in no run is reported too.
 
 **Retries, clean-ups, and error messages** are called only after a failure. They are failed too: a call the code tries again fails once, and in another run until the code gives up.
 

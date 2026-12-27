@@ -36,7 +36,7 @@ List what the library really raises and what the service really answers with: `r
 ## 4. Write each promise as a function, and check them all
 
 ```python
-from footfault import Boundary, cases, check, only_when, raises, restores
+from footfault import Boundary, cases, check, raises, restores
 
 
 class Store:
@@ -77,12 +77,12 @@ def test_a_report_is_stored_whole_or_not_at_all():
     boundaries = [Boundary(store, "put", failures=FAILURES)]
 
     def true_means_both_are_stored(case):
-        only_when(case.result)
-        assert sorted(store.objects) == ["index", "report"]
+        if case.result:
+            assert sorted(store.objects) == ["index", "report"]
 
     def false_means_neither_is_stored(case):
-        only_when(not case.result)
-        assert store.objects == {}
+        if not case.result:
+            assert store.objects == {}
 
     check(
         cases(lambda: save_report(store), boundaries, before=restores(store)),
@@ -93,7 +93,7 @@ def test_a_report_is_stored_whole_or_not_at_all():
 
 - A promise is a function that takes `case` and asserts, named after what it promises. `check` calls each after every run. A failing test names the promises that broke, and tells the first run that broke each.
 - Assert on `case.result`, which is what the target returned, and on what the run left behind.
-- `only_when(case.result)` leaves out the runs a promise says nothing about. Leave out only those: a promise left with no run is reported as not checked. One that some parameters of the test cannot reach is given to `check` for the others only.
+- Leave out the runs a promise says nothing about with `if`, and only those: a promise is reported as not checked when no run gets to one of its `assert`s. So use `assert`, not `pytest.fail` under an `if`. One that some parameters of the test cannot reach is given to `check` for the others only.
 - An exception the target lets out ends the test. Where raising is right, catch it in the target and return it.
 - `case.failed("delete")` is the calls to `delete` that failed, and `len(case.calls_to("put"))` counts the calls to `put`, failed or not.
 - `check` returns how many runs there were, to compare with how many the test is to make.
