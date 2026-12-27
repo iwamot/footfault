@@ -1,4 +1,4 @@
-"""The handlers no test entered, as `python -m footfault unentered` lists them."""
+"""The handlers no test entered, as `python -m footfault untested` lists them."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from itertools import product
 
 import pytest
 
-from footfault._unentered import Handler, handlers, report, unentered
+from footfault._untested import Handler, handlers, report, untested
 
 pytest_plugins = ["pytester"]
 
@@ -64,7 +64,7 @@ def test_every_except_of_a_file_is_found_with_where_it_is_and_what_it_does():
 
 def test_a_file_with_no_except_has_no_handler():
     assert handlers("def save():\n    return 1\n") == []
-    assert unentered("def save():\n    return 1\n", {1, 2}) == []
+    assert untested("def save():\n    return 1\n", {1, 2}) == []
 
 
 def test_a_handler_is_entered_by_any_line_of_what_it_does_and_by_no_other():
@@ -73,7 +73,7 @@ def test_a_handler_is_entered_by_any_line_of_what_it_does_and_by_no_other():
     lines = [4, 5, 6, 12, 13, 14, 15, 16, 17]
     for chosen in product([False, True], repeat=len(lines)):
         executed = {line for line, on in zip(lines, chosen, strict=True) if on}
-        missed = unentered(SOURCE, executed)
+        missed = untested(SOURCE, executed)
         for handler in HANDLERS[:3]:
             own = set(range(handler.first, handler.last + 1))
             assert (handler in missed) == (not own & executed), executed
@@ -82,7 +82,7 @@ def test_a_handler_is_entered_by_any_line_of_what_it_does_and_by_no_other():
 
 def test_a_statement_over_several_lines_enters_by_any_of_them():
     for line in (19, 20, 21):
-        assert HANDLERS[3] not in unentered(SOURCE, {line})
+        assert HANDLERS[3] not in untested(SOURCE, {line})
 
 
 def test_the_report_names_each_handler_and_counts_them_of_all():
@@ -142,7 +142,7 @@ def test_the_command_lists_what_the_tests_under_coverage_did_not_enter(
     pytester.makepyfile(shop=SHOP, test_shop=SHOP_TEST)
     pytester.runpytest_subprocess("--cov=shop", "-p", "no:cacheprovider")
 
-    ran = pytester.run(sys.executable, "-m", "footfault", "unentered")
+    ran = pytester.run(sys.executable, "-m", "footfault", "untested")
 
     assert ran.ret == 0
     assert ran.outlines == [
@@ -154,7 +154,7 @@ def test_the_command_lists_what_the_tests_under_coverage_did_not_enter(
 def test_the_command_says_what_to_run_first_where_there_is_no_coverage_data(
     pytester: pytest.Pytester,
 ):
-    ran = pytester.run(sys.executable, "-m", "footfault", "unentered")
+    ran = pytester.run(sys.executable, "-m", "footfault", "untested")
 
     assert ran.ret == 2
     assert ran.outlines == []
@@ -162,8 +162,13 @@ def test_the_command_says_what_to_run_first_where_there_is_no_coverage_data(
     assert "pytest --cov" in ran.stderr.str()
 
 
-def test_the_command_refuses_what_it_does_not_know(pytester: pytest.Pytester):
-    ran = pytester.run(sys.executable, "-m", "footfault", "unentred")
+@pytest.mark.parametrize("given", [[], ["untestde"], ["guide", "more"]])
+def test_the_command_tells_what_it_can_do_when_not_asked_for_either(
+    given: list[str], pytester: pytest.Pytester
+):
+    ran = pytester.run(sys.executable, "-m", "footfault", *given)
 
     assert ran.ret == 2
-    assert "python -m footfault unentered [COVERAGE_DATA]" in ran.stderr.str()
+    assert ran.outlines == []
+    assert "`python -m footfault guide`" in ran.stderr.str()
+    assert "python -m footfault untested [COVERAGE_DATA]" in ran.stderr.str()

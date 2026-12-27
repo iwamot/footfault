@@ -58,8 +58,8 @@ def test_the_promises_of_the_quick_start_are_named_when_broken_and_kept_once_fix
 
     failed.stdout.fnmatch_lines(
         [
-            "E * 1 broken, of 2 promises: false means neither is there",
-            "E * kept: true means both are there, in 1 run",
+            "E * 1 broken, of 2 assertions: false means neither is there",
+            "E * ok: true means both are there, in 1 run",
             "E * broken: false means neither is there, in 1 of 2 runs, the first:",
             "E *     call #1 to Bucket.put('b') failing with OSError()",
         ]
@@ -81,7 +81,7 @@ def test_the_examples_pass(number: int, pytester: pytest.Pytester):
 def test_running_the_package_prints_the_guide(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ):
-    monkeypatch.setattr(sys, "argv", ["footfault"])
+    monkeypatch.setattr(sys, "argv", ["footfault", "guide"])
 
     with pytest.raises(SystemExit) as ended:
         runpy.run_module("footfault", run_name="__main__")
@@ -110,7 +110,7 @@ def test_the_test_in_the_guide_passes_and_fails_once_the_code_is_broken(
 
 
 def test_the_log_of_the_failing_run_follows_the_last_mark(pytester: pytest.Pytester):
-    (reset,) = [
+    (prepare,) = [
         block
         for block in blocks(DOCS["writing-tests.md"], "python")
         if "next run" in block
@@ -120,12 +120,12 @@ def test_the_log_of_the_failing_run_follows_the_last_mark(pytester: pytest.Pytes
 import logging
 from types import SimpleNamespace
 
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 bucket = SimpleNamespace(objects=[], put=lambda name: None)
 
 
-{reset}
+{prepare}
 
 def upload():
     for name in ("a", "b", "c"):
@@ -136,9 +136,9 @@ def upload():
 
 
 def test_upload():
-    put = Boundary(bucket.put, failures=[raises(OSError)])
-    for case in cases(upload, [put], before=reset):
-        assert not any(call.args == ("b",) for call in case.failed_calls)
+    put = Patch(bucket.put, failures=[Failure(OSError)])
+    for result in run(upload, [put], before=prepare):
+        assert not any(call.args == ("b",) for call in result.failed_calls())
 """
     )
 
@@ -153,7 +153,7 @@ def test_upload():
     assert "footfault: call #1 to" in without_log
 
 
-def test_the_endings_show_a_bug_with_no_promise_written(
+def test_the_endings_show_a_bug_with_no_assertion_written(
     pytester: pytest.Pytester,
 ):
     (listing,) = [
@@ -165,11 +165,11 @@ def test_the_endings_show_a_bug_with_no_promise_written(
         f"""
 from types import SimpleNamespace
 
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 bucket = SimpleNamespace(objects=[])
 bucket.put = bucket.objects.append
-reset = bucket.objects.clear
+prepare = bucket.objects.clear
 
 
 def target():
@@ -181,7 +181,7 @@ def target():
     return "stored"
 
 
-boundaries = [Boundary(bucket.put, failures=[raises(OSError)])]
+patches = [Patch(bucket.put, failures=[Failure(OSError)])]
 {listing}"""
     )
 
@@ -204,7 +204,7 @@ def anchors(text: str) -> set[str]:
     }
 
 
-@pytest.mark.parametrize("name", ["boundaries.md", "examples.md", "writing-tests.md"])
+@pytest.mark.parametrize("name", ["patches.md", "examples.md", "writing-tests.md"])
 def test_a_document_that_lists_its_sections_lists_each_in_order(name: str):
     prose = re.sub(r"^```.*?^```", "", DOCS[name], flags=re.DOTALL | re.MULTILINE)
     opening, *_ = re.split(r"^## ", prose, maxsplit=1, flags=re.MULTILINE)

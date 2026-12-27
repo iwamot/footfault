@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from footfault import Boundary, cases, raises, returns
+from footfault import Failure, Patch, run
 
 
 class Handled(Exception):
@@ -143,12 +143,12 @@ def test_a_generator_gets_what_it_would_without_a_stand_in(
         expected = used(api.read(alone), steps)
 
         log: Log = []
-        (run,) = cases(
+        (result,) = run(
             lambda log=log, steps=steps, api=api: used(api.read(log), steps),
-            [Boundary(api.read)],
+            [Patch(api.read)],
         )
 
-        assert (run.result, log) == (expected, alone), steps
+        assert (result.return_value, log) == (expected, alone), steps
 
 
 @pytest.mark.parametrize(
@@ -163,15 +163,18 @@ def test_an_async_generator_gets_what_it_would_without_a_stand_in(
         expected = asyncio.run(used_async(api.read(alone), steps))
 
         log: Log = []
-        (run,) = cases(
+        (result,) = run(
             lambda log=log, steps=steps, api=api: used_async(api.read(log), steps),
-            [Boundary(api.read)],
+            [Patch(api.read)],
         )
 
-        assert (run.result, log) == (expected, alone), steps
+        assert (result.return_value, log) == (expected, alone), steps
 
 
-FAILING = [raises(Refused), returns("lost", lambda: "lost")]
+FAILING = [
+    Failure(Refused),
+    Failure("lost", label="lost"),
+]
 # What each run gets for a next, a throw the generator handles, and a next.
 EXPECTED = [
     ["a", "handled", "b"],
@@ -187,13 +190,12 @@ TAKEN = ("next", "throw handled", "next")
 
 def test_a_step_taken_by_a_throw_can_fail():
     api = SimpleNamespace(read=lambda: goes_on([]))
-    runs = cases(
-        lambda: used(api.read(), TAKEN), [Boundary(api.read, failures=FAILING)]
-    )
+    runs = run(lambda: used(api.read(), TAKEN), [Patch(api.read, failures=FAILING)])
 
     ended = ("ended", None)
-    assert [case.result for case in runs] == [
-        [ended if got is StopIteration else got for got in run] for run in EXPECTED
+    assert [result.return_value for result in runs] == [
+        [ended if got is StopIteration else got for got in result]
+        for result in EXPECTED
     ]
 
 
@@ -203,15 +205,15 @@ def test_an_async_step_taken_by_a_throw_can_fail():
     async def target() -> Log:
         return await used_async(api.read(), TAKEN)
 
-    runs = cases(target, [Boundary(api.read, failures=FAILING)])
+    runs = run(target, [Patch(api.read, failures=FAILING)])
 
     # One that has ended gives nothing for what is thrown into it.
-    assert [case.result for case in runs] == [
+    assert [result.return_value for result in runs] == [
         [
             {StopIteration: StopAsyncIteration, Handled: None}.get(got, got)
-            for got in run
+            for got in result
         ]
-        for run in EXPECTED
+        for result in EXPECTED
     ]
 
 
@@ -223,9 +225,9 @@ def test_leaving_an_async_generator_open_takes_no_step():
         # Dropped here, it is closed by a task that ends with the loop.
         return await anext(api.read(log))
 
-    (run,) = cases(target, [Boundary(api.read)])
+    (result,) = run(target, [Patch(api.read)])
 
-    assert (run.result, len(run.calls), log) == ("a", 1, ["closed"])
+    assert (result.return_value, len(result.calls()), log) == ("a", 1, ["closed"])
 
 
 def test_what_is_thrown_past_an_answer_that_takes_nothing_comes_back():
@@ -247,15 +249,15 @@ def test_what_is_thrown_past_an_answer_that_takes_nothing_comes_back():
     api = SimpleNamespace(read=read, read_async=read_async)
     steps = ("next", "throw handled")
 
-    (run,) = cases(
-        lambda: used(api.read(), steps), [Boundary(api.read, answer=lambda: "ab")]
+    (result,) = run(
+        lambda: used(api.read(), steps), [Patch(api.read, fake=lambda: "ab")]
     )
-    (later,) = cases(
+    (later,) = run(
         lambda: used_async(api.read_async(), steps),
-        [Boundary(api.read_async, answer=Plain)],
+        [Patch(api.read_async, fake=Plain)],
     )
 
-    assert run.result == later.result == ["a", Handled]
+    assert result.return_value == later.return_value == ["a", Handled]
 
 
 def test_what_is_thrown_at_the_end_a_failure_hides_comes_back():
@@ -267,14 +269,14 @@ def test_what_is_thrown_at_the_end_a_failure_hides_comes_back():
 
     api = SimpleNamespace(read=read, read_async=read_async)
     steps = ("next", "next", "throw handled")
-    lost = returns("lost", lambda: "lost")
+    lost = Failure("lost", label="lost")
 
-    *_, run = cases(
-        lambda: used(api.read(), steps), [Boundary(api.read, failures=[lost])]
+    *_, result = run(
+        lambda: used(api.read(), steps), [Patch(api.read, failures=[lost])]
     )
-    *_, later = cases(
+    *_, later = run(
         lambda: used_async(api.read_async(), steps),
-        [Boundary(api.read_async, failures=[lost])],
+        [Patch(api.read_async, failures=[lost])],
     )
 
-    assert run.result == later.result == ["a", "lost", Handled]
+    assert result.return_value == later.return_value == ["a", "lost", Handled]

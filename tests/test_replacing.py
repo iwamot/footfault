@@ -23,7 +23,7 @@ from typing import ClassVar, Self
 
 import pytest
 
-from footfault import Boundary, Failure, cases, raises
+from footfault import Failure, Patch, run
 
 
 class Refused(Exception):
@@ -222,13 +222,16 @@ def test_a_replaced_call_differs_from_the_real_one_only_where_it_fails(
     real = target()
     assert isinstance(real, tuple)
 
-    happy, *failed = cases(
-        target, [Boundary(call_of(owner, name), failures=[raises(Refused)])]
+    happy, *failed = run(
+        target,
+        [Patch(call_of(owner, name), failures=[Failure(Refused)])],
     )
 
-    assert happy.result == real
+    assert happy.return_value == real
     assert failed
-    assert {case.result for case in failed} == {f"refused where it is {real[0]}"}
+    assert {result.return_value for result in failed} == {
+        f"refused where it is {real[0]}"
+    }
     assert vars(owner).get(name) is held
     assert target() == real
 
@@ -284,15 +287,15 @@ def test_a_replaced_call_reads_as_the_real_one(
 
     real = target()
 
-    (happy,) = cases(target, [Boundary(call_of(owner, name))])
+    (happy,) = run(target, [Patch(call_of(owner, name))])
 
     assert [
         seen if isinstance(expected, type) else expected
-        for seen, expected in zip(happy.result, real, strict=True)
-    ] == happy.result
+        for seen, expected in zip(happy.return_value, real, strict=True)
+    ] == happy.return_value
     assert all(
         seen == expected
-        for seen, expected in zip(happy.result, real, strict=True)
+        for seen, expected in zip(happy.return_value, real, strict=True)
         if not isinstance(expected, type)
     )
 
@@ -325,13 +328,15 @@ def test_a_call_is_recorded_and_answered_with_the_instance_or_class_it_is_made_o
     def echo(*args: object) -> object:
         return args
 
-    boundary = Boundary(
-        getattr(owner, name), answer=echo, failures=[Failure("echo", echo)]
+    patch = Patch(
+        getattr(owner, name),
+        fake=echo,
+        failures=[Failure(echo, label="echo")],
     )
 
-    for case in cases(lambda: getattr(reached, name)(*args), [boundary]):
-        assert case.result == given
-        assert case.calls[0].args == given
+    for result in run(lambda: getattr(reached, name)(*args), [patch]):
+        assert result.return_value == given
+        assert result.calls()[0].args == given
 
 
 class Top:
@@ -353,7 +358,7 @@ class Bottom(Middle):
 
 
 @pytest.mark.parametrize("name", ["read", "name"])
-def test_boundaries_that_reach_the_same_calls_may_be_given_in_any_order(name: str):
+def test_patches_that_reach_the_same_calls_may_be_given_in_any_order(name: str):
     instances = [Top(), Middle(), Bottom()]
     # Where a class or an instance has the call of another, it is one call.
     calls: list[Callable[..., str]] = []
@@ -374,13 +379,17 @@ def test_boundaries_that_reach_the_same_calls_may_be_given_in_any_order(name: st
     for chosen in itertools.chain.from_iterable(
         itertools.combinations(calls, size) for size in (1, 2, 3)
     ):
-        boundaries = [Boundary(call, failures=[raises(Refused)]) for call in chosen]
+        patches = [Patch(call, failures=[Failure(Refused)]) for call in chosen]
         orders = [
             [
-                (case.result, [call.boundary for call in case.calls], case.failed_calls)
-                for case in cases(target, order)
+                (
+                    result.return_value,
+                    [call.function for call in result.calls()],
+                    result.failed_calls(),
+                )
+                for result in run(target, order)
             ]
-            for order in itertools.permutations(boundaries)
+            for order in itertools.permutations(patches)
         ]
         assert orders[0][0][0] == real, chosen
         assert all(order == orders[0] for order in orders), chosen
@@ -429,16 +438,16 @@ class RefusingToSet:
 @pytest.mark.parametrize(
     ("count", "refusing"), [(n, k) for n in (1, 2, 3) for k in range(n)]
 )
-def test_a_boundary_that_is_refused_leaves_every_call_as_it_was(
+def test_a_patch_that_is_refused_leaves_every_call_as_it_was(
     refuses: str, count: int, refusing: int
 ):
     owners = [
         RefusingToSet(refuses if i == refusing else "nothing") for i in range(count)
     ]
-    boundaries = [Boundary(owner.read) for owner in owners]
+    patches = [Patch(owner.read) for owner in owners]
 
     with pytest.raises(ValueError, match=refuses) as refused:
-        next(cases(lambda: [owner.read() for owner in owners], boundaries))
+        next(run(lambda: [owner.read() for owner in owners], patches))
 
     if refuses == "before it is set":
         # Nothing is there to put back, so nothing else is refused.
@@ -483,13 +492,13 @@ def test_a_stream_closes_an_answer_and_the_iterator_it_gave(refuses: bool):
         # Read here, since the loop closes what is left open as it ends.
         return list(closed)
 
-    events = Boundary(
+    events = Patch(
         Base.streamed,
-        answer=lambda self: Feed(closed, refuses=refuses),
-        failures=[raises(Refused)],
+        fake=lambda self: Feed(closed, refuses=refuses),
+        failures=[Failure(Refused)],
     )
 
-    results = [case.result for case in cases(target, [events])]
+    results = [result.return_value for result in run(target, [events])]
 
     assert results == [["iterator", "answer"]] * 2
 
@@ -511,7 +520,7 @@ class Reader:
 
 def test_a_stream_closes_an_answer_that_is_its_own_iterator_once():
     reader = Reader()
-    events = Boundary(Base.streamed, answer=lambda self: reader, failures=[])
+    events = Patch(Base.streamed, fake=lambda self: reader, failures=[])
 
     async def target() -> int:
         stream = Base().streamed()
@@ -519,7 +528,7 @@ def test_a_stream_closes_an_answer_that_is_its_own_iterator_once():
         await stream.aclose()
         return reader.closed
 
-    assert [case.result for case in cases(target, [events])] == [1]
+    assert [result.return_value for result in run(target, [events])] == [1]
 
 
 class Opened:
@@ -537,9 +546,9 @@ class Opened:
 def test_a_stream_closes_an_answer_that_gives_no_iterator():
     opened = Opened()
     base = Base()
-    boundaries = [
-        Boundary(base.method),
-        Boundary(base.streamed, answer=lambda: opened),
+    patches = [
+        Patch(base.method),
+        Patch(base.streamed, fake=lambda: opened),
     ]
 
     async def target() -> int:
@@ -548,7 +557,7 @@ def test_a_stream_closes_an_answer_that_gives_no_iterator():
             await anext(base.streamed())
         return opened.closed
 
-    assert [case.result for case in cases(target, boundaries)] == [1]
+    assert [result.return_value for result in run(target, patches)] == [1]
 
 
 class Streams:
@@ -582,9 +591,12 @@ def test_each_step_of_a_stream_an_object_gives_fails_on_its_own(
             read.append("refused")
         return read
 
-    runs = cases(target, [Boundary(call_of(owner, name), failures=[raises(Refused)])])
+    runs = run(
+        target,
+        [Patch(call_of(owner, name), failures=[Failure(Refused)])],
+    )
 
-    assert [case.result for case in runs] == [
+    assert [result.return_value for result in runs] == [
         ["a", "b"],
         ["refused"],
         ["a", "refused"],
@@ -616,9 +628,7 @@ def test_code_calls_the_methods_of_a_call_that_is_replaced():
     loader = Loader()
     outside = ModuleType("outside")
     vars(outside).update(load=load, loader=loader, Loader=Loader)
-    boundaries = [
-        Boundary(getattr(outside, name)) for name in ("load", "loader", "Loader")
-    ]
+    patches = [Patch(getattr(outside, name)) for name in ("load", "loader", "Loader")]
 
     def target() -> list[object]:
         outside.load("a")
@@ -631,7 +641,7 @@ def test_code_calls_the_methods_of_a_call_that_is_replaced():
             outside.Loader.named(),
         ]
 
-    assert [case.result for case in cases(target, boundaries)] == [
+    assert [result.return_value for result in run(target, patches)] == [
         [0, "loaded", "Loader", "Loader"]
     ]
     assert loader.forgot == ["a"]
@@ -645,9 +655,9 @@ def test_a_stand_in_the_code_deletes_is_not_missed_as_the_run_ends():
         del base.method
         return [first, base.method("a")]
 
-    runs = list(cases(target, [Boundary(base.method)]))
+    runs = list(run(target, [Patch(base.method)]))
 
-    assert runs[0].result == [("Base", ("a",))] * 2
+    assert runs[0].return_value == [("Base", ("a",))] * 2
     assert vars(base) == {}
 
 
@@ -677,9 +687,12 @@ def test_a_call_replaced_through_a_proxy_is_put_back():
         except Refused:
             return "refused"
 
-    runs = cases(target, [Boundary(getattr(proxy, name), failures=[raises(Refused)])])
+    runs = run(
+        target,
+        [Patch(getattr(proxy, name), failures=[Failure(Refused)])],
+    )
 
-    assert [case.result for case in runs] == [("Base", ("a",)), "refused"]
+    assert [result.return_value for result in runs] == [("Base", ("a",)), "refused"]
     assert vars(base) == {}
 
 
@@ -687,7 +700,7 @@ def test_what_an_instance_keeps_under_the_name_of_its_property_is_left_there():
     client = Refusing("nothing")
     vars(client)["read"] = "mine"
 
-    list(cases(lambda: client.read(), [Boundary(client.read)]))
+    list(run(lambda: client.read(), [Patch(client.read)]))
 
     assert client.read is client.real
     assert vars(client)["read"] == "mine"
@@ -715,13 +728,15 @@ def test_making_an_object_is_replaced_where_python_lets_it_be_put_back():
             return "refused"
 
     for kind, name in ((Made, "__init__"), (Making, "__new__")):
-        boundary = Boundary(getattr(kind, name), failures=[raises(Refused)])
-        results = [case.result for case in cases(lambda k=kind: target(k), [boundary])]
+        patch = Patch(getattr(kind, name), failures=[Failure(Refused)])
+        results = [
+            result.return_value for result in run(lambda k=kind: target(k), [patch])
+        ]
         assert results == ["a", "refused"]
         assert target(kind) == "a"
 
     with pytest.raises(ValueError, match="Give the `__init__` of the class"):
-        next(cases(lambda: target(Made), [Boundary(Made.__new__)]))
+        next(run(lambda: target(Made), [Patch(Made.__new__)]))
     assert target(Made) == "a"
 
 
@@ -749,9 +764,9 @@ def test_a_call_a_class_keeps_by_a_property_of_its_metaclass_is_put_back():
         except Refused:
             return "refused"
 
-    runs = cases(target, [Boundary(OfMetaclass.read, failures=[raises(Refused)])])
+    runs = run(target, [Patch(OfMetaclass.read, failures=[Failure(Refused)])])
 
-    assert [case.result for case in runs] == ["real", "refused"]
+    assert [result.return_value for result in runs] == ["real", "refused"]
     assert kept.read is held
 
 
@@ -759,13 +774,13 @@ def test_a_call_a_class_keeps_by_a_property_of_its_metaclass_is_put_back():
     "escaping",
     [asyncio.CancelledError, SystemExit, KeyboardInterrupt, pytest.fail.Exception],
 )
-def test_what_ends_the_program_or_a_task_names_the_case_it_escaped_from(
+def test_what_ends_the_program_or_a_task_names_the_run_it_escaped_from(
     escaping: type[BaseException],
 ):
     base = Base()
-    runs = cases(
+    runs = run(
         lambda: base.method(),
-        [Boundary(base.method, failures=[raises(escaping)])],
+        [Patch(base.method, failures=[Failure(escaping)])],
     )
     next(runs)
 
@@ -795,25 +810,25 @@ class Lending:
 def test_a_method_a_property_gives_is_recorded_with_the_instance_it_is_read_from():
     lending = Lending(Base())
 
-    (run,) = cases(lambda: lending.read("a"), [Boundary(Lending.read)])
+    (result,) = run(lambda: lending.read("a"), [Patch(Lending.read)])
 
-    assert run.result == ("Base", ("a",))
-    assert run.calls[0].args == (lending, "a")
+    assert result.return_value == ("Base", ("a",))
+    assert result.calls()[0].args == (lending, "a")
 
 
 @pytest.mark.parametrize("instance_first", [True, False])
-def test_a_method_a_property_gives_is_called_once_where_two_boundaries_reach_it(
+def test_a_method_a_property_gives_is_called_once_where_two_patches_reach_it(
     instance_first: bool,
 ):
     lending = Lending(Base())
     held = lending.read
-    wide, near = Boundary(Lending.read), Boundary(lending.read)
-    boundaries = [near, wide] if instance_first else [wide, near]
+    wide, near = Patch(Lending.read), Patch(lending.read)
+    patches = [near, wide] if instance_first else [wide, near]
 
-    (run,) = cases(lambda: lending.read("a"), boundaries)
+    (result,) = run(lambda: lending.read("a"), patches)
 
-    assert run.result == ("Base", ("a",))
-    assert [call.boundary for call in run.calls] == [near]
+    assert result.return_value == ("Base", ("a",))
+    assert [call.function for call in result.calls()] == [near.function]
     assert lending.read is held
 
 
@@ -827,7 +842,9 @@ def test_a_method_written_in_c_is_bound_as_the_real_one():
 
     real = target()
 
-    assert [case.result for case in cases(target, [Boundary(Text.upper)])] == [real]
+    assert [result.return_value for result in run(target, [Patch(Text.upper)])] == [
+        real
+    ]
 
 
 class Remembering:
@@ -845,9 +862,11 @@ def test_a_call_a_cached_property_has_not_given_cannot_be_deleted():
             del remembering.read
         return [remembering.read()]
 
-    runs = cases(target, [Boundary(Remembering.read)])
+    runs = run(target, [Patch(Remembering.read)])
 
-    assert [(case.result, len(case.calls)) for case in runs] == [(["real"], 2)]
+    assert [(result.return_value, len(result.calls())) for result in runs] == [
+        (["real"], 2)
+    ]
 
 
 class KeepsAll(type):
@@ -869,7 +888,7 @@ class StillKept(Kept):
 
 def test_a_call_that_cannot_be_put_back_says_so():
     with pytest.raises(AttributeError, match="method is kept"):
-        next(cases(lambda: StillKept().method(), [Boundary(StillKept.method)]))
+        next(run(lambda: StillKept().method(), [Patch(StillKept.method)]))
 
 
 class Watched:
@@ -891,7 +910,7 @@ def test_replacing_a_call_that_is_an_object_does_not_read_its_properties():
     outside = ModuleType("outside")
     vars(outside)["read"] = watched
 
-    list(cases(lambda: outside.read(), [Boundary(outside.read)]))
+    list(run(lambda: outside.read(), [Patch(outside.read)]))
 
     assert watched.asked == 0
 
@@ -940,11 +959,11 @@ def test_a_call_is_replaced_in_an_instance_that_was_given_it(
     call: Callable[..., object], keeper: type[Keeps | KeepsInSlot]
 ):
     kept = keeper(call)
-    boundary = Boundary(kept.send, failures=[raises(Refused)])
+    patch = Patch(kept.send, failures=[Failure(Refused)])
 
-    runs = list(cases(lambda: refusing(lambda: kept.send("a")), [boundary]))
+    runs = list(run(lambda: refusing(lambda: kept.send("a")), [patch]))
 
-    assert [case.result for case in runs] == ["a", "refused"]
+    assert [result.return_value for result in runs] == ["a", "refused"]
     assert kept.send is call
 
 
@@ -955,8 +974,8 @@ def test_a_method_with_two_names_is_replaced_under_both():
         return [refusing(lambda: api.request("a")), refusing(lambda: api.also("b"))]
 
     for call in (api.request, api.also, Api.request, Api.also):
-        runs = list(cases(target, [Boundary(call, failures=[raises(Refused)])]))
-        assert [case.result for case in runs][1:3] == [
+        runs = list(run(target, [Patch(call, failures=[Failure(Refused)])]))
+        assert [result.return_value for result in runs][1:3] == [
             ["refused", "b"],
             ["a", "refused"],
         ]
@@ -969,11 +988,14 @@ def test_a_partial_method_can_be_given_from_an_instance_or_its_class():
     def target() -> list[object]:
         return [refusing(api.get), refusing(other.get)]
 
-    of_one = cases(target, [Boundary(api.get, failures=[raises(Refused)])])
-    of_all = cases(target, [Boundary(Api.get, failures=[raises(Refused)])])
+    of_one = run(target, [Patch(api.get, failures=[Failure(Refused)])])
+    of_all = run(target, [Patch(Api.get, failures=[Failure(Refused)])])
 
-    assert [case.result for case in of_one] == [["get", "get"], ["refused", "get"]]
-    assert [case.result for case in of_all][1:3] == [
+    assert [result.return_value for result in of_one] == [
+        ["get", "get"],
+        ["refused", "get"],
+    ]
+    assert [result.return_value for result in of_all][1:3] == [
         ["refused", "get"],
         ["get", "refused"],
     ]
@@ -993,12 +1015,12 @@ class MakesUp:
 
 def test_a_call_that_is_made_up_as_it_is_asked_for_is_replaced():
     api = MakesUp()
-    boundary = Boundary(api.send, failures=[raises(Refused)])
+    patch = Patch(api.send, failures=[Failure(Refused)])
 
-    runs = cases(lambda: refusing(lambda: api.send()), [boundary])
+    runs = run(lambda: refusing(lambda: api.send()), [patch])
 
-    assert [case.result for case in runs] == ["made up send", "refused"]
-    assert str(boundary) == "MakesUp.send"
+    assert [result.return_value for result in runs] == ["made up send", "refused"]
+    assert str(patch) == "MakesUp.send"
     assert api.send() == "made up send"
 
 
@@ -1029,14 +1051,14 @@ def test_every_module_that_imported_a_call_has_it_replaced_however_it_did(
 
     # The first run is the first to import `inside_of_it`.
     runs = list(
-        cases(
+        run(
             lambda: refusing(lambda: (*code.fetch(), renaming.r())),
-            [Boundary(real, failures=[raises(Refused)])],
+            [Patch(real, failures=[Failure(Refused)])],
         )
     )
 
-    assert [case.result for case in runs] == [("real",) * 3, *["refused"] * 3]
-    assert [len(case.calls) for case in runs] == [3, 1, 2, 3]
+    assert [result.return_value for result in runs] == [("real",) * 3, *["refused"] * 3]
+    assert [len(result.calls()) for result in runs] == [3, 1, 2, 3]
     assert sys.modules["inside_of_it"].send is renaming.r is outside.send is real
 
 
@@ -1068,7 +1090,7 @@ def test_what_a_fake_calls_itself_is_neither_recorded_nor_failed(fake: str):
     async def run_later(tell: Callable[[str], None]) -> None:
         raise NotImplementedError
 
-    written = Boundary(files.write, failures=[raises(Refused)])
+    written = Patch(files.write, failures=[Failure(Refused)])
     ways = {"async": run_later, "no answer": Faking().answer}
     api = SimpleNamespace(run=ways.get(fake, lambda tell: None))
     answers = {
@@ -1082,11 +1104,11 @@ def test_what_a_fake_calls_itself_is_neither_recorded_nor_failed(fake: str):
         "no answer": None,
     }
     failures = (
-        [Failure("half", lambda tell: files.write("by the fake"))]
+        [Failure(lambda tell: files.write("by the fake"), label="half")]
         if fake == "failure"
         else []
     )
-    run = Boundary(api.run, answer=answers[fake], failures=failures)
+    running = Patch(api.run, fake=answers[fake], failures=failures)
 
     async def awaited() -> None:
         await api.run(lambda name: files.write(name))
@@ -1098,9 +1120,13 @@ def test_what_a_fake_calls_itself_is_neither_recorded_nor_failed(fake: str):
         return refusing(lambda: api.run(lambda name: files.write(name)))
 
     runs = [
-        (case.result, [call.args for call in case.calls_to(written)], [*files.files])
-        for case in cases(target, [run, written], before=files.files.clear)
-        if fake != "failure" or case.failed_call is not None
+        (
+            result.return_value,
+            [call.args for call in result.calls(to=written)],
+            [*files.files],
+        )
+        for result in run(target, [running, written], before=files.files.clear)
+        if fake != "failure" or result.failed_calls()
     ]
 
     if fake == "failure":
@@ -1114,12 +1140,12 @@ def test_what_a_fake_calls_itself_is_neither_recorded_nor_failed(fake: str):
 
 
 def test_an_answer_can_call_what_it_answers_for():
-    boundary = Boundary(sent, answer=lambda kind: f"asked for {sent(kind)}")
+    patch = Patch(sent, fake=lambda kind: f"asked for {sent(kind)}")
 
-    (run,) = cases(lambda: sent("a"), [boundary])
+    (result,) = run(lambda: sent("a"), [patch])
 
-    assert run.result == "asked for a"
-    assert len(run.calls) == 1
+    assert result.return_value == "asked for a"
+    assert len(result.calls()) == 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1138,21 +1164,24 @@ def test_a_call_a_frozen_dataclass_keeps_is_replaced(
 ):
     settings = kind(sent)
 
-    runs = cases(
+    runs = run(
         lambda: refusing(lambda: settings.send("a")),
-        [Boundary(sent, failures=[raises(Refused)])],
+        [Patch(sent, failures=[Failure(Refused)])],
     )
 
-    assert [case.result for case in runs] == ["a", "refused"]
+    assert [result.return_value for result in runs] == ["a", "refused"]
     assert settings.send is sent
 
 
 def test_a_method_that_no_one_can_change_is_replaced_where_others_hold_it():
     log: list[str] = []
     api = SimpleNamespace(log=log.append)
-    boundary = Boundary(api.log, failures=[raises(Refused)])
+    patch = Patch(api.log, failures=[Failure(Refused)])
 
-    runs = cases(lambda: refusing(lambda: api.log("a")), [boundary], before=log.clear)
+    runs = run(lambda: refusing(lambda: api.log("a")), [patch], before=log.clear)
 
-    assert [(case.result, [*log]) for case in runs] == [(None, ["a"]), ("refused", [])]
-    assert str(boundary) == "SimpleNamespace.log"
+    assert [(result.return_value, [*log]) for result in runs] == [
+        (None, ["a"]),
+        ("refused", []),
+    ]
+    assert str(patch) == "SimpleNamespace.log"

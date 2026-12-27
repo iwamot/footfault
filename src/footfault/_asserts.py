@@ -1,4 +1,4 @@
-"""Whether a promise got to an assertion, or passed without looking."""
+"""Whether an assertion got to an `assert`, or passed without looking."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import CodeType
 
-from footfault._cases import _whose
 from footfault._paths import taken_tool
+from footfault._runs import _whose
 
 _MONITORING = sys.monitoring
 _EVENTS = _MONITORING.events
@@ -25,10 +25,10 @@ _Place = tuple[int, int]
 
 
 class Asserts:
-    """Tells whether a promise got to an assertion, a call at a time.
+    """Tells whether an assertion got to an `assert`, a call at a time.
 
-    What counts is an `assert` in the promise, or a function it calls that is
-    named after asserting or is one of pytest's. In a promise with no `assert`
+    What counts is an `assert` in the assertion, or a function it calls that is
+    named after asserting or is one of pytest's. In an assertion with no `assert`
     of its own, those of the functions it calls count too. They do not in one
     that has its own, as they can be about something else on the way there.
     """
@@ -37,7 +37,7 @@ class Asserts:
         # By the `id` of the code, as two that are alike are equal. The code is
         # kept with it, so that no other gets the `id`.
         self._known: dict[int, tuple[CodeType, dict[int, _Place] | None]] = {}
-        # The `assert`s that promises got to, of all the calls.
+        # The `assert`s that assertions got to, of all the calls.
         self._got_to: set[tuple[str, _Place]] = set()
         self._own: set[int] = set()
         self._watched: dict[int, CodeType] = {}
@@ -46,9 +46,9 @@ class Asserts:
         self._tool = 0
 
     @contextmanager
-    def followed(self, promise: Callable[..., object]) -> Generator[None]:
-        """Follow the promise while it is called, for `reached` to tell."""
-        own = _codes(promise)
+    def followed(self, assertion: Callable[..., object]) -> Generator[None]:
+        """Follow the assertion while it is called, for `reached` to tell."""
+        own = _codes(assertion)
         self._own = {id(code) for code in own}
         self._in_own = self._in_others = False
         self._tool = tool = taken_tool()
@@ -78,14 +78,14 @@ class Asserts:
 
     @property
     def reached(self) -> bool:
-        """Whether the last promise followed got to an assertion."""
+        """Whether the last assertion followed got to an `assert`."""
         return self._in_own
 
-    def left(self, promise: Callable[..., object]) -> list[int]:
-        """The lines of the promise's own `assert`s that no call of it got to."""
+    def left(self, assertion: Callable[..., object]) -> list[int]:
+        """The lines of the assertion's own `assert`s that no call of it got to."""
         places = {
             (code.co_filename, place)
-            for code in _codes(promise)
+            for code in _codes(assertion)
             for place in (self._asserted(code) or {}).values()
         }
         return sorted({line for _, (line, _) in places - self._got_to})
@@ -126,13 +126,13 @@ class Asserts:
         return known[1]
 
 
-def _codes(promise: Callable[..., object]) -> list[CodeType]:
-    """The code of a promise, with that of the functions made in it."""
-    while isinstance(promise, functools.partial):
-        promise = promise.func
-    code = getattr(promise, "__code__", None)
+def _codes(assertion: Callable[..., object]) -> list[CodeType]:
+    """The code of an assertion, with that of the functions made in it."""
+    while isinstance(assertion, functools.partial):
+        assertion = assertion.func
+    code = getattr(assertion, "__code__", None)
     if code is None:
-        code = getattr(type(promise).__call__, "__code__", None)
+        code = getattr(type(assertion).__call__, "__code__", None)
     codes = [code] if isinstance(code, CodeType) else []
     for each in codes:
         codes += [inner for inner in each.co_consts if isinstance(inner, CodeType)]

@@ -1,4 +1,4 @@
-"""How calls to one boundary that have nothing to do with each other all fail."""
+"""How calls to one patch that have nothing to do with each other all fail."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from footfault import Boundary, Failure, cases, raises
+from footfault import Failure, Patch, run
 
 
 class Refused(Exception):
@@ -20,8 +20,8 @@ class Stopped(Exception):
     pass
 
 
-REFUSED = raises(Refused)
-TIMED_OUT = raises(TimeoutError)
+REFUSED = Failure(Refused)
+TIMED_OUT = Failure(TimeoutError)
 STORES = ("a", "b", "c")
 
 
@@ -37,18 +37,18 @@ def failed(
 ) -> list[list[tuple[object, ...]]]:
     """What each run failed, in order: the arguments of the calls to `search`,
     with which of the failures they met, and the names of the others."""
-    boundaries = [
-        Boundary(api.search, failures=failures),
-        *(Boundary(getattr(api, name), failures=[REFUSED]) for name in others),
+    patches = [
+        Patch(api.search, failures=failures),
+        *(Patch(getattr(api, name), failures=[REFUSED]) for name in others),
     ]
     return [
         [
             (*call.args, failures.index(call.failure))
-            if call.boundary.name == "search" and call.failure is not None
-            else (call.boundary.name,)
-            for call in case.failed_calls
+            if call.function is api.search and call.failure is not None
+            else (str(call).partition(".")[2].partition("(")[0],)
+            for call in result.failed_calls()
         ]
-        for case in cases(target, boundaries)
+        for result in run(target, patches)
     ]
 
 
@@ -288,7 +288,7 @@ def test_what_the_code_does_once_all_have_failed_is_failed():
 
 def test_only_the_calls_a_failure_is_for_fail_together():
     api = service()
-    of_two = raises(Refused, when=lambda name: name != "b")
+    of_two = Failure(Refused, when=lambda name: name != "b")
 
     def target() -> None:
         for name in STORES:
@@ -303,7 +303,7 @@ def test_only_the_calls_a_failure_is_for_fail_together():
     ]
 
 
-def test_calls_to_different_boundaries_do_not_fail_together():
+def test_calls_to_different_patches_do_not_fail_together():
     api = service()
 
     def target() -> None:
@@ -339,9 +339,9 @@ def test_code_that_never_gives_up_is_let_through_when_all_fail():
                 waiting.append(name)
         return waiting
 
-    *_, last = cases(target, [Boundary(api.search, failures=[REFUSED])])
+    *_, last = run(target, [Patch(api.search, failures=[REFUSED])])
 
-    assert last.result == []
+    assert last.return_value == []
     assert str(last) == (
         "call #0 to SimpleNamespace.search('a') and every one after it failing with"
         " Refused(), and let through after 300 calls"
@@ -356,14 +356,14 @@ def test_the_run_in_which_all_fail_says_so():
             with contextlib.suppress(Refused):
                 api.search(name)
 
-    *_, last = cases(target, [Boundary(api.search, failures=[REFUSED])])
+    *_, last = run(target, [Patch(api.search, failures=[REFUSED])])
 
     assert str(last) == (
         "call #0 to SimpleNamespace.search('a') and every one after it failing with"
         " Refused()"
     )
-    assert last.failed_call is last.calls[0]
-    assert last.failure is REFUSED
+    assert last.failed_calls() == last.calls()
+    assert last.failures() == [REFUSED] * len(STORES)
 
 
 def test_what_escapes_only_when_all_fail_ends_the_runs_with_that_run_named():
@@ -380,6 +380,6 @@ def test_what_escapes_only_when_all_fail_ends_the_runs_with_that_run_named():
             raise Stopped
 
     with pytest.raises(Stopped) as told:
-        list(cases(target, [Boundary(api.search, failures=[REFUSED])]))
+        list(run(target, [Patch(api.search, failures=[REFUSED])]))
 
     assert "and every one after it failing with" in "\n".join(told.value.__notes__)

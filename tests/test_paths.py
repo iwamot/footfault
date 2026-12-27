@@ -11,7 +11,7 @@ from types import FunctionType, SimpleNamespace
 
 import pytest
 
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 
 class Refused(Exception):
@@ -22,12 +22,13 @@ def failed(
     target: Callable[[], object], api: SimpleNamespace, *names: str
 ) -> list[list[str]]:
     """The names of the calls each run failed, in order."""
-    boundaries = [
-        Boundary(getattr(api, name), failures=[raises(Refused)]) for name in names
-    ]
+    patches = [Patch(getattr(api, name), failures=[Failure(Refused)]) for name in names]
     return [
-        [call.boundary.name for call in case.failed_calls]
-        for case in cases(target, boundaries)
+        [
+            str(call).partition(".")[2].partition("(")[0]
+            for call in result.failed_calls()
+        ]
+        for result in run(target, patches)
     ]
 
 
@@ -37,10 +38,10 @@ def service(*names: str) -> SimpleNamespace:
 
 def test_the_same_clean_up_is_failed_in_every_way_once_and_then_in_the_first():
     api = service("save", "undo")
-    ways = [raises(Refused), raises(TimeoutError)]
-    boundaries = [
-        Boundary(api.save, failures=[raises(Refused)]),
-        Boundary(api.undo, failures=ways),
+    ways = [Failure(Refused), Failure(TimeoutError)]
+    patches = [
+        Patch(api.save, failures=[Failure(Refused)]),
+        Patch(api.undo, failures=ways),
     ]
 
     def target() -> None:
@@ -52,8 +53,8 @@ def test_the_same_clean_up_is_failed_in_every_way_once_and_then_in_the_first():
                     api.undo()
 
     runs = [
-        [(call.args, call.failure) for call in case.failed("undo")]
-        for case in cases(target, boundaries)
+        [(call.args, call.failure) for call in result.failed_calls(to=api.undo)]
+        for result in run(target, patches)
     ]
 
     assert runs == [
@@ -72,11 +73,9 @@ def test_a_clean_up_whose_first_failure_opens_a_path_is_failed_in_every_way():
     """What failing it leads to depends on what the code holds by then, which no
     path tells before it fails."""
     api = service("open", "send", "note", "close")
-    ways = [raises(Refused), raises(TimeoutError)]
+    ways = [Failure(Refused), Failure(TimeoutError)]
     failures = {"open": ways[:1], "send": ways[:1], "note": ways, "close": ways}
-    boundaries = [
-        Boundary(getattr(api, name), failures=failures[name]) for name in failures
-    ]
+    patches = [Patch(getattr(api, name), failures=failures[name]) for name in failures]
     held: list[str] = []
 
     def work() -> None:
@@ -97,9 +96,12 @@ def test_a_clean_up_whose_first_failure_opens_a_path_is_failed_in_every_way():
                     api.close()
 
     runs = [
-        [(call.boundary.name, call.failure is ways[1]) for call in case.failed_calls]
-        for case in cases(target, boundaries, before=held.clear)
-        if case.failure is not None
+        [
+            (str(call).partition(".")[2].partition("(")[0], call.failure is ways[1])
+            for call in result.failed_calls()
+        ]
+        for result in run(target, patches, before=held.clear)
+        if result.failures()
     ]
 
     assert runs == [
@@ -155,8 +157,11 @@ def follows(file: Path) -> bool:
     code = save.__code__.replace(co_filename=str(file))
     placed = FunctionType(code, globals())
     api = service("save", "undo")
-    boundary = Boundary(api.save, failures=[raises(Refused)])
-    undo = Boundary(api.undo, failures=[raises(Refused), raises(OSError)])
+    patch = Patch(api.save, failures=[Failure(Refused)])
+    undo = Patch(
+        api.undo,
+        failures=[Failure(Refused), Failure(OSError)],
+    )
 
     def target() -> None:
         with contextlib.suppress(Refused):
@@ -167,9 +172,9 @@ def follows(file: Path) -> bool:
             placed(api)
 
     last = [
-        case.failed_calls[-1].failure
-        for case in cases(target, [boundary, undo])
-        if len(case.failed_calls) == 2
+        result.failed_calls()[-1].failure
+        for result in run(target, [patch, undo])
+        if len(result.failed_calls()) == 2
     ]
     return undo.failures[1] in last
 
@@ -207,7 +212,7 @@ def test_the_lines_of_code_kept_elsewhere_are_followed(folder: str):
 
 
 def test_code_installed_as_a_library_has_what_it_does_about_a_failure_failed():
-    """Its lines are not followed, so a call is new where its boundary is."""
+    """Its lines are not followed, so a call is new where its patch is."""
     installed = Path(sysconfig.get_path("purelib"), "installed_code.py")
     code = save.__code__.replace(co_filename=str(installed))
     installed_save = FunctionType(code, globals())

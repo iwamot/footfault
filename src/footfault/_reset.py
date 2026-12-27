@@ -9,7 +9,7 @@ import queue
 import sys
 import threading
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from types import (
     BuiltinFunctionType,
     FunctionType,
@@ -18,8 +18,6 @@ from types import (
     ModuleType,
     SimpleNamespace,
 )
-
-from footfault._cases import _whose
 
 # Those of Python's own classes whose instances hold what they were given, and
 # nothing of the process.
@@ -49,31 +47,26 @@ _NOT_FAKES = (
 )
 
 
-def restores(thing: object, *more: object) -> Callable[[], None]:
+def putting_back(
+    given: Sequence[object], is_code: Callable[[str], bool]
+) -> Callable[[], None]:
     """
-    Make a `before` for `cases` that puts fakes back as they are now.
+    What puts the things given back as they are now, each time it is called.
 
     What is put back is what each thing holds: the items of a list, dict, set,
     deque or bytearray, and the attributes of any other object. The same goes
     for what those hold in turn, except for objects of a library's classes and
     of most of Python's own, such as a client or a logger: they stay as they
     are, unless given themselves. Every object stays the one it is, so whatever
-    else refers to it sees it put back too.
-
-    Args:
-        thing (object): A fake, or a list, dict or set that a run changes.
-        *more (object): Others.
-
-    Returns:
-        Callable[[], None]: Puts them back each time it is called.
-
-    Raises:
-        TypeError: One of them holds nothing that can be put back, such as a
-            string, a class or a function, or one holds an iterator or an open
-            file, which cannot go back to where it was.
+    else refers to it sees it put back too. `is_code` tells of a file whether it
+    is of the code and its tests.
     """
+    if not isinstance(given, Sequence) or isinstance(given, str | bytes):
+        raise TypeError(
+            "`reset` takes a list of what to put back, as `reset=[bucket]` does, and"
+            f" not {given!r}."
+        )
     code: dict[type, bool] = {}
-    given = (thing, *more)
     for each in given:
         if isinstance(each, _NOT_FAKES) or not (
             isinstance(each, _CONTAINERS) or _has_attributes(each)
@@ -96,7 +89,7 @@ def restores(thing: object, *more: object) -> Callable[[], None]:
         if id(each) in seen:
             continue
         container = isinstance(each, (*_CONTAINERS, *_FIXED))
-        holds = container or _is_a_holder(each, code)
+        holds = container or _is_a_holder(each, code, is_code)
         if not holds and isinstance(each, Iterator | AsyncIterator):
             raise TypeError(
                 f"{path} is a {type(each).__name__}, which cannot go back to where"
@@ -121,7 +114,9 @@ def restores(thing: object, *more: object) -> Callable[[], None]:
     return put_back
 
 
-def _is_a_holder(each: object, code: dict[type, bool]) -> bool:
+def _is_a_holder(
+    each: object, code: dict[type, bool], is_code: Callable[[str], bool]
+) -> bool:
     """Whether what an object holds is looked into where it is held itself."""
     if isinstance(each, type):
         return False
@@ -132,7 +127,7 @@ def _is_a_holder(each: object, code: dict[type, bool]) -> bool:
         code[kind] = (
             kind.__module__ not in sys.builtin_module_names
             if file is None
-            else _whose(file) == "code"
+            else is_code(file)
         )
     return code[kind] or isinstance(each, _HOLDERS)
 

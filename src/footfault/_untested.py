@@ -54,7 +54,7 @@ def handlers(source: str) -> list[Handler]:
     return sorted(found, key=lambda handler: handler.line)
 
 
-def unentered(source: str, executed: Collection[int]) -> list[Handler]:
+def untested(source: str, executed: Collection[int]) -> list[Handler]:
     """
     Find the handlers of a file that were never entered.
 

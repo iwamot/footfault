@@ -19,10 +19,10 @@ It needs Python 3.12 or later and nothing else, and works with pytest, unittest,
 
 `publish` puts two objects in a bucket. It promises that both are there when it returns `True`, and neither when it returns `False`.
 
-In the test, a `Boundary` is an outside call with the ways it can fail, and `cases` runs the code, its target, once with nothing failing and then once for each failure. After each run, `case.result` is what the target returned.
+In the test, a `Patch` is an outside call with the ways it can fail, and `run` runs the code, its target, once with nothing failing and then once for each failure. After each run, `result.return_value` is what the target returned.
 
 ```python
-from footfault import Boundary, cases, raises, restores
+from footfault import Failure, Patch, run
 
 
 class Bucket:
@@ -47,12 +47,12 @@ def publish(bucket):
 
 def test_publish_leaves_all_or_nothing():
     bucket = Bucket()
-    for case in cases(
+    for result in run(
         lambda: publish(bucket),
-        [Boundary(bucket.put, failures=[raises(OSError)])],
-        before=restores(bucket),
+        [Patch(bucket.put, failures=[Failure(OSError)])],
+        reset=[bucket],
     ):
-        assert bucket.objects == ({"a", "b"} if case.result else set())
+        assert bucket.objects == ({"a", "b"} if result.return_value else set())
 ```
 
 Save it as `test_publish.py` and run `pytest test_publish.py`. `publish` runs three times: with nothing failing, with the first `put` failing, and with the second. The last one breaks the promise:
@@ -85,46 +85,48 @@ def publish(bucket):
 
 ## Writing a test
 
-A test has three parts: the outside calls, the ways they fail, and the promise.
+A test has three parts: the outside calls, the ways they fail, and what must hold.
 
 ```python
 import subprocess
 
-from footfault import Boundary, cases, raises, returns
+from footfault import Failure, Patch, run
 
 import mytool
 
-RUN = Boundary(
+RUN = Patch(
     subprocess.run,
-    answer=lambda args, **_: subprocess.CompletedProcess(args, 0, "", ""),
+    fake=lambda args, **_: subprocess.CompletedProcess(args, 0, "", ""),
     failures=[
-        returns("exit 1", lambda: subprocess.CompletedProcess([], 1, "", "boom")),
-        raises(lambda: subprocess.TimeoutExpired("uv", 180)),
-        raises(FileNotFoundError),
+        Failure(subprocess.CompletedProcess([], 1, "", "boom"), label="exit 1"),
+        Failure(subprocess.TimeoutExpired("uv", 180)),
+        Failure(FileNotFoundError),
     ],
 )
 
 
 def test_every_failing_call_is_reported_not_raised():
-    for case in cases(lambda: mytool.audit("uv.lock"), [RUN]):
-        assert case.result.exit_code in (0, 2)
+    for result in run(lambda: mytool.audit("uv.lock"), [RUN]):
+        assert result.return_value.exit_code in (0, 2)
 ```
 
-**`Boundary(call, answer=, failures=)`** is an outside call: the function or the method itself, which is replaced while the code runs, however the code imports it. `answer` is called with the call's arguments, and returns what the call returns when it does not fail. Without it, the real one is called: leave it out for a method of a fake you wrote, or for a file in a temporary directory. Async functions, generators, and context managers work too.
+**`Patch(function, fake=, failures=)`** is an outside call: the function or the method itself, which is replaced while the code runs, however the code imports it. `fake` is called with the call's arguments, and returns what the call returns when it does not fail. Without it, the real one is called: leave it out for a method of a fake you wrote, or for a file in a temporary directory. Async functions, generators, and context managers work too.
 
 **A failure** is one way the call fails:
 
 | | |
 |---|---|
-| `raises(TimeoutError)` | The call raises it. Takes a class, or a function that builds the exception. |
-| `returns("exit 1", make)` | The call returns what `make()` builds, for failures reported in the return value. |
-| `when=lambda args, **_: args[0] == "git"` | Added to either: only the calls for which this is true fail. Here, only `git` among the programs that `subprocess.run` runs. |
+| `Failure(TimeoutError)`, `Failure(httpx.ReadTimeout("timed out"))` | An exception, or the class of one: the call raises it. |
+| `Failure(half_written)` | A function: it runs in place of the call, with its arguments. |
+| `Failure(httpx.Response(503))` | Anything else: the call returns it, for failures reported in the return value. |
+| `label="exit 1"` | Added to any of these: how the failure is named in the output, in place of the exception, the value, or the name of the function. |
+| `when=lambda args, **_: args[0] == "git"` | Added to any of these: only the calls for which this is true fail. Here, only `git` among the programs that `subprocess.run` runs. |
 
-An exception that needs arguments is given as a function: `raises(lambda: httpx.ReadTimeout("timed out"))`. For a call that does part of its work, such as a file written halfway, [write a failure of your own](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#write-a-failure-of-your-own).
+For a call that does part of its work, such as a file written halfway, [write a failure of your own](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#write-a-failure-of-your-own).
 
-**`cases(target, boundaries, before=)`** calls `target` once per run and yields a `case` after each, the run with nothing failing first. `before` is called ahead of each run, to reset what the last one left: `restores(bucket)` makes one that puts a fake back as it was. If `target` returns a coroutine, `cases` runs it, so the test itself is a plain function.
+**`run(target, patches, reset=, before=)`** calls `target` once per run and yields a `Result` after each, the one with nothing failing first. `reset` lists what a run changes, such as a fake: each is put back as it was ahead of every run. `before` is a function called ahead of each run, for anything else, such as a cache to clear. If `target` returns a coroutine, `run` runs it, so the test itself is a plain function.
 
-**The promise** is what you assert in the loop, on `case.result` (what `target` returned) and on what the run left behind. An exception that `target` lets out ends the test, naming the run. Where raising is right, catch it in `target` and return it:
+**What must hold** is what you assert in the loop, on `result.return_value` (what `target` returned) and on what the run left behind. An exception that `target` lets out ends the test, naming the run. Where raising is right, catch it in `target` and return it:
 
 ```python
 def target():
@@ -134,9 +136,9 @@ def target():
         return error
 ```
 
-A promise can depend on what failed: `if not case.failed("delete"):` skips the runs in which a call to `delete` failed.
+An assertion can depend on what failed: `if not result.failed_calls(to=bucket.delete):` skips the runs in which a call to `delete` failed.
 
-**Several promises** can be checked on the same runs. Write each as a function named after what it promises, and give them to `check`. Here are the two promises of `publish` from the quick start:
+**Several assertions** can be checked on the same runs. Write each as a function named after what must hold, and give them to `check`. Here are the two promises of `publish` from the quick start:
 
 ```python
 from footfault import check
@@ -145,42 +147,42 @@ from footfault import check
 def test_publish_keeps_its_promises():
     bucket = Bucket()
 
-    def true_means_both_are_there(case):
-        if case.result:
+    def true_means_both_are_there(result):
+        if result.return_value:
             assert bucket.objects == {"a", "b"}
 
-    def false_means_neither_is_there(case):
-        if not case.result:
+    def false_means_neither_is_there(result):
+        if not result.return_value:
             assert bucket.objects == set()
 
     check(
-        cases(
+        run(
             lambda: publish(bucket),
-            [Boundary(bucket.put, failures=[raises(OSError)])],
-            before=restores(bucket),
+            [Patch(bucket.put, failures=[Failure(OSError)])],
+            reset=[bucket],
         ),
         true_means_both_are_there,
         false_means_neither_is_there,
     )
 ```
 
-`check` calls every promise after every run, and a test that fails [names the promises that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-the-promises). Leave out the runs a promise says nothing about with `if`: a promise that gets to its `assert` in no run is reported too.
+`check` calls every assertion after every run, and a test that fails [names the assertions that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-the-assertions). Leave out the runs an assertion says nothing about with `if`: an assertion that gets to its `assert` in no run is reported too.
 
 **Retries, clean-ups, and error messages** are called only after a failure. They are failed too: a call the code tries again fails once, and in another run until the code gives up.
 
-**Several calls to one boundary**, such as a search of each store, fail one at a time, and then all in one run, as when the service is down.
+**Several calls to one patched function**, such as a search of each store, fail one at a time, and then all in one run, as when the service is down.
 
-**To see what is tested**, print the first case: `print(next(cases(target, boundaries)).explain())` lists the calls that the other runs fail, and the files, programs, and connections the code used that you gave no boundary for. `pytest -v` ends with how many runs each test made, and what they failed.
+**To see what is tested**, print the first result: `print(next(run(target, patches)).explain())` lists the calls that the other runs fail, and the files, programs, and connections the code used that you gave no patch for. `pytest -v` ends with how many runs each test made, and what they failed.
 
 ## Going further
 
 | Read | When |
 |---|---|
-| `python -m footfault` | You want the steps of writing a test, from finding the promises to checking that the test can fail. It prints them, for the version installed |
-| `python -m footfault unentered` | You want to know where to aim the next test. After the tests ran under coverage, as with `pytest --cov`, it lists each `except` that no test entered. |
+| `python -m footfault guide` | You want the steps of writing a test, from finding the promises to checking that the test can fail. It prints them, for the version installed |
+| `python -m footfault untested` | You want to know where to aim the next test. After the tests ran under coverage, as with `pytest --cov`, it lists each `except` that no test entered. |
 | [Examples](https://github.com/iwamot/footfault/blob/main/docs/examples.md) | You want a whole test to start from: an HTTP client, a script that runs programs (with unittest), an async bot |
-| [Writing tests that find bugs](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md) | You are choosing the failures and the promises, or reading what a failing test shows |
-| [Boundaries](https://github.com/iwamot/footfault/blob/main/docs/boundaries.md) | The calls are async, streams, or made from threads; a call is not replaced; or you got `RunsDiffer` or `NoBoundaryCalled` |
+| [Writing tests that find bugs](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md) | You are choosing the failures and the assertions, or reading what a failing test shows |
+| [Patches](https://github.com/iwamot/footfault/blob/main/docs/patches.md) | The calls are async, streams, or made from threads; a call is not replaced; or you got `InconsistentCallsError` or `NoCallToFailError` |
 | [Reference](https://github.com/iwamot/footfault/blob/main/docs/reference.md) | You want to know exactly what an argument or an attribute does |
 
 ## What it finds
@@ -197,7 +199,7 @@ In a study of failures that took distributed systems down, "the majority of cata
 ## How it compares
 
 - **A mock with a side effect** fails the call you name in the scenario you wrote. footfault finds the calls by running the code, and fails every one.
-- **Property-based testing**, as with Hypothesis, varies the inputs. footfault varies what fails, and always makes the same runs. The two combine: loop over the inputs, and call `cases` for each.
+- **Property-based testing**, as with Hypothesis, varies the inputs. footfault varies what fails, and always makes the same runs. The two combine: loop over the inputs, and call `run` for each.
 - **Chaos tools** break the network or a service around a running system. footfault works inside a test, on your code alone.
 
 SQLite is tested this way: [its tests](https://sqlite.org/testing.html) make the first memory allocation or disk operation fail, then the second, and so on: once alone, and once with every later one failing too.

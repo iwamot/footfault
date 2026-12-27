@@ -1,5 +1,5 @@
-"""The outside calls a run makes that are not among its boundaries are listed, by
-names that boundaries for them can be given."""
+"""The outside calls a run makes that are not among its patches are listed, by
+names that patches for them can be given."""
 
 from __future__ import annotations
 
@@ -22,23 +22,23 @@ from types import SimpleNamespace
 
 import pytest
 
-from footfault import Boundary, NoBoundaryCalled, cases, raises
+from footfault import Failure, NoCallToFailError, Patch, run
 
 pytest_plugins = ["pytester"]
 
 api = SimpleNamespace(send=lambda: None)
-SEND = Boundary(api.send, failures=[raises(OSError)])
+SEND = Patch(api.send, failures=[Failure(OSError)])
 
 
-def listed(target: Callable[[], object], *boundaries: Boundary) -> list[str]:
-    """What the run with nothing failing lists as not among its boundaries."""
+def listed(target: Callable[[], object], *patches: Patch) -> list[str]:
+    """What the run with nothing failing lists as not among its patches."""
 
-    def with_a_boundary() -> None:
+    def with_a_patch() -> None:
         api.send()
         target()
 
-    happy = next(cases(with_a_boundary, [SEND, *boundaries]))
-    start = "not among the boundaries: "
+    happy = next(run(with_a_patch, [SEND, *patches]))
+    start = "not patched: "
     return [
         line.removeprefix(start)
         for line in happy.explain().splitlines()
@@ -121,18 +121,18 @@ def nameless(line: str) -> str:
 
 
 @pytest.mark.parametrize(("owner", "name", "code"), CALLS, ids=[c for *_, c in CALLS])
-def test_an_outside_call_is_listed_by_the_name_its_boundary_has(
+def test_an_outside_call_is_listed_by_the_name_its_patch_has(
     owner: object, name: str, code: str, fill: Callable[[], None]
 ):
-    boundary = Boundary(getattr(owner, name))
+    patch = Patch(getattr(owner, name))
 
     first, *more = listed(running(code))
     fill()
-    after = listed(running(code), boundary)
+    after = listed(running(code), patch)
 
-    assert first.startswith(f"{str(boundary).removeprefix('builtins.')}(")
+    assert first.startswith(f"{str(patch).removeprefix('builtins.')}(")
     assert " at app.py:" in first
-    # Given that boundary, the run calls it, and it is listed no more.
+    # Given that patch, the run calls it, and it is listed no more.
     assert [nameless(line) for line in after] == [nameless(line) for line in more]
 
 
@@ -205,11 +205,11 @@ def test_a_line_reached_in_two_ways_is_listed_once():
     assert listed(running(*lines)) == ["os.mkdir('d') at app.py:4 in <lambda>"]
 
 
-def test_what_a_boundary_does_is_its_own():
-    copy = Boundary(shutil.copyfile)
+def test_what_a_patched_function_does_is_its_own():
+    copy = Patch(shutil.copyfile)
     stand_in = SimpleNamespace(save=lambda: Path("b").write_text("x"))
-    save = Boundary(stand_in.save)
-    answered = Boundary(os.remove, answer=lambda path: Path(path).unlink())
+    save = Patch(stand_in.save)
+    answered = Patch(os.remove, fake=lambda path: Path(path).unlink())
     remove = running("os.remove('a')")
 
     def target() -> None:
@@ -224,10 +224,10 @@ def test_only_what_the_run_itself_does_is_listed():
     def before() -> None:
         Path("before").touch()
 
-    runs = cases(api.send, [], before=before)
-    with pytest.raises(NoBoundaryCalled) as raised:
+    runs = run(api.send, [], before=before)
+    with pytest.raises(NoCallToFailError) as raised:
         next(runs)
-    runs = cases(lambda: api.send(), [SEND], before=before)
+    runs = run(lambda: api.send(), [SEND], before=before)
     happy = next(runs)
     Path("after").touch()
 
@@ -258,8 +258,8 @@ def test_a_call_only_a_library_leads_to_is_listed_by_the_line_of_the_library(
 ):
     make = running("os.mkdir('d')", file=str(library / "library.py"))
 
-    with pytest.raises(NoBoundaryCalled) as raised:
-        next(cases(make, []))
+    with pytest.raises(NoCallToFailError) as raised:
+        next(run(make, []))
 
     assert "\n  os.mkdir('d') at " in str(raised.value)
     assert str(raised.value).endswith("library.py:4 in run")
@@ -293,15 +293,15 @@ def test_a_context_manager_made_of_a_generator_is_listed_by_its_name(
     assert listed(keep) == ["keeping.kept('d') at app.py:5 in run"]
 
 
-def test_a_run_that_calls_no_boundary_says_what_it_called():
+def test_a_run_that_calls_nothing_patched_says_what_it_called():
     save = running("Path('b').write_text('x')", "os.unlink('b')")
 
-    with pytest.raises(NoBoundaryCalled) as none_given:
-        next(cases(save, []))
-    with pytest.raises(NoBoundaryCalled) as another_given:
-        next(cases(save, [SEND]))
-    with pytest.raises(NoBoundaryCalled) as nothing_called:
-        next(cases(lambda: None, [SEND]))
+    with pytest.raises(NoCallToFailError) as none_given:
+        next(run(save, []))
+    with pytest.raises(NoCallToFailError) as another_given:
+        next(run(save, [SEND]))
+    with pytest.raises(NoCallToFailError) as nothing_called:
+        next(run(lambda: None, [SEND]))
 
     called = (
         " It called these:"
@@ -321,7 +321,7 @@ def test_pytest_lists_the_first_of_them_for_a_test_that_passes(
 from pathlib import Path
 from types import SimpleNamespace
 
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 api = SimpleNamespace(send=lambda: None)
 
@@ -339,7 +339,7 @@ def save():
 
 
 def test_save():
-    for case in cases(save, [Boundary(api.send, failures=[raises(OSError)])]):
+    for result in run(save, [Patch(api.send, failures=[Failure(OSError)])]):
         pass
 """
     )
@@ -347,7 +347,7 @@ def test_save():
     shown = pytester.runpytest_inprocess("-v").stdout.str()
 
     assert (
-        "2 runs, failing SimpleNamespace.send x1; not among the boundaries: Path.touch"
+        "2 runs, failing SimpleNamespace.send x1; not patched: Path.touch"
         " at test_pytest_lists_the_first_of_them_for_a_test_that_passes.py:14 in save,"
     ) in shown
     assert shown.count(" in save") == 3
@@ -374,11 +374,11 @@ def save(twice=False):
 """,
         test_app="""
 import app
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 
 def test_save():
-    for case in cases(app.save, [Boundary(app.api.send, failures=[raises(OSError)])]):
+    for result in run(app.save, [Patch(app.api.send, failures=[Failure(OSError)])]):
         pass
 """,
     )
@@ -387,5 +387,5 @@ def test_save():
     shown = pytester.runpytest_subprocess("-v", "--cov=app", "--cov-branch")
 
     shown.assert_outcomes(passed=1)
-    beyond = re.findall("not among the boundaries: .*", shown.stdout.str())
-    assert beyond == ["not among the boundaries: Path.touch at app.py:14 in save"]
+    beyond = re.findall("not patched: .*", shown.stdout.str())
+    assert beyond == ["not patched: Path.touch at app.py:14 in save"]

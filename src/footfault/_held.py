@@ -157,6 +157,19 @@ def is_same_call(one: object, other: object) -> bool:
     return one is other
 
 
+def is_same_method(one: object, other: object) -> bool:
+    """Whether they are the same call, or a partial method of the same object, which
+    makes a call each time it is asked for."""
+    if is_same_call(one, other):
+        return True
+    by = _partial_method(one)
+    return (
+        by is not None
+        and by is _partial_method(other)
+        and bound_to(one) is bound_to(other)
+    )
+
+
 def own(thing: object) -> Mapping[str, object]:
     """What `thing` holds itself, read past any code of its own."""
     try:

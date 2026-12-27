@@ -1,4 +1,4 @@
-"""Footfault goes on working where a boundary is a function it uses itself."""
+"""Footfault goes on working where a patch is a function it uses itself."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from types import BuiltinFunctionType, FunctionType, ModuleType
 
 import pytest
 
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 
 class Refused(Exception):
@@ -52,9 +52,9 @@ USED = list(
 
 
 @pytest.mark.parametrize("kind", ["function", "generator", "async", "async stream"])
-def test_a_function_footfault_uses_can_be_a_boundary(kind: str):
+def test_a_function_footfault_uses_can_be_patched(kind: str):
     """They are replaced beside a call of the given kind, which has to be recorded
-    and failed as it is without those boundaries."""
+    and failed as it is without those patches."""
 
     class Api:
         def function(self) -> str:
@@ -104,16 +104,16 @@ def test_a_function_footfault_uses_can_be_a_boundary(kind: str):
         "async": api.coroutine,
         "async stream": api.stream,
     }[kind]
-    refused = Boundary(call, failures=[raises(Refused)])
+    refused = Patch(call, failures=[Failure(Refused)])
 
     # asyncio keeps the types it has seen, so its first run makes more calls.
     assert target() == "real"
     # A few at a time, as finding what holds them takes the most.
     for some in itertools.batched(USED, 40):
-        runs = list(cases(target, [*map(Boundary, some), refused]))
+        runs = list(run(target, [*map(Patch, some), refused]))
 
-        assert [case.result for case in runs] == ["real", "refused"], some
-        assert [len(case.calls_to(refused)) for case in runs] == [1, 1], some
+        assert [result.return_value for result in runs] == ["real", "refused"], some
+        assert [len(result.calls(to=refused)) for result in runs] == [1, 1], some
 
 
 def test_a_function_footfault_uses_fails_only_where_the_code_calls_it():
@@ -123,20 +123,20 @@ def test_a_function_footfault_uses_fails_only_where_the_code_calls_it():
         except Refused:
             return "refused"
 
-    runs = list(cases(target, [Boundary(len, failures=[raises(Refused)])]))
+    runs = list(run(target, [Patch(len, failures=[Failure(Refused)])]))
 
-    assert [case.result for case in runs] == [3, "refused"]
-    assert [len(case.calls) for case in runs] == [1, 1]
+    assert [result.return_value for result in runs] == [3, "refused"]
+    assert [len(result.calls()) for result in runs] == [1, 1]
 
 
 FOLLOWED = """
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 import followed
 
-boundary = Boundary(len, failures=[raises(OSError)])
-runs = list(cases(followed.target, [boundary]))
-print([(case.result, len(case.calls)) for case in runs])
+patch = Patch(len, failures=[Failure(OSError)])
+runs = list(run(followed.target, [patch]))
+print([(result.return_value, len(result.calls())) for result in runs])
 """
 
 # Coverage looks at a file as the code first gets to it, so the run gets to one.
