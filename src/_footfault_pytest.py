@@ -1,7 +1,8 @@
 """
 The pytest plugin of footfault: a test that fails while it looks at a case
 is shown with that case, and with where the calls the run failed were made.
-With `-v`, what the tests that passed tried is listed at the end, and with
+With `-v`, what the tests that passed tried is listed at the end, with the
+calls that were let through after failing many tries, and with
 `-vv` the promises they checked as well, each with the runs it was checked on.
 
 pytest loads it in every run, so it stands outside the package: footfault is
@@ -27,13 +28,14 @@ def pytest_runtest_setup() -> None:
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> None:
     if "footfault" not in sys.modules:
         return
-    from footfault._cases import name_latest, promises, tally
+    from footfault._cases import let_through, name_latest, promises, tally
 
     if call.excinfo is not None:
         name_latest(call.excinfo.value, item.config.invocation_params.dir)
     elif call.when == "call" and (tried := tally()) is not None:
         # These reach the report, also from the workers of pytest-xdist.
         item.user_properties.append(("footfault", tried))
+        item.user_properties.append(("footfault let through", let_through()))
         item.user_properties.append(("footfault promises", promises()))
 
 
@@ -46,6 +48,7 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
         said = dict(report.user_properties)
         if "footfault" in said:
             tried.append(f"{report.nodeid}: {said['footfault']}")
+            tried += [f"    {line}" for line in said["footfault let through"]]
             if verbosity > 1:
                 tried += [f"    {line}" for line in said["footfault promises"]]
     if tried:

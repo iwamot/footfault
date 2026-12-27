@@ -7,7 +7,6 @@ import asyncio
 import contextlib
 import copy
 import functools
-import itertools
 import types
 from collections.abc import (
     AsyncGenerator,
@@ -129,33 +128,28 @@ async def every(api: SimpleNamespace) -> object:
     return [*done, await read_twice(api), await retried(api)]
 
 
-def bad(*, lasting: bool = False, answered: bool = False) -> Failure:
-    return returns("bad", lambda: "bad", lasting=lasting, answered=answered)
+def bad(*, answered: bool = False) -> Failure:
+    return returns("bad", lambda: "bad", answered=answered)
 
 
-def refused(*, lasting: bool = False, answered: bool = False) -> Failure:
-    return raises(Refused, lasting=lasting, answered=answered)
+def refused(*, answered: bool = False) -> Failure:
+    return raises(Refused, answered=answered)
 
 
 @pytest.mark.filterwarnings("error")
-@pytest.mark.parametrize("second", [False, True, "all"])
-@pytest.mark.parametrize(
-    ("make", "lasting", "answered"),
-    list(itertools.product([refused, bad], [False, True], [False, True])),
-)
+@pytest.mark.parametrize("make", [refused, bad])
+@pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize(
     "use", [apart, together, as_tasks, retried, read_twice, left_early, every]
 )
 def test_a_function_that_gives_a_coroutine_or_a_stream_fails_as_an_async_one(
     use: Callable[[SimpleNamespace], Coroutine[object, object, object]],
     make: Callable[..., Failure],
-    lasting: bool,
     answered: bool,
-    second: bool,
 ):
     def runs(wrap: Callable[[Callable[..., object]], object]) -> list[object]:
         service = Service(wrap)
-        failure = make(lasting=lasting, answered=answered)
+        failure = make(answered=answered)
         boundaries = [
             Boundary(service.api, name, failures=[failure])
             for name in ("send", "read", "note")
@@ -171,7 +165,6 @@ def test_a_function_that_gives_a_coroutine_or_a_stream_fails_as_an_async_one(
                 lambda: use(service.api),
                 boundaries,
                 before=service.reached.clear,
-                second_failures="all" if second == "all" else bool(second),
             )
         ]
 
@@ -386,23 +379,21 @@ def test_each_step_of_a_generator_fails_on_its_own(held: str, answered: bool):
     ]
 
 
-@pytest.mark.parametrize("lasting", [False, True])
-def test_a_generator_gives_what_a_failure_returns_and_lasts_from_there(lasting: bool):
+def test_a_generator_gives_what_a_failure_returns():
     lines = Lines("decorated")
-    boundary = Boundary(lines.api, "lines", failures=[bad(lasting=lasting)])
+    boundary = Boundary(lines.api, "lines", failures=[bad()])
 
     def target() -> object:
         return [list(lines.api.lines()) for _ in range(2)]
 
     runs = [case.result for case in cases(target, [boundary])]
 
-    later = ["bad", "bad", "bad"] if lasting else ["a", "b"]
-    ended = ["a", "b", "bad"]
+    later = ["a", "b"]
     assert runs[:4] == [
         [["a", "b"], ["a", "b"]],
-        [["bad", *(["bad", "bad"] if lasting else ["b"])], later],
-        [["a", "bad", *(["bad"] if lasting else [])], later],
-        [ended, later],
+        [["bad", "b"], later],
+        [["a", "bad"], later],
+        [["a", "b", "bad"], later],
     ]
 
 
@@ -579,20 +570,19 @@ async def lent_async(log: list[str]) -> AsyncGenerator[str]:
 
 @pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize("name", ["connect", "connect_async"])
-@pytest.mark.parametrize("lasting", [False, True])
 @pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("how", ["raises", "returns", "returns one to enter"])
 def test_what_is_entered_later_fails_as_it_is_entered(
-    how: str, answered: bool, lasting: bool, name: str
+    how: str, answered: bool, name: str
 ):
     connecting = Connecting()
     log = connecting.log
     lend = lent if name == "connect" else lent_async
     failure = {
-        "raises": lambda: refused(answered=answered, lasting=lasting),
-        "returns": lambda: bad(answered=answered, lasting=lasting),
+        "raises": lambda: refused(answered=answered),
+        "returns": lambda: bad(answered=answered),
         "returns one to enter": lambda: returns(
-            "lent", lambda: lend(log), answered=answered, lasting=lasting
+            "lent", lambda: lend(log), answered=answered
         ),
     }[how]()
     fails, leaves = {
@@ -625,7 +615,7 @@ def test_what_is_entered_later_fails_as_it_is_entered(
     failed = [*(real if answered else []), *leaves]
     assert runs == [
         (["real", "real"], real * 2),
-        ([fails, fails], failed * 2) if lasting else ([fails, "real"], failed + real),
+        ([fails, "real"], failed + real),
         (["real", fails], real + failed),
     ]
 

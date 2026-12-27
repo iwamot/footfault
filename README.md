@@ -15,7 +15,7 @@ You do not pick the calls to fail, so a call added to the code later is tested t
 pip install footfault
 ```
 
-It needs Python 3.11 or later and nothing else, and works with pytest, unittest, or any other test runner.
+It needs Python 3.12 or later and nothing else, and works with pytest, unittest, or any other test runner.
 
 `publish` puts two objects in a bucket. It promises that both are there when it returns `True`, and neither when it returns `False`.
 
@@ -120,7 +120,6 @@ def test_every_failing_call_is_reported_not_raised():
 | `raises(TimeoutError)` | The call raises it. Takes a class, or a function that builds the exception. |
 | `returns("exit 1", make)` | The call returns what `make()` builds, for failures reported in the return value. |
 | `answered=True` | Added to either: the call does its work first, then fails. A request that went through, but whose answer was lost. |
-| `lasting=True` | Added to either: every later call to the boundary fails too. A service that stays down until the retries are spent. |
 | `when=lambda args, **_: args[0] == "git"` | Added to either: only the calls for which this is true fail. Here, only `git` among the programs that `subprocess.run` runs. |
 
 An exception that needs arguments is given as a function: `raises(lambda: httpx.ReadTimeout("timed out"))`. For a call that does part of its work, such as a file written halfway, [write a failure of your own](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#write-a-failure-of-your-own).
@@ -169,7 +168,7 @@ def test_publish_keeps_its_promises():
 
 `check` calls every promise after every run, and a test that fails [names the promises that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-the-promises). `only_when` leaves out the runs a promise says nothing about.
 
-**Retries, clean-ups, and error messages** are called only after a failure. To fail them too, give `second_failures=True`.
+**Retries, clean-ups, and error messages** are called only after a failure. They are failed too: a call the code tries again fails once, and in another run until the code gives up.
 
 **To see what is tested**, print the first case: `print(next(cases(target, boundaries)).explain())` lists the calls that the other runs fail, and the files, programs, and connections the code used that you gave no boundary for. `pytest -v` ends with how many runs each test made, and what they failed.
 
@@ -205,7 +204,7 @@ SQLite is tested this way: [its tests](https://sqlite.org/testing.html) make the
 
 ## What it does not do
 
-- It does not try every combination of failures. A run starts from one failure, or from two with `second_failures`.
+- It does not try every combination of failures. A run fails one call, and then what the code does about that. Two calls that have nothing to do with each other do not fail together.
 - It does not vary the order in which concurrent tasks run.
 - It finds only what your promises say. [Break your code on purpose](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-that-the-test-can-fail) to see that they do.
 

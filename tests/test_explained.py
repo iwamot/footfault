@@ -163,37 +163,41 @@ def test_a_case_explains_what_led_to_its_failure_and_what_followed():
     def target() -> int:
         sent = 0
         for n in range(3):
-            sent += post(str(n))
+            sent += any(post(str(n)) for _ in range(2))
         list(api.read())
         return sent
 
     runs = failed(
         target,
-        Boundary(
-            api, "post", failures=[raises(Refused), raises(Refused, lasting=True)]
-        ),
+        Boundary(api, "post", failures=[raises(Refused)]),
         Boundary(api, "read"),
     )
 
-    once, lasting = (re.sub(r":\d+", ":N", case.explain()) for case in runs[:2])
+    once, _, _, every, *_ = (re.sub(r":\d+", ":N", case.explain()) for case in runs)
     made = "call #0 was made at tests/test_explained.py:N in post"
     assert once.splitlines() == [
         "call #0 to SimpleNamespace.post('0') failing with Refused()",
         made,
+        "    from tests/test_explained.py:N in <genexpr>",
         "    from tests/test_explained.py:N in target",
         (
-            "after that: SimpleNamespace.post('1'), SimpleNamespace.post('2'),"
+            "after that: SimpleNamespace.post('0'), SimpleNamespace.post('1'),"
+            " SimpleNamespace.post('2'), SimpleNamespace.read() step 0,"
+            " SimpleNamespace.read() step 1"
+        ),
+        "the target returned 3",
+    ]
+    first, *_, after, returned = every.splitlines()
+    assert first == (
+        "call #0 to SimpleNamespace.post('0') failing with Refused() on every try"
+    )
+    assert [after, returned] == [
+        (
+            "after that: SimpleNamespace.post('0') (failed),"
+            " SimpleNamespace.post('1'), SimpleNamespace.post('2'),"
             " SimpleNamespace.read() step 0, SimpleNamespace.read() step 1"
         ),
         "the target returned 2",
-    ]
-    assert lasting.splitlines()[3:] == [
-        (
-            "after that: SimpleNamespace.post('1') (failed),"
-            " SimpleNamespace.post('2') (failed),"
-            " SimpleNamespace.read() step 0, SimpleNamespace.read() step 1"
-        ),
-        "the target returned 0",
     ]
 
 
@@ -274,7 +278,7 @@ def test_the_runs_failing_two_calls_do_not_keep_what_the_others_were_given():
     boundaries = [
         Boundary(api, name, failures=[raises(Refused)]) for name in ("send", "note")
     ]
-    most = max(len(kept) for _ in cases(target, boundaries, second_failures=True))
+    most = max(len(kept) for _ in cases(target, boundaries))
 
     # Those of the run with none failing, which every run is planned from, of
     # the run looked at, and of the one before it.
@@ -293,10 +297,10 @@ def test_what_was_called_between_two_failures_is_told():
         return None
 
     boundaries = [
-        Boundary(api, "get", failures=[raises(Refused, lasting=True)]),
+        Boundary(api, "get", failures=[raises(Refused)]),
         Boundary(api, "undo", failures=[raises(Refused)]),
     ]
-    *_, both = cases(target, boundaries, second_failures=True)
+    *_, both = cases(target, boundaries)
 
     _, first, between, second, after, _ = both.explain().splitlines()
     assert first.startswith("call #0 was made at")

@@ -12,7 +12,7 @@ import sysconfig
 import threading
 import warnings
 import weakref
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -26,6 +26,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from collections.abc import Set as AbstractSet
 from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
 from contextlib import (
     AbstractAsyncContextManager,
@@ -54,18 +55,21 @@ from types import (
     TracebackType,
     WrapperDescriptorType,
 )
-from typing import Generic, Literal, ParamSpec, Protocol, TypeVar, cast, overload
+from typing import Literal, ParamSpec, Protocol, TypeVar, cast, overload
 from weakref import ref
 
 from footfault._outside import Made, Outside, called, unwatch, watch
+from footfault._paths import Path as _Path
+from footfault._paths import Paths, in_library
 
-_R = TypeVar("_R")
 _Wait = Literal["await", "enter", "enter async", "either", "future"]
-_K = TypeVar("_K", bound=Hashable)
 # A file, a line of it, and the function the line is in.
 _Line = tuple[str, int, str]
 # Py_TPFLAGS_IMMUTABLETYPE: a type whose attributes cannot be set.
 _IMMUTABLE_TYPE = 1 << 8
+# How many tries of one call a run fails before it lets the next through. Code
+# gives up long before, or never does, as when it polls until it is stopped.
+_MOST_TRIES = 100
 
 
 @dataclass(frozen=True)
@@ -73,8 +77,6 @@ class Failure:
     """
     One way a call fails: `act` stands in for the call when it fails.
 
-    A lasting failure fails, from the call it fails on, every later call to
-    the same boundary in the same way, as a service that has gone away does.
     An answered failure lets the call be answered before `act` stands in
     for what it gives back, as when a service does what it was asked and
     its answer is lost on the way back.
@@ -86,7 +88,6 @@ class Failure:
 
     label: str
     act: Callable[..., object]
-    lasting: bool = False
     answered: bool = False
     when: Callable[..., object] | None = None
 
@@ -97,7 +98,6 @@ class Failure:
 def raises(
     make: Callable[[], BaseException],
     *,
-    lasting: bool = False,
     answered: bool = False,
     when: Callable[..., object] | None = None,
 ) -> Failure:
@@ -107,7 +107,6 @@ def raises(
     Args:
         make (Callable[[], BaseException]): Builds a fresh exception each
             time the call fails.
-        lasting (bool): Fail every later call to the boundary as well.
         answered (bool): Answer the call first, then raise in place of
             what it gives back. An answer that raises raises that instead.
         when (Callable[..., object] | None): Fail only the calls it holds
@@ -136,14 +135,13 @@ def raises(
                 f" {make.__name__}(...))`."
             )
         raise
-    return Failure(label, act, lasting, answered, when)
+    return Failure(label, act, answered, when)
 
 
 def returns(
     label: str,
     make: Callable[[], object],
     *,
-    lasting: bool = False,
     answered: bool = False,
     when: Callable[..., object] | None = None,
 ) -> Failure:
@@ -154,7 +152,6 @@ def returns(
         label (str): How the failure is named in a case.
         make (Callable[[], object]): Builds what the call returns when it
             fails, or what a stream gives in place of its item.
-        lasting (bool): Fail every later call to the boundary as well.
         answered (bool): Answer the call first, then return what `make`
             builds in place of what it gives back. An answer that raises
             raises that instead.
@@ -167,7 +164,7 @@ def returns(
     Returns:
         Failure: The failure.
     """
-    return Failure(label, _Builds(make), lasting, answered, when)
+    return Failure(label, _Builds(make), answered, when)
 
 
 @dataclass(frozen=True, eq=False)
@@ -262,15 +259,46 @@ class Call:
         return f"<Call to {self}{met}>"
 
 
+@dataclass(frozen=True)
+class _Tries:
+    """How the tries of a call are known, from the first two: by the lines of the
+    code they are made from, and by the arguments those have in common."""
+
+    # The first try after the one that failed first.
+    at: int
+    lines: tuple[_Line, ...]
+    args: tuple[int, ...]
+    kwargs: tuple[str, ...]
+    # Whether the two were given the same arguments throughout. A call given them
+    # as well is a try from any line, as the last one after a loop is. A call with
+    # no arguments could be any other one, so its tries are known by their lines.
+    alike: bool
+
+
+@dataclass(frozen=True)
+class _Start:
+    """A call a run fails, and, with `tries`, fails again each time the code
+    tries it again."""
+
+    at: int
+    failure: Failure
+    tries: _Tries | None = None
+
+    @property
+    def planned(self) -> tuple[int, ...]:
+        """The positions of the calls it fails that the run it is planned from
+        made."""
+        return (self.at,) if self.tries is None else (self.at, self.tries.at)
+
+
 @dataclass
-class Case(Generic[_R]):
+class Case[R]:
     """
     One run: the calls it made, which failed and how, and its result.
 
-    A run's failures start at no more than two calls: the one at
-    `failed_at`, and, among the calls only that failure brought about, the
-    one at `then_at`. A lasting failure goes on to the later calls to its
-    boundary.
+    `failed_at` and `failure` tell of the call it failed first. It may have
+    failed others too, which `failed_calls` tells: each later try of that
+    call, or a call the code makes only once something has failed.
     """
 
     failed_at: int | None = None
@@ -278,9 +306,18 @@ class Case(Generic[_R]):
     calls: list[Call] = field(default_factory=list)
     # What the target returned, once its run has ended; a case is yielded only
     # then.
-    result: _R = field(default_factory=lambda: cast("_R", None))
-    then_at: int | None = None
-    then_failure: Failure | None = None
+    result: R = field(default_factory=lambda: cast("R", None))
+    # The calls it is to fail, in order.
+    _starts: list[_Start] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
+    # How many tries each of them has failed, and those it let through at last.
+    _tried: Counter[int] = field(
+        default_factory=Counter, init=False, repr=False, compare=False
+    )
+    _let_through: list[int] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
     # The call the run it is planned from made at each position it fails, so
     # a run that makes another call there does not fail that one.
     _planned: dict[int, tuple[Boundary, int | None]] = field(
@@ -299,10 +336,9 @@ class Case(Generic[_R]):
     _led_to: dict[int, list[_Line]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
-    # The lines that led to its calls, those of calls made alike kept once; None
-    # where they are not asked for.
-    _alike: dict[tuple[_Line, ...], tuple[_Line, ...]] | None = field(
-        default=None, init=False, repr=False, compare=False
+    # The lines that led to its calls, those of calls made alike kept once.
+    _alike: dict[tuple[_Line, ...], tuple[_Line, ...]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
     )
     # How the code waits for what each call gave, by its position, where the
     # call does nothing until then, in this run and in the one it is planned
@@ -312,6 +348,10 @@ class Case(Generic[_R]):
     )
     _planned_waits: dict[int, _Wait] = field(
         default_factory=dict, init=False, repr=False, compare=False
+    )
+    # The paths it took through the code.
+    _paths: set[_Path] = field(
+        default_factory=set, init=False, repr=False, compare=False
     )
     # The outside calls it made, where they are asked for.
     _outside: Outside | None = field(
@@ -324,14 +364,8 @@ class Case(Generic[_R]):
         return None if self.failed_at is None else self.calls[self.failed_at]
 
     @property
-    def then_call(self) -> Call | None:
-        """The call this run failed second; None for a run failing one call."""
-        return None if self.then_at is None else self.calls[self.then_at]
-
-    @property
     def failed_calls(self) -> list[Call]:
-        """Every call that met a failure, in the order made: those this run
-        failed first and second, and those a lasting failure went on to."""
+        """Every call that met a failure, in the order made."""
         return [call for call in self.calls if call.failure is not None]
 
     def calls_to(self, boundary: Boundary | str) -> list[Call]:
@@ -420,22 +454,23 @@ class Case(Generic[_R]):
     __repr__ = __str__
 
 
-def _named_run(case: Case[_R], named: Callable[[Call], str] | None = None) -> str:
+def _named_run[R](case: Case[R], named: Callable[[Call], str] | None = None) -> str:
     named = named or _named_call
     failing = [
-        _failing(at, named(case.calls[at]), failure)
-        for at, failure in (
-            (case.failed_at, case.failure),
-            (case.then_at, case.then_failure),
-        )
-        if at is not None and failure is not None
+        f"call #{start.at} to {named(case.calls[start.at])} failing with"
+        f" {start.failure}{_how_often(case, start)}"
+        for start in case._starts
+        if start.at < len(case.calls)
     ]
     return ", then ".join(failing) or "no call failing"
 
 
-def _failing(at: int, call: str, failure: Failure) -> str:
-    lasting = " from then on" if failure.lasting else ""
-    return f"call #{at} to {call} failing with {failure}{lasting}"
+def _how_often[R](case: Case[R], start: _Start) -> str:
+    if start.tries is None:
+        return ""
+    if start.at in case._let_through:
+        return f" on {_MOST_TRIES} tries, and let through after them"
+    return " on every try"
 
 
 class RunsDiffer(Exception):
@@ -444,8 +479,8 @@ class RunsDiffer(Exception):
 
     A run fails a call by its position, so it fails the call meant only if,
     up to that position, it makes the same calls in the same order as the
-    run the position was taken from: the run with no call failing, or for a
-    second failure, the run failing the first call.
+    run the position was taken from: the run with no call failing, or, for a
+    call that only a failure brings about, a run with that failure.
     """
 
 
@@ -461,25 +496,23 @@ class NoBoundaryCalled(Exception):
 
 
 @overload
-def cases(
-    target: Callable[[], Coroutine[object, object, _R]],
+def cases[R](
+    target: Callable[[], Coroutine[object, object, R]],
     boundaries: Sequence[Boundary],
     *,
     before: Callable[[], object] = ...,
-    second_failures: bool | Literal["all"] = ...,
     real_threads: bool = ...,
-) -> Iterator[Case[_R]]: ...
+) -> Iterator[Case[R]]: ...
 
 
 @overload
-def cases(
-    target: Callable[[], _R],
+def cases[R](
+    target: Callable[[], R],
     boundaries: Sequence[Boundary],
     *,
     before: Callable[[], object] = ...,
-    second_failures: bool | Literal["all"] = ...,
     real_threads: bool = ...,
-) -> Iterator[Case[_R]]: ...
+) -> Iterator[Case[R]]: ...
 
 
 def cases(
@@ -487,7 +520,6 @@ def cases(
     boundaries: Sequence[Boundary],
     *,
     before: Callable[[], object] = lambda: None,
-    second_failures: bool | Literal["all"] = False,
     real_threads: bool = False,
 ) -> Iterator[Case[object]]:
     """
@@ -503,18 +535,26 @@ def cases(
     makes its calls in the same order every run, unless `real_threads` is
     given. What it raises comes out where it is awaited, as from a thread.
 
-    With `second_failures`, the cases failing one call are followed by those
-    that fail another as well: each call the failure brought about, such as a
-    retry, a resend, or a note saying the first call failed, in each way it
-    can fail. A call is brought about by the failure when it is left over
-    once the calls after the failure are matched with those the run with none
-    failing made after the same point. Calls match when they are to one
-    boundary and made from the same lines of the code, whatever their
-    arguments: those of the task that met the failure in order, and those of
-    others by their number. With `second_failures="all"`, every call the run
-    made after the failed one is failed as well in turn, whether the failure
-    brought it about or not, such as a second store searched after the first
-    failed.
+    The cases failing one call are followed by those that fail what the code
+    does about it. A call the failure brought about is one left over once the
+    calls after the failure are matched with those the run it is planned from
+    made after the same point. Calls match when they are to one boundary and
+    made from the same lines of the code, whatever their arguments: those of
+    the task that met the failure in order, and those of others by their
+    number.
+
+    - Where such a call tries the failed one again, one more run fails it on
+      every try, until the code gives up. After 100 tries the next is let
+      through, as code that never gives up would not end.
+    - Where it is another, such as a clean-up or a note saying the call
+      failed, it is failed as well, in each way it can fail, when the run took
+      the code down a path that no run before it had, or is the first to call
+      that boundary. After any other run that fails one call, it is failed in
+      the first way it can, and in the others if that takes a new path.
+
+    This goes on from the runs it adds, so a run can fail any number of calls,
+    and ends once no run takes a new path. Failures that have nothing to do
+    with each other are not put together.
 
     Each case is yielded as soon as its run ends, so state the run left
     behind can be checked before the next run starts.
@@ -533,9 +573,6 @@ def cases(
             what an earlier run left behind, such as a cache; `restores`
             makes one that puts fakes back as they were. Its calls go to
             the real boundaries: they are not the run's, and none fails.
-        second_failures (bool | Literal["all"]): Also fail, once more,
-            each call a failure brought about; with "all", each call after
-            the failed one.
         real_threads (bool): Run work a coroutine hands to a thread
             alongside the loop, for code that waits on the loop meanwhile.
 
@@ -548,13 +585,13 @@ def cases(
         NoBoundaryCalled: The run with no call failing called none of the
             boundaries, or none of those that list failures.
         ValueError: Two boundaries name the same call, or one names
-            `object.__new__`, before anything runs, or `second_failures` is
-            none of the values it can have.
+            `object.__new__`, before anything runs.
         TypeError: `before` gave a coroutine, before the target runs, or an
             answer does not take the arguments of a call, whether or not the
             code under test caught what that raised.
         RuntimeError: A run starts while another is going on in the
-            process, before it replaces any call.
+            process, before it replaces any call, or other tools have taken
+            every place `sys.monitoring` has for one.
         BaseException: What escapes `target`, or stops it, as Ctrl-C does,
             with notes naming the case and where its failed calls were made.
 
@@ -563,14 +600,8 @@ def cases(
             nothing ran, as when a test calls `cases` without looping over
             what it gives.
     """
-    if second_failures not in (False, True, "all"):
-        raise ValueError(
-            f"`second_failures` is True, False, or 'all', and not {second_failures!r}."
-        )
     started: list[bool] = []
-    runs = _followed(
-        _cases(target, boundaries, before, second_failures, real_threads, started)
-    )
+    runs = _followed(_cases(target, boundaries, before, real_threads, started))
     weakref.finalize(runs, _warn_unless, started, *_called_from()).atexit = False
     return runs
 
@@ -603,7 +634,6 @@ def _cases(
     target: Callable[[], object],
     boundaries: Sequence[Boundary],
     before: Callable[[], object],
-    second_failures: bool | Literal["all"],
     real_threads: bool,
     started: list[bool],
 ) -> Generator[Case[object]]:
@@ -637,9 +667,6 @@ def _cases(
                 " replace calls every part of the process sees, so they go"
                 " one at a time."
             )
-        # Of the run with none failing, where its calls were made is told as well.
-        if plan is None or (second_failures is True and case.then_at is None):
-            case._alike = {}
         try:
             return _run(target, boundaries, before, real_threads, case, plan)
         finally:
@@ -673,43 +700,140 @@ def _cases(
             + instead
         )
     yield _shown(happy)
+    paths = set(happy._paths)
+    reached = {_key(call) for call in happy.calls}
     # The runs failing one call come first, so a promise that one failure breaks
     # is seen broken by that one alone.
-    seconds: list[tuple[Case[object], int, Failure]] = []
-    for position, call in enumerate(happy.calls):
-        for failure in call._ways:
-            first = run(Case(position, failure), _Plan(happy, position, failure))
-            if second_failures:
-                after = (
-                    range(position + 1, len(first.calls))
-                    if second_failures == "all"
-                    else _brought_about(happy, first, position)
-                )
-                # The runs to come need to know which calls it made, and not
-                # what was in them, which can be large.
-                kept = _without_contents(first)
-                seconds.extend(
-                    (kept, then_at, then_failure)
-                    for then_at in after
-                    # One a lasting failure went on to fails already.
-                    if first.calls[then_at].failure is None
-                    for then_failure in first.calls[then_at]._ways
-                )
-            yield _shown(first)
-            del first
-    for kept, then_at, then_failure in seconds:
-        case = Case[object](
-            kept.failed_at, kept.failure, then_at=then_at, then_failure=then_failure
+    plans = deque(
+        _Plan(happy, position, [_Start(position, failure)])
+        for position, call in enumerate(happy.calls)
+        for failure in call._ways
+    )
+    # These come last, when the runs before them have shown most of the paths.
+    probes: deque[_Plan] = deque()
+    while plans or probes:
+        plan = plans.popleft() if plans else probes.popleft()
+        case = Case[object](plan.starts[0].at, plan.starts[0].failure)
+        case._starts = plan.starts
+        case = run(case, plan)
+        new_path = not case._paths <= paths
+        if new_path:
+            plans.extend(plan.left)
+        for following in _next_plans(plan, case, new_path, reached):
+            (probes if following.probe else plans).append(following)
+        paths |= case._paths
+        reached |= {_key(call) for call in case.calls}
+        yield _shown(case)
+        del case
+
+
+def _next_plans(
+    plan: _Plan, case: Case[object], new_path: bool, reached: AbstractSet[object]
+) -> Iterator[_Plan]:
+    """The runs that fail what `case`, run as `plan` has it, did about what it
+    failed. `reached` are the boundaries the runs before it called, which tell what
+    is new where the code is installed as a library, whose paths are not followed."""
+    found = [
+        (at, case.calls[at])
+        for at in _brought_about(plan.from_run, case, plan.at)
+        # A try already fails, or was let through.
+        if case.calls[at].failure is None
+    ]
+    if not found:
+        return
+    # The runs to come need to know which calls it made, and not what was in
+    # them, which can be large.
+    kept = _without_contents(case)
+    tried: set[int] = set()
+    for at, call in found:
+        nth = next(
+            (
+                nth
+                for nth, start in enumerate(plan.starts)
+                if _made_at(case.calls[start.at]) == _made_at(call)
+            ),
+            None,
         )
-        yield _shown(run(case, _Plan(kept, then_at, then_failure)))
+        if nth is None:
+            ways = [
+                _Plan(kept, at, [*plan.starts, _Start(at, failure)])
+                for failure in call._ways
+            ]
+            if new_path or _key(call) not in reached:
+                yield from ways
+            elif ways and len(plan.starts) == 1:
+                # What failing it leads to can depend on what the code holds by
+                # then, which no path has told yet.
+                yield replace(ways[0], probe=True, left=tuple(ways[1:]))
+            continue
+        start = plan.starts[nth]
+        if nth in tried or start.tries is not None or start.failure not in call._ways:
+            continue
+        tried.add(nth)
+        again = replace(start, tries=_tries(case.calls[start.at], call, at))
+        yield _Plan(kept, at, [*plan.starts[:nth], again, *plan.starts[nth + 1 :]])
+
+
+def _made_at(call: Call) -> tuple[object, ...]:
+    """What the tries of a call have in common: the boundary, with the step of a
+    stream, and the lines of the code that led to it."""
+    return (*_key(call), _code_lines(call._lines))
+
+
+@cache
+def _is_code(file: str) -> bool:
+    return _whose(file) == "code"
+
+
+def _code_lines(lines: Iterable[_Line]) -> tuple[_Line, ...]:
+    return tuple(line for line in lines if _is_code(line[0]))
+
+
+def _tries(first: Call, second: Call, at: int) -> _Tries:
+    args = tuple(
+        nth
+        for nth, (one, other) in enumerate(zip(first.args, second.args, strict=False))
+        if _equal(one, other)
+    )
+    kwargs = tuple(
+        name
+        for name, value in second.kwargs.items()
+        if name in first.kwargs and _equal(first.kwargs[name], value)
+    )
+    given = _given(first)
+    alike = given == _given(second) == (len(args), set(kwargs)) and given != (0, set())
+    return _Tries(at, _code_lines(second._lines), args, kwargs, alike)
+
+
+def _given(call: Call) -> tuple[int, set[str]]:
+    return len(call.args), set(call.kwargs)
+
+
+def _equal(one: object, other: object) -> bool:
+    # What `==` gives can be other than a bool, as with an array, and one of
+    # other sizes can raise.
+    with suppress(Exception):
+        return one is other or (one == other) is True
+    return False
 
 
 def _without_contents(case: Case[object]) -> Case[object]:
     kept = Case[object](case.failed_at, case.failure)
+    lines = cache(_code_lines)
     kept.calls = [
-        Call(call.boundary, (), {}, call.step, _ways=call._ways) for call in case.calls
+        Call(
+            call.boundary,
+            (),
+            {},
+            call.step,
+            _ways=call._ways,
+            _lines=lines(call._lines),
+            _task=call._task,
+        )
+        for call in case.calls
     ]
     kept._waits = case._waits
+    kept._starts = case._starts
     return kept
 
 
@@ -729,12 +853,15 @@ class _Tally:
         self.beyond: dict[str, None] = {}
         # Each promise `check` was given, with the runs it was checked on.
         self.promises: list[tuple[str, int]] = []
+        # The calls let through after so many tries, each once.
+        self.let_through: dict[str, None] = {}
 
     def clear(self) -> None:
         self.runs = 0
         self.failed.clear()
         self.beyond.clear()
         self.promises.clear()
+        self.let_through.clear()
 
     def count(self, case: Case[object]) -> None:
         if case.failed_at is None:
@@ -743,9 +870,13 @@ class _Tally:
             )
             self.beyond.update(dict.fromkeys(_beyond(case, given=False)))
         self.runs += 1
-        for at in (case.failed_at, case.then_at):
-            if at is not None:
-                self.failed[str(case.calls[at].boundary)] += 1
+        for start in case._starts:
+            self.failed[str(case.calls[start.at].boundary)] += 1
+        for at in case._let_through:
+            place = _place(case._led_to[at], _here())
+            self.let_through[
+                f"{case.calls[at].boundary}" + ("" if place is None else f" at {place}")
+            ] = None
 
 
 _TALLY = _Tally()
@@ -788,13 +919,9 @@ def _here() -> Path | None:
     return None
 
 
-def _story(case: Case[_R], here: Path | None) -> Iterator[str]:
+def _story[R](case: Case[R], here: Path | None) -> Iterator[str]:
     """Where the calls a run failed were made, and the calls it went on to."""
-    failed = [
-        at
-        for at in (case.failed_at, case.then_at)
-        if at is not None and at < len(case.calls)
-    ]
+    failed = [start.at for start in case._starts if start.at < len(case.calls)]
     for at, until in itertools.pairwise([*failed, len(case.calls)]):
         # A line each, the nearest first: together they outrun a terminal.
         for nth, place in enumerate(_places(case._led_to.get(at, []), here)):
@@ -898,7 +1025,7 @@ def _places(lines: Sequence[_Line], here: Path | None, most: int = 3) -> list[st
 _SYSTEM = ("/etc/", "/proc/", "/sys/", "/usr/")
 
 
-def _beyond(case: Case[_R], *, given: bool = True) -> list[str]:
+def _beyond[R](case: Case[R], *, given: bool = True) -> list[str]:
     """What a run called outside the process that is not among its boundaries, by
     the nearest line of the code under test, or of a library where none of its
     lines led to it."""
@@ -950,24 +1077,21 @@ def _directories(*names: str) -> tuple[str, ...]:
 
 
 @cache
-def _installed() -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Where the libraries are, and where Python and footfault are."""
+def _python() -> tuple[str, ...]:
+    """Where Python and footfault are."""
     return (
-        _directories("purelib", "platlib"),
-        (
-            *_directories("stdlib", "platstdlib"),
-            str(Path(os.path.realpath(__file__)).parent) + os.sep,
-        ),
+        *_directories("stdlib", "platstdlib"),
+        str(Path(os.path.realpath(__file__)).parent) + os.sep,
     )
 
 
 def _whose(file: str) -> Literal["code", "library", "python"]:
     """Whose a file is; footfault's own counts as Python's."""
     path = os.path.realpath(file)
-    libraries, python = _installed()
-    if path.startswith(libraries):
+    # An installed file can be a link to one kept elsewhere.
+    if in_library(file) or in_library(path):
         return "library"
-    if path.startswith(python) or file.startswith("<"):
+    if path.startswith(_python()) or file.startswith("<"):
         return "python"
     return "code"
 
@@ -1003,6 +1127,15 @@ def promises() -> list[str]:
     return [
         f"checked on {'1 run' if runs == 1 else f'{runs} runs'}: {name}"
         for name, runs in _TALLY.promises
+    ]
+
+
+def let_through() -> list[str]:
+    """Each call the runs since then stopped failing though the code went on
+    trying it: what it does as it gives up, if it does, was not reached."""
+    return [
+        f"let through after failing {_MOST_TRIES} tries: {call}"
+        for call in _TALLY.let_through
     ]
 
 
@@ -1061,25 +1194,27 @@ def _refuse_in_a_loop(coroutine: Coroutine[object, object, object]) -> None:
     )
 
 
-def _shown(case: Case[_R]) -> Case[_R]:
+def _shown[R](case: Case[R]) -> Case[R]:
     """A copy of `case` to yield, so that what is done to it leaves the runs
     still to come as they were planned."""
     shown = replace(case, calls=list(case.calls))
     shown._boundaries = case._boundaries
     shown._led_to = case._led_to
     shown._outside = case._outside
+    shown._starts = case._starts
+    shown._let_through = case._let_through
     return shown
 
 
 def _brought_about(
-    happy: Case[object], failed: Case[object], failed_at: int
+    before: Case[object], failed: Case[object], failed_at: int
 ) -> list[int]:
-    """The positions of the calls in `failed` its failure brought about: those
-    the run with none failing did not make from the same lines of the code. The
+    """The positions of the calls in `failed` that failing the one at `failed_at`
+    brought about: those `before`, the run it is planned from, did not make from
+    the same lines of the code. The
     task that met the failure goes on in order; the others take turns with it
     that the failure changes, so theirs are only counted."""
-    code: dict[tuple[_Line, ...], tuple[_Line, ...]] = {}
-    whose = cache(_whose)
+    code = cache(_code_lines)
 
     def kinds(case: Case[object], *, same_task: bool) -> dict[int, tuple[object, ...]]:
         found: dict[int, tuple[object, ...]] = {}
@@ -1087,23 +1222,19 @@ def _brought_about(
         for at, call in enumerate(case.calls):
             if at <= failed_at or (call._task is task) is not same_task:
                 continue
-            if call._lines not in code:
-                code[call._lines] = tuple(
-                    line for line in call._lines if whose(line[0]) == "code"
-                )
-            found[at] = (*_key(call), *map(id, call._ways), code[call._lines])
+            found[at] = (*_key(call), *map(id, call._ways), code(call._lines))
         return found
 
     over: list[int] = []
     for same_task, unmatched in ((True, _left_over), (False, _more_of)):
         after = kinds(failed, same_task=same_task)
-        expected = list(kinds(happy, same_task=same_task).values())
+        expected = list(kinds(before, same_task=same_task).values())
         at = list(after)
         over += [at[one] for one in unmatched(expected, list(after.values()))]
     return sorted(over)
 
 
-def _left_over(expected: Sequence[_K], after: Sequence[_K]) -> list[int]:
+def _left_over[K: Hashable](expected: Sequence[K], after: Sequence[K]) -> list[int]:
     """The positions in `after` left over once as many as can be are matched,
     in order, with `expected`. Of two alike, the later is matched."""
     left, right = len(expected), len(after)
@@ -1135,7 +1266,7 @@ def _left_over(expected: Sequence[_K], after: Sequence[_K]) -> list[int]:
     return sorted(over)
 
 
-def _more_of(expected: Sequence[_K], after: Sequence[_K]) -> list[int]:
+def _more_of[K: Hashable](expected: Sequence[K], after: Sequence[K]) -> list[int]:
     """The positions in `after` of the calls there are more of than in
     `expected`. Of those alike, the earlier are left over. Their order does not
     count, as a failure changes the turns tasks take."""
@@ -1162,16 +1293,17 @@ def _run(
     if plan is not None:
         case._planned = {
             at: _key(plan.from_run.calls[at])
-            for at in (case.failed_at, case.then_at)
-            if at is not None
+            for start in case._starts
+            for at in start.planned
         }
         case._planned_waits = plan.from_run._waits
     try:
         prepared = before()
     except BaseException as error:
         # The run has made no calls yet: it is named by those it is to fail.
-        named = case if plan is None else replace(case, calls=plan.from_run.calls)
-        error.add_note(f"footfault: in `before`, ahead of the run with {named}")
+        if plan is not None:
+            case.calls = list(plan.from_run.calls)
+        error.add_note(f"footfault: in `before`, ahead of the run with {case}")
         raise
     if inspect.iscoroutine(prepared):
         prepared.close()
@@ -1180,11 +1312,13 @@ def _run(
             " that is not async, or do its work at the start of the target."
         )
     replaced = False
+    paths = Paths((*_python(), "<"))
     try:
         with _replaced(boundaries, case):
             replaced = True
             if case._outside is not None:
                 watch(case._outside)
+            paths.watch()
             result = target()
             if inspect.iscoroutine(result):
                 _refuse_in_a_loop(result)
@@ -1212,7 +1346,9 @@ def _run(
         _tell(error, case)
         raise
     finally:
+        paths.unwatch()
         unwatch()
+    case._paths = {path for path in paths.taken if _is_code(path[0])}
     differs = None if plan is None else plan.differs(case)
     if differs is not None:
         raise RunsDiffer(differs)
@@ -1266,11 +1402,21 @@ class _OneAtATime(ThreadPoolExecutor):
 
 @dataclass(frozen=True)
 class _Plan:
-    """A run to make: `failure` fails call `at` of the run `from_run`."""
+    """A run to make: it fails the calls of `starts`, the last of which is call
+    `at` of the run `from_run`."""
 
     from_run: Case[object]
     at: int
-    failure: Failure
+    starts: list[_Start]
+    # Whether it fails a call that no new path led to, and the plans to fail that
+    # call in its other ways, for when this one takes a new path.
+    probe: bool = False
+    left: tuple[_Plan, ...] = ()
+
+    @property
+    def failure(self) -> Failure:
+        """What call `at` fails with."""
+        return next(start.failure for start in self.starts if self.at in start.planned)
 
     def differs(self, case: Case[object]) -> str | None:
         """Say how `case` strayed from the plan, up to the call it fails."""
@@ -2182,12 +2328,10 @@ def _taken_back(case: Case[object], at: int) -> bool:
 
 def _planned_wait(case: Case[object], at: int) -> _Wait | None:
     """How code waits for what the call at `at`, which met a failure, gives,
-    from the run this one is planned from. A call a lasting failure goes on to
-    fails as the one it began with did."""
-    for began in (case.then_at, case.failed_at):
+    from the run this one is planned from. A later try fails as the first did."""
+    for began in sorted(case._planned, reverse=True):
         if (
-            began is not None
-            and began in case._planned_waits
+            began in case._planned_waits
             and began <= at
             and case.calls[began].boundary is case.calls[at].boundary
         ):
@@ -2220,23 +2364,23 @@ def _record(
     give its position."""
     __tracebackhide__ = True
     ways = _ways(case, boundary, args, kwargs)
-    lines, task = (), None
-    if case._alike is not None:
-        lines = tuple(_leading_here())
-        lines = case._alike.setdefault(lines, lines)
-        with suppress(RuntimeError):
-            # Kept, a task would keep open what it left open.
-            current = asyncio.current_task()
-            task = None if current is None else ref(current)
+    task = None
+    lines = tuple(_leading_here())
+    lines = case._alike.setdefault(lines, lines)
+    with suppress(RuntimeError):
+        # Kept, a task would keep open what it left open.
+        current = asyncio.current_task()
+        task = None if current is None else ref(current)
+    made = Call(boundary, args, kwargs, step, None, ways, lines, task)
+    # Asked before the lock is taken, as it compares what the test gave.
+    tries = [start for start in case._starts if _is_try(case, start, made)]
     # Calls made from threads at once still each take their own position.
     with _RECORDING:
-        failure = _meets(case, boundary, step, ways)
-        case.calls.append(
-            Call(boundary, args, kwargs, step, failure, ways, lines, task)
-        )
+        failure = _meets(case, made, tries)
+        case.calls.append(replace(made, failure=failure))
         at = len(case.calls) - 1
         if failure is not None:
-            case._led_to[at] = _leading_here()
+            case._led_to[at] = list(lines)
         return at
 
 
@@ -2270,32 +2414,55 @@ def _ways(
         raise
 
 
-def _meets(
-    case: Case[object],
-    boundary: Boundary,
-    step: int | None,
-    ways: Sequence[Failure],
-) -> Failure | None:
-    """The failure the next call of `case`, which can fail in `ways`, meets."""
+def _is_try(case: Case[object], start: _Start, call: Call) -> bool:
+    """Whether `call` tries again the one `start` fails on every try."""
+    tries = start.tries
+    if tries is None or start.at >= len(case.calls):
+        return False
+    first = case.calls[start.at]
+    # Whose a file is was found out before the run, for every file that led to
+    # the tries: finding it out makes calls that the run may have replaced.
+    files = {file for file, _, _ in tries.lines}
+    return (
+        _key(call) == _key(first)
+        and (
+            _given(call) == _given(first)
+            if tries.alike
+            else tuple(line for line in call._lines if line[0] in files) == tries.lines
+        )
+        and all(
+            nth < len(call.args)
+            and nth < len(first.args)
+            and _equal(first.args[nth], call.args[nth])
+            for nth in tries.args
+        )
+        and all(
+            name in call.kwargs
+            and name in first.kwargs
+            and _equal(first.kwargs[name], call.kwargs[name])
+            for name in tries.kwargs
+        )
+    )
+
+
+def _meets(case: Case[object], call: Call, tries: Sequence[_Start]) -> Failure | None:
+    """The failure `call`, the next of `case`, meets. It is one of the `tries` of
+    the calls that fail on every try."""
     at = len(case.calls)
-    for failed_at, failure in (
-        (case.failed_at, case.failure),
-        (case.then_at, case.then_failure),
-    ):
-        if failed_at is None or failure is None or failure not in ways:
+    for start in case._starts:
+        if start.failure not in call._ways:
             continue
-        if at == failed_at:
-            if case._planned[at] == (boundary, step):
-                return failure
-        elif (
-            failure.lasting
-            and at > failed_at
-            and case.calls[failed_at].failure is failure
-            and boundary is case.calls[failed_at].boundary
-            # A call that gives a stream is failed at the steps of the stream.
-            and (step is not None or case.calls[failed_at].step is None)
-        ):
-            return failure
+        if at in start.planned:
+            if case._planned[at] != _key(call):
+                continue
+        elif start.tries is None or at < start.tries.at or start not in tries:
+            continue
+        elif case._tried[start.at] >= _MOST_TRIES:
+            if start.at not in case._let_through:
+                case._let_through.append(start.at)
+            continue
+        case._tried[start.at] += 1
+        return start.failure
     return None
 
 

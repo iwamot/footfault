@@ -9,11 +9,8 @@ import traceback
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypeVar
 
 from footfault._cases import _RESULT, Case, _brief, _here, _story, count_promise
-
-_R = TypeVar("_R")
 
 
 class _LeftOut(Exception):
@@ -67,7 +64,7 @@ class _Logged(logging.Handler):
         return lines
 
 
-def _next_run(runs: Iterator[Case[_R]]) -> tuple[Case[_R] | None, list[str]]:
+def _next_run[R](runs: Iterator[Case[R]]) -> tuple[Case[R] | None, list[str]]:
     """Make the next run, and give it with what was logged meanwhile."""
     logged = _Logged()
     root = logging.getLogger()
@@ -97,7 +94,7 @@ class _Checked:
         return named.replace("_", " ").strip()
 
 
-def check(runs: Iterable[Case[_R]], *promises: Callable[[Case[_R]], None]) -> int:
+def check[R](runs: Iterable[Case[R]], *promises: Callable[[Case[R]], None]) -> int:
     """
     Check every promise on every run, and tell which were broken, by name.
 
@@ -200,7 +197,7 @@ def _breaking() -> tuple[type[BaseException], ...]:
     return (AssertionError, pytest.fail.Exception)
 
 
-def _told(case: Case[_R], error: BaseException, logged: list[str]) -> list[str]:
+def _told[R](case: Case[R], error: BaseException, logged: list[str]) -> list[str]:
     """What happened in a run that broke a promise, and where it broke."""
     here = _here()
     lines = [

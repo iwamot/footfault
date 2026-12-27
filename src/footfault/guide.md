@@ -31,7 +31,6 @@ Some questions the code cannot answer, such as whether a message may arrive twic
 List what the library really raises and what the service really answers with: `raises(TimeoutError)`, `raises(lambda: httpx.ReadTimeout("timed out"))`, `returns("exit 1", lambda: subprocess.CompletedProcess([], 1, "", "boom"))`. Then add:
 
 - `answered=True` for a call that changes something: the work is done, and only the answer is lost. This is where things happen twice or are left behind.
-- `lasting=True` for a call the code retries: every later call to the boundary fails too.
 - `when=` for a failure that cannot happen as things stand, such as a bank declining a charge it has already taken: `raises(Declined, when=lambda guest, amount, key: key not in bank.charges)`. It is called with the arguments of each call, as the call is made, so it can look at the fake.
 
 ## 4. Write each promise as a function, and check them all
@@ -100,7 +99,7 @@ def test_a_report_is_stored_whole_or_not_at_all():
 - `check` returns how many runs there were, to compare with how many the test is to make.
 - For a single promise, a loop does as well: `for case in cases(...): assert ..., case`.
 
-Once the test passes, give `cases` `second_failures=True`. It also fails the calls the code makes only after a failure: retries, clean-ups, and error reports.
+The calls the code makes only after a failure, such as retries, clean-ups, and error reports, are failed too. A call the code tries again fails once in one run, and until the code gives up in another: `len(case.failed("put")) > 1` tells the second. Make the wait between tries short in the test.
 
 ## 5. Check that the test can fail
 
@@ -108,7 +107,7 @@ A test that passes may have reached nothing. Do all three:
 
 - Run `pytest -v`. It ends with how many runs each test made and what they failed. A boundary with `x0` was never failed. With `-vv`, each promise follows with the runs it was checked on: one meant for most runs that is checked on few leaves too many out.
 - Run `print(next(cases(target, boundaries)).explain())`. It lists the calls that get failed, and the files, programs, and connections the code used that no boundary names. Add those whose failure matters to a promise.
-- Break the code on purpose, one place at a time: take out a clean-up, catch the wrong exception, report success after the last retry. If the test still passes, it needs another promise, another failure, or `second_failures=True`. Put the code back.
+- Break the code on purpose, one place at a time: take out a clean-up, catch the wrong exception, report success after the last retry. If the test still passes, it needs another promise or another failure. Put the code back.
 
 ## More
 

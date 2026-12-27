@@ -56,13 +56,13 @@ Fail as the real call would with the arguments it gets. `shutil.rmtree(path, ign
 Then go through these:
 
 - **A call that changes something** also needs `answered=True`: the work is done, and the code cannot tell. This is where things happen twice. Do not leave it out: in [a study of cloud applications](https://www.usenix.org/conference/nsdi23/presentation/chen-yinfang), losing the first answer to a call showed 67 of the 73 bugs found.
-- **A call the code retries** also needs `lasting=True`. A retry gets past a single failure, so nothing else reaches the code behind the last attempt. Make the wait between retries short in the test, or answer it: `Boundary(time, "sleep", answer=lambda seconds: None)`.
+- **A call the code retries** needs nothing more: it fails once, and in another run until the code gives up. Make the wait between retries short in the test, or answer it: `Boundary(time, "sleep", answer=lambda seconds: None)`.
 - **A call the code makes again, or something it reads twice,** also needs a failure during which the other side changes, since someone else can change it between the two. [Write that one yourself](#write-a-failure-of-your-own).
 - **The same failure in more than one way** need not be written again. `dataclasses.replace` changes one that is made:
 
   ```python
-  passing = [raises(TimeoutError), raises(ConnectionError)]
-  for_good = [replace(failure, lasting=True) for failure in passing]
+  refused = [raises(TimeoutError), raises(ConnectionError)]
+  answer_lost = [replace(failure, answered=True) for failure in refused]
   ```
 
 - **An answer the code is meant to act on is not a failure.** If a 404 means "not published yet", answer with it in a test of its own.
@@ -179,13 +179,13 @@ Some habits help:
   ```
 
 - **Check both directions.** "Everything marked as uploaded is there" misses an upload that was never marked. Add "everything there is marked".
-- **Say how each kind of failure must end.** "The reply is whole, or it ends with a note" is kept by code that retries what it should not. Use a test for each, such as one with failures that pass and one with failures that stay, or keep the failures in names and look at `case.failure is TIMED_OUT`. The [HTTP example](examples.md#an-http-client-that-retries) has two tests.
+- **Say how each kind of failure must end.** "The reply is whole, or it ends with a note" is kept by code that retries what it should not. Write a promise for each: `len(case.failed("send")) == 1` is a failure that passed, and more than one is one that stayed. To tell kinds apart, keep the failures in names and look at `case.failure is TIMED_OUT`. The [HTTP example](examples.md#an-http-client-that-retries) does both.
 - **Say one promise in each function.** An assertion of several is named after none of them, and the first to break hides the others. [Give each a name and check them together](#check-the-promises).
 - **Allow for a lost answer, where nothing can be done about it.** After a failure with `answered=True`, the work may be there or not, and the code cannot know. Allow both only if it can neither check nor undo the work. Code that tells a guest the booking failed can still cancel the room.
-- **Leave out runs in which the promise cannot hold, and no others.** If deleting a file is what failed, the file is still there: `only_when(not case.failed("unlink"))`. Leaving out every run with two failures would hide bugs.
+- **Leave out runs in which the promise cannot hold, and no others.** If deleting a file is what failed, the file is still there: `only_when(not case.failed("unlink"))`. Leaving out every run with several failures would hide bugs.
 - **Read a database through another connection.** The one the code used also sees what it never committed.
 - **Do a second go in `target`.** Once a run has ended, the calls are the real ones again. To check that the code recovers when it is run once more, have `target` run it twice.
-- **Look at every call that failed.** With `lasting` or `second_failures`, more than one does. `case.failed_calls` has them all; `case.failure` is only the first.
+- **Look at every call that failed.** More than one can. `case.failed_calls` has them all; `case.failure` is only the first.
 - **Count the attempts.** `case.calls_to("send")` lists every call to `send`, failed or not. After a refusal that is not to be retried, `len(case.calls_to("send")) == 1`.
 
 ## Check the promises
@@ -233,7 +233,7 @@ E       assert not ['shop.dump']
 
 - **What that run logged is shown with it**, its last 20 lines, and for a logged exception its last line. The log pytest captures is of every run.
 - **`only_when` leaves out the runs a promise says nothing about**, as `if` does in a loop. [Leave out no others.](#shapes-of-promises)
-- **A promise left with no run is reported**, as `not checked`. It passed without looking at anything: the failure it is about is not among those listed, or needs `second_failures`.
+- **A promise left with no run is reported**, as `not checked`. It passed without looking at anything: the failure it is about is not among those listed.
 - **To compare with the run in which nothing fails**, take it first: `runs = cases(...)`, `whole = next(runs).result`, then `check(runs, ...)`.
 - **To be sure how many runs were made**, compare what `check` returns, the number of runs it was given: `assert check(runs, ...) == 2 * len(FAILURES)`.
 - **`pytest.fail`, and a `pytest.raises` in which nothing was raised,** break a promise as an `assert` that fails does.
@@ -317,17 +317,16 @@ Where a failure can leave the code waiting for something that never comes, set a
 
 ## Fail what the code does about a failure
 
-After a failure, code does more: it retries, deletes what it made, or posts a note. Those calls succeed unless you ask for them to fail as well:
+After a failure, code does more: it retries, deletes what it made, or posts a note. Those calls can fail too, and after every call has failed alone, `cases` adds the runs in which they do:
 
-```python
-check(cases(target, boundaries, second_failures=True), ...)
-```
+- **A call the code tries again** fails on every try, until the code gives up. With the run in which it fails once, that covers a retry that helps and one that does not.
+- **A clean-up or a note** fails in each way listed for its boundary. So does what the code does about that, and so on.
 
-Once every call has failed alone, this adds runs that fail one call and then, in turn, each extra call the failure caused, one the code does not make when nothing fails. Get the test to pass without it first: a bug that one failure shows is easier to read there.
+There is nothing to ask for. Give those calls boundaries with failures, as any other. Where the code took no new path, the call is failed only in the first way listed, so put the failure that matters most first.
 
-`second_failures="all"` fails every later call as the second one, whether the failure brought it about or not, such as the second of two stores that are searched in turn. That is many more runs.
+**Two calls that have nothing to do with each other do not fail together**, such as searches of two stores in turn. To test what is said when every search failed, search one store, or have a failure in `target` itself.
 
-Two failures in a run is as far as this goes. When the code handles a failure in several steps, write one more test that starts later: `target` sets up the first failure itself, such as a job stopped halfway, and then calls what handles it. Its two failures come on top of that one.
+**Code that never gives up** gets through after 100 tries, so the run ends. For code that gives up later than that, lower its number of tries in the test: `pytest -v` tells which calls were let through.
 
 ## Read a failing test
 
@@ -342,7 +341,7 @@ E   footfault: after that: subprocess.run(['rm', 'shop.dump'])
 E   footfault: the target returned 0
 ```
 
-`from then on` after a failure means it was a `lasting` one, and `after answering` an `answered` one. In "after that", `(failed)` marks a later call that met a failure too.
+`on every try` after a failure means that each time the code tried the call again, it failed too, and `after answering` means an `answered` one. In "after that", `(failed)` marks a later call that met a failure too.
 
 Arguments are shown as they are after the run, and cut to fit the line. Do not put real credentials in a test: they would show here.
 
@@ -419,7 +418,7 @@ A passing test does not show whether a path was reached. Five checks do:
       checked on 1 run: a failed backup leaves no file
   ```
 
-- **Look at what gets failed.** `print(next(cases(target, boundaries)).explain())` lists the calls that are failed, and the boundaries that were not called. One that is called only after a failure, such as a clean-up, needs `second_failures=True`.
+- **Look at what gets failed.** `print(next(cases(target, boundaries)).explain())` lists the calls that are failed, and the boundaries that were not called. One that is called only after a failure, such as a clean-up, is among them, and is failed in the runs after.
 - **Look for calls you left out.** The same text lists the files, programs, and connections that the code used and no boundary names. Each can fail too:
 
   ```text
@@ -428,4 +427,4 @@ A passing test does not show whether a path was reached. Five checks do:
   ```
 
   Add those whose failure matters to a promise. Calls that a stand-in answers without going outside are not listed.
-- **Break the code on purpose.** Take out a clean-up, catch the wrong exception, report success after the last retry. If the test still passes, it needs another promise, another failure, or `second_failures`.
+- **Break the code on purpose.** Take out a clean-up, catch the wrong exception, report success after the last retry. If the test still passes, it needs another promise or another failure.

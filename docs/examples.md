@@ -10,7 +10,7 @@ Each is a whole file: save it, and run it with pytest. In each, a promise is a f
 
 The service is a class with a method for each thing it does, behind `httpx.MockTransport`. The client's own code all runs, and each method is a boundary of its own.
 
-One test says what holds when a failure passes, and another what holds when it stays.
+A call that fails is tried again, so each outage fails it once in one run, and on every try in another. The promises say what holds when an outage passes, and what holds when it stays.
 
 ```python
 import json
@@ -74,47 +74,47 @@ def order():
         return error
 
 
-def outages(**how):
-    return [
-        raises(lambda: httpx.ConnectError("refused"), **how),
-        raises(lambda: httpx.ReadTimeout("timed out"), answered=True, **how),
-        returns("503", lambda: httpx.Response(503), **how),
-    ]
+REFUSED = returns("400", lambda: httpx.Response(400))
+OUTAGES = [
+    raises(lambda: httpx.ConnectError("refused")),
+    raises(lambda: httpx.ReadTimeout("timed out"), answered=True),
+    returns("503", lambda: httpx.Response(503)),
+]
 
 
-def test_an_order_gets_through_an_outage_that_passes():
-    create = Boundary(shop, "create", failures=outages())
+def test_an_order_gets_through_or_says_whether_it_may_have_been_placed():
+    create = Boundary(shop, "create", failures=[*OUTAGES, REFUSED])
 
-    def the_caller_gets_the_order(case):
+    def passed(case):
+        return case.failure is not REFUSED and len(case.failed("create")) == 1
+
+    def the_shop_never_holds_another_order(case):
+        assert shop.orders in ({}, {"k1": "tea"})
+
+    def an_outage_that_passes_leaves_the_caller_with_the_order(case):
+        only_when(passed(case))
         assert case.result == "k1"
 
-    def the_shop_holds_the_order_once(case):
+    def an_order_the_caller_has_is_held_by_the_shop(case):
+        only_when(case.result == "k1")
         assert shop.orders == {"k1": "tea"}
 
-    check(
-        cases(order, [create], before=shop.orders.clear),
-        the_caller_gets_the_order,
-        the_shop_holds_the_order_once,
-    )
-
-
-def test_an_order_that_fails_says_whether_it_may_have_been_placed():
-    refused = returns("400", lambda: httpx.Response(400))
-    create = Boundary(shop, "create", failures=[*outages(lasting=True), refused])
-
-    def an_outage_that_stays_fails_the_order(case):
-        only_when(case.failure is not None)
+    def a_failure_that_stays_fails_the_order(case):
+        only_when(case.failure is not None and not passed(case))
         assert isinstance(case.result, OrderFailed)
 
-    def an_order_the_shop_holds_is_said_to_be_uncertain(case):
-        only_when(case.failure is not None)
+    def an_order_that_failed_but_is_held_is_said_to_be_uncertain(case):
+        only_when(case.result != "k1")
         only_when(shop.orders)
         assert isinstance(case.result, OrderUncertain)
 
     check(
         cases(order, [create], before=shop.orders.clear),
-        an_outage_that_stays_fails_the_order,
-        an_order_the_shop_holds_is_said_to_be_uncertain,
+        the_shop_never_holds_another_order,
+        an_outage_that_passes_leaves_the_caller_with_the_order,
+        an_order_the_caller_has_is_held_by_the_shop,
+        a_failure_that_stays_fails_the_order,
+        an_order_that_failed_but_is_held_is_said_to_be_uncertain,
     )
 ```
 
@@ -236,7 +236,7 @@ if __name__ == "__main__":
 
 ## An async bot that streams an answer
 
-The model's answer is a stream, which fails at each item. What is still open is counted in `target`, as the event loop closes what is left when it ends. `second_failures` fails the message that tells the user about a failure, too.
+The model's answer is a stream, which fails at each item. What is still open is counted in `target`, as the event loop closes what is left when it ends. The message that tells the user about a failure is failed as well.
 
 ```python
 import asyncio
@@ -309,7 +309,7 @@ def test_a_reply_ends_whole_or_marked_and_leaves_no_stream_open():
 
     before = restores(model, chat)
     check(
-        cases(target, boundaries, before=before, second_failures=True),
+        cases(target, boundaries, before=before),
         the_user_sees_the_whole_answer_or_that_it_broke_off,
         the_stream_of_the_answer_is_closed,
     )

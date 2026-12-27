@@ -2,7 +2,7 @@
 
 Everything here is imported from `footfault`.
 
-## `cases(target, boundaries, *, before=…, second_failures=False, real_threads=False)`
+## `cases(target, boundaries, *, before=…, real_threads=False)`
 
 Yields a [`Case`](#case) after each run of `target`.
 
@@ -11,12 +11,20 @@ Yields a [`Case`](#case) after each run of `target`.
 | `target` | A function of no arguments that runs the code under test. A coroutine it returns is run on a new asyncio event loop. |
 | `boundaries` | The outside calls to answer and fail. The same call twice raises `ValueError`. |
 | `before` | A plain function called ahead of each run, to put back what the last one changed. [`restores`](#restoresthing-more) makes one for fakes. The boundaries are not replaced yet, so its calls are real, and are not counted. |
-| `second_failures` | `True`: also fail, one at a time, the calls a failure brought about. `"all"`: every call after the first failure. |
 | `real_threads` | Let work that async code hands to a thread run alongside the event loop. |
 
-**Order of the runs.** First the one with nothing failing. Then, for each call it made and each failure of that call's boundary, a run failing that one. With `second_failures`, those that fail two calls come last. The runs and their order are the same every time.
+**Order of the runs.** First the one with nothing failing. Then, for each call it made and each failure of that call's boundary, a run failing that one. After those come the runs that also fail what the code did about a failure. The runs and their order are the same every time.
 
-**What a failure brought about.** The calls made after the failure are matched with those the run with nothing failing made after the same point. What is left over was brought about by the failure. Calls are alike when they are to the same boundary and made from the same lines of the code, whatever their arguments. The calls of the task that met the failure are matched in order, and those of other tasks by their number. Where more calls are alike than were expected, as with a retry in a loop, the earlier ones are the added ones. `"all"` does without the comparison.
+**What the code does about a failure** is failed as well:
+
+- **A call it tries again** fails on every try in one more run, until the code gives up. After 100 tries the next is let through, as code that never gives up would not end. `str(case)` says so, and so does `pytest -v`. If the code does give up, but later than that, lower its number of tries in the test.
+- **Any other call**, such as a clean-up or a note about the failure, is failed in each way it can fail, when the run took the code down a path that no run before it had. When it did not, the call is failed only in the first way of its boundary's `failures` that can fail it, and in the others if that opens a new path. A run that fails two calls or more and took no new path has none of these calls failed.
+
+What the code does about those failures is failed in turn, until no run takes a new path. A path is told by the lines, branches, and exceptions the run went through in the code under test and its tests. [Libraries](#what-is-a-library) are not followed: for code that is installed as one, the first run to call a boundary is what counts.
+
+**What can be missed.** Code can treat one kind of failure apart, and only in some state, such as closing a stream it has opened when the note fails with a timeout. If no path is new before that and the first of the `failures` does not open it either, no run gets there. So list the failure that matters most first.
+
+**Which calls those are.** The calls made after the failure are matched with those that the run without it made after the same point. What is left over was brought about by the failure. Calls are alike when they are to the same boundary and made from the same lines of the code, whatever their arguments. The calls of the task that met the failure are matched in order, and those of other tasks by their number. Where more calls are alike than were expected, as with a retry in a loop, the earlier ones are the added ones. A call left over is another try when it is like the one that failed. From then on, the tries are the calls like it that also have the arguments the first two had in common. Where the first two had the same arguments throughout, any call to the boundary with those is a try, from whatever line, as the last one after a loop is. A call with no arguments is a try only from the same lines.
 
 **It raises:**
 
@@ -27,13 +35,20 @@ Yields a [`Case`](#case) after each run of `target`.
 | `RunsDiffer` | A run made other calls before the one it was to fail. [What to do](boundaries.md#runsdiffer-the-runs-did-not-make-the-same-calls) |
 | `TypeError` | An `answer` does not take the arguments of a call, or `before` is an `async def`. |
 | what `make` or `when` raises | when what `returns` is to give cannot be built, or `when` cannot take the arguments. Like the `TypeError` above, it is raised even if the code under test caught it. |
-| `RuntimeError` | Another run is going on in the process. |
+| `RuntimeError` | Another run is going on in the process, or other tools have taken every place that [`sys.monitoring`](https://docs.python.org/3/library/sys.monitoring.html) has. |
 
 A call to `cases` that is never looped over runs nothing, and gives a `RuntimeWarning`.
 
+### What is a library
+
+Python's own files, and those in a folder named `site-packages` or `dist-packages`, in any environment. The rest is the code under test and its tests, which includes:
+
+- **what is installed as editable**, as with `pip install -e` or `uv sync` in a project: its files stay where they are. The project under test is often installed so. Another library installed so is followed too, which makes more runs.
+- **what is copied elsewhere**, as with `pip install --target vendor`.
+
 ## `check(runs, *promises)`
 
-Checks several promises on the same runs. `runs` is what [`cases`](#casestarget-boundaries--before-second_failuresfalse-real_threadsfalse) gives, and each promise is a function that takes a [`Case`](#case), asserts what must hold, and returns nothing:
+Checks several promises on the same runs. `runs` is what [`cases`](#casestarget-boundaries--before-real_threadsfalse) gives, and each promise is a function that takes a [`Case`](#case), asserts what must hold, and returns nothing:
 
 ```python
 def nothing_is_left_open(case):
@@ -105,23 +120,22 @@ An outside call. See [Boundaries](boundaries.md).
 | `answer` | Called with the arguments of the call, to give what it returns. Without it, the call that was replaced answers. |
 | `failures` | The ways the call fails. A boundary without any is only answered and recorded, and if none has any, only the run with nothing failing is made. |
 
-## `raises(make, *, lasting=False, answered=False, when=None)`
+## `raises(make, *, answered=False, when=None)`
 
-A [`Failure`](#failurelabel-act-lastingfalse-answeredfalse-whennone) that raises what `make()` gives: an exception class, or a function that builds an exception. Its label is the exception's `repr`.
+A [`Failure`](#failurelabel-act-answeredfalse-whennone) that raises what `make()` gives: an exception class, or a function that builds an exception. Its label is the exception's `repr`.
 
-## `returns(label, make, *, lasting=False, answered=False, when=None)`
+## `returns(label, make, *, answered=False, when=None)`
 
 A `Failure` that returns what `make()` gives. For a stream, that is an item in place of the one that was to come, or one more at its end.
 
-- **`when`**: called with the arguments of each call, as the call is made. A call it does not hold for has no run failing it this way, and a lasting failure does not go on to it.
-- **`lasting`**: every later call to the same boundary fails as well. There is a run in which this starts at the first call, one in which it starts at the second, and so on. Code that retries without end never ends under one.
+- **`when`**: called with the arguments of each call, as the call is made. A call it does not hold for has no run failing it this way.
 - **`answered`**: the call is answered before it fails, so what the answer does is done. If the answer raises, the code gets that instead. The output adds `after answering` to the label.
 
-## `Failure(label, act, lasting=False, answered=False, when=None)`
+## `Failure(label, act, answered=False, when=None)`
 
 A failure of your own. `act` is called with the arguments of the call, and what it returns or raises is what the code gets. For an async call or a stream it can be an `async def`.
 
-A failure is a frozen dataclass, so `dataclasses.replace(failure, lasting=True)` gives another that differs in that alone.
+A failure is a frozen dataclass, so `dataclasses.replace(failure, answered=True)` gives another that differs in that alone.
 
 What it is given can be read back, as in `case.failure.answered`. To see which failure a run had, keep it in a name and compare with `is`: `case.failure is TIMED_OUT`.
 
@@ -132,14 +146,13 @@ One run.
 | | |
 |---|---|
 | `result` | What `target` returned. |
-| `failed_call`, `failure` | The call this run failed, and how. `None` in the run with nothing failing. |
-| `then_call`, `then_failure` | The second call it failed, and how. `None` unless `second_failures` is given. |
+| `failed_call`, `failure` | The call this run failed first, and how. `None` in the run with nothing failing. |
 | `calls` | Every call the run made, in order, those that failed included. |
 | `calls_to(boundary)` | A list of those of `calls` made to one boundary, given as the `Boundary` or its `name`, as `"put"` for `Bucket.put`. `len(case.calls_to("put"))` counts the attempts, and `not case.calls_to("put")` says there were none. Each step of a stream is one. A name no boundary has raises `ValueError`. |
-| `failed_calls` | Every call that failed, in order: with a lasting failure, the later ones too. |
+| `failed_calls` | Every call that failed, in order: later tries and what the code did about a failure too. |
 | `failed(boundary)` | A list of those of `failed_calls` made to one boundary, given as for `calls_to`. It is empty if none failed. |
-| `failed_at`, `then_at` | The position in `calls` of `failed_call`, and that of `then_call`. Each is one number, from 0, or `None` where there is no such call. |
-| `str(case)` | One line: which call failed, and how. |
+| `failed_at` | The position in `calls` of `failed_call`, from 0. `None` where there is no such call. |
+| `str(case)` | One line: which calls failed, and how. |
 | `case.explain()` | A few lines: that, where the call was made, what was called after it, and `result`. For the run with nothing failing, every call it made, the boundaries it did not call, and [what else it used outside the process](#calls-that-are-not-among-the-boundaries). |
 
 ### Calls that are not among the boundaries
@@ -167,6 +180,6 @@ A call whose answer raised, under a failure with `answered=True`, still has that
 
 footfault comes with a plugin that needs no setup. When a test fails while it looks at a case, in the loop or after leaving it, the text of `case.explain()` is added to the error. If the assertion's message is the case, as in `assert ok, case`, the first line is not repeated.
 
-With `-v`, pytest ends with a line for each passing test that looked at cases: how many runs there were, how many of them failed a call to each boundary, and the first calls that are not among the boundaries. With `-vv`, each promise the test gave to `check` follows, with how many runs it was checked on.
+With `-v`, pytest ends with a line for each passing test that looked at cases: how many runs there were, how many of them failed a call to each boundary, and the first calls that are not among the boundaries. A call that was let through after 100 tries is told under it. With `-vv`, each promise the test gave to `check` follows, with how many runs it was checked on.
 
 A case taken out of a list is not known to be looked at. Give it as the message: `assert not broken, broken[0].explain()`.
