@@ -94,6 +94,75 @@ def test_a_function_makes_the_arguments_anew_for_every_run():
     assert list(runs) == []
 
 
+def test_functions_make_both_kinds_of_arguments_anew_for_every_run():
+    chat = Chat()
+
+    async def begun() -> list[object]:
+        message = Message(chat)
+        await message.append("x")
+        return [message, "y"]
+
+    async def ended() -> dict[str, object]:
+        await chat.send("end")
+        return {"end": "."}
+
+    ends = {"end": "."}
+    for args, kwargs, ahead in (
+        (begun, ended, ["0x", "end"]),
+        (begun, lambda: ends, ["0x"]),
+        (begun, lambda: ended(), ["0x", "end"]),
+        (lambda: begun(), lambda: ended(), ["0x", "end"]),
+        (lambda: [Message(chat), "y"], ended, ["end"]),
+        (lambda: [Message(chat), "y"], lambda: ends, []),
+    ):
+        chat.sent.clear()
+        runs = run(
+            Message.append,
+            [Patch(chat.send, failures=[REFUSED])],
+            args=args,
+            kwargs=kwargs,
+            reset=[chat],
+        )
+        happy = next(runs)
+        assert [*ahead, happy.calls()[0].args[0]] == chat.sent
+        assert len(happy.calls()) == 1
+        assert next(runs).raised is REFUSED.effect
+        assert chat.sent == ahead
+        assert list(runs) == []
+
+
+def test_a_plain_target_takes_what_functions_make_in_turn():
+    chat = Chat()
+
+    def note(text: str, *, end: str) -> None:
+        chat.note(text + end)
+
+    def first() -> list[object]:
+        chat.note("first")
+        return ["now"]
+
+    def second() -> dict[str, object]:
+        chat.note("second")
+        return {"end": "."}
+
+    async def second_later() -> dict[str, object]:
+        return second()
+
+    for kwargs in (second, second_later, lambda: second_later()):
+        chat.sent.clear()
+        runs = run(
+            note,
+            [Patch(chat.note, failures=[REFUSED])],
+            args=first,
+            kwargs=kwargs,
+            reset=[chat],
+        )
+        assert len(next(runs).calls()) == 1
+        assert chat.sent == ["first", "second", "now."]
+        assert next(runs).raised is REFUSED.effect
+        assert chat.sent == ["first", "second"]
+
+
 def test_the_arguments_can_be_made_without_waiting():
     chat = Chat()
 
@@ -275,6 +344,28 @@ def test_a_function_that_gives_no_list_is_refused_with_the_run_named(wait: bool)
     assert refused.value.__notes__ == [
         "footfault: in `args`, ahead of the run with no call failing"
     ]
+
+
+@pytest.mark.parametrize("kwargs", ["ab", 3, [("a", 1)]])
+def test_keyword_arguments_that_are_no_dict_are_refused_before_anything_runs(kwargs):
+    with pytest.raises(TypeError, match="`kwargs` takes a dict of what to call"):
+        run(print, [], kwargs=kwargs)
+
+
+@pytest.mark.parametrize("wait", [False, True])
+def test_a_function_that_gives_no_dict_is_refused_with_the_run_named(wait: bool):
+    api = SimpleNamespace(read=lambda: None)
+
+    async def given_later() -> list[str]:
+        return ["ab"]
+
+    kwargs = given_later if wait else lambda: ["ab"]
+    for args in ((), list):
+        with pytest.raises(TypeError, match="`kwargs` takes a dict") as refused:
+            next(run(print, [Patch(api.read)], args=args, kwargs=kwargs))
+        assert refused.value.__notes__ == [
+            "footfault: in `kwargs`, ahead of the run with no call failing"
+        ]
 
 
 def test_a_coroutine_given_by_a_plain_function_is_awaited_for_the_arguments():

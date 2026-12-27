@@ -321,9 +321,9 @@ class Result[R]:
         default=None, init=False, repr=False
     )
     _looked: bool = field(default=False, init=False, repr=False, compare=False)
-    # Whether what the target is given is still being made: no call is the run's
-    # until then.
-    _preparing: bool = field(default=False, init=False, repr=False, compare=False)
+    # Which of `args` and `kwargs` is being made, and "" once both are: no call is the
+    # run's until then.
+    _preparing: str = field(default="", init=False, repr=False, compare=False)
     # The calls it is to fail, in order.
     _starts: list[_Start] = field(
         default_factory=list, init=False, repr=False, compare=False
@@ -555,7 +555,7 @@ def run[R](
     patches: Sequence[Patch],
     *,
     args: Sequence[object] | Callable[[], object] = ...,
-    kwargs: Mapping[str, object] | None = ...,
+    kwargs: Mapping[str, object] | Callable[[], object] | None = ...,
     reset: Sequence[object] = ...,
 ) -> Iterator[Result[R]]: ...
 
@@ -566,7 +566,7 @@ def run[R](
     patches: Sequence[Patch],
     *,
     args: Sequence[object] | Callable[[], object] = ...,
-    kwargs: Mapping[str, object] | None = ...,
+    kwargs: Mapping[str, object] | Callable[[], object] | None = ...,
     reset: Sequence[object] = ...,
 ) -> Iterator[Result[list[R]]]: ...
 
@@ -577,7 +577,7 @@ def run[R](
     patches: Sequence[Patch],
     *,
     args: Sequence[object] | Callable[[], object] = ...,
-    kwargs: Mapping[str, object] | None = ...,
+    kwargs: Mapping[str, object] | Callable[[], object] | None = ...,
     reset: Sequence[object] = ...,
 ) -> Iterator[Result[list[R]]]: ...
 
@@ -588,7 +588,7 @@ def run[R](
     patches: Sequence[Patch],
     *,
     args: Sequence[object] | Callable[[], object] = ...,
-    kwargs: Mapping[str, object] | None = ...,
+    kwargs: Mapping[str, object] | Callable[[], object] | None = ...,
     reset: Sequence[object] = ...,
 ) -> Iterator[Result[R]]: ...
 
@@ -598,7 +598,7 @@ def run(
     patches: Sequence[Patch],
     *,
     args: Sequence[object] | Callable[[], object] = (),
-    kwargs: Mapping[str, object] | None = None,
+    kwargs: Mapping[str, object] | Callable[[], object] | None = None,
     reset: Sequence[object] = (),
 ) -> Iterator[Result[object]]:
     """
@@ -662,7 +662,9 @@ def run(
             or not, which is called ahead of every run, after `reset` and on the event
             loop of the run. The patched functions it calls are answered, but those
             calls are not the run's, and none fails.
-        kwargs (Mapping[str, object] | None): The keyword arguments.
+        kwargs (Mapping[str, object] | Callable[[], object] | None): The keyword
+            arguments, or a function that gives them, as `args` takes. It is called
+            after that of `args`.
         reset (Sequence[object]): What a run changes and the next is to find as
             it is now, such as a fake: each is put back ahead of every run, with
             what it holds. Every object stays the one it is. A function is called
@@ -680,7 +682,8 @@ def run(
             patched functions, or none of those that list failures.
         ValueError: Two patches are of the same call, or one is of
             `object.__new__`, before anything runs.
-        TypeError: `args` is no list and no function that gives one. Or a function
+        TypeError: `args` is no list and no function that gives one, or `kwargs` no
+            dict and no function that gives one. Or a function
             of `reset` gave a coroutine, before the target runs, or a
             fake does not take the arguments of a call, whether or not the
             code under test caught what that raised. Or, before anything runs,
@@ -702,7 +705,11 @@ def run(
     """
     if not callable(args):
         _refuse_no_list(args)
-    call = _Target(target, args, dict(kwargs or {}))
+    if kwargs is None:
+        kwargs = {}
+    elif not callable(kwargs):
+        kwargs = dict(_refuse_no_dict(kwargs))
+    call = _Target(target, args, kwargs)
     resets = resetting(reset, _is_code)
     started: list[bool] = []
     runs = _followed(_each_run(call, patches, resets, started))
@@ -716,7 +723,7 @@ class _Target:
 
     function: Callable[..., object]
     args: Sequence[object] | Callable[[], object]
-    kwargs: dict[str, object]
+    kwargs: Mapping[str, object] | Callable[[], object]
 
 
 def _refuse_no_list(args: object) -> Sequence[object]:
@@ -725,6 +732,15 @@ def _refuse_no_list(args: object) -> Sequence[object]:
     raise TypeError(
         "`args` takes a list of what to call the target with, or a function that"
         f" gives one, and not {_brief(args)}."
+    )
+
+
+def _refuse_no_dict(kwargs: object) -> Mapping[str, object]:
+    if isinstance(kwargs, Mapping):
+        return kwargs
+    raise TypeError(
+        "`kwargs` takes a dict of what to call the target with by name, or a function"
+        f" that gives one, and not {_brief(kwargs)}."
     )
 
 
@@ -1514,21 +1530,29 @@ def _call_target(
     that does the rest on an event loop. `begin` is called once what the target takes
     is made: from then on the calls are the run's."""
     __tracebackhide__ = True
-    given = target.args
+    given: object = target.args
+    named: object = target.kwargs
+    makers = [each for each in (given, named) if callable(each)]
+    if makers and any(map(_runs_on_a_loop, (*makers, target.function))):
+        return _call_on_a_loop(target, given, named, result, begin)
     if callable(given):
-        result._preparing = True
-        if any(map(_runs_on_a_loop, (given, target.function))):
-            return _call_on_a_loop(target, given, result, begin)
+        result._preparing = "args"
         with THEIRS:
             given = given()
         if inspect.iscoroutine(given):
-            coroutine = given
-            return _call_on_a_loop(target, lambda: coroutine, result, begin)
+            return _call_on_a_loop(target, given, named, result, begin)
     args = _refuse_no_list(given)
-    result._preparing = False
+    if callable(named):
+        result._preparing = "kwargs"
+        with THEIRS:
+            named = named()
+        if inspect.iscoroutine(named):
+            return _call_on_a_loop(target, args, named, result, begin)
+    kwargs = _refuse_no_dict(named)
+    result._preparing = ""
     begin()
     with THEIRS:
-        returned = target.function(*args, **target.kwargs)
+        returned = target.function(*args, **kwargs)
     if inspect.isgenerator(returned):
         result.return_value = items = []
         with THEIRS:
@@ -1560,19 +1584,31 @@ def _runners() -> frozenset[CodeType]:
 
 async def _call_on_a_loop(
     target: _Target,
-    give: Callable[[], object],
+    given: object,
+    named: object,
     result: Result[object],
     begin: Callable[[], object],
 ) -> object:
+    """Call the target with `given` and `named`, each what it takes, a function that
+    makes it or a coroutine that does."""
     __tracebackhide__ = True
-    given = give()
+    if callable(given):
+        result._preparing = "args"
+        given = given()
     if isinstance(given, Coroutine):
         given = await given
     with OURS:
         args = _refuse_no_list(given)
-        result._preparing = False
+    if callable(named):
+        result._preparing = "kwargs"
+        named = named()
+    if isinstance(named, Coroutine):
+        named = await named
+    with OURS:
+        kwargs = _refuse_no_dict(named)
+        result._preparing = ""
         begin()
-    returned = target.function(*args, **target.kwargs)
+    returned = target.function(*args, **kwargs)
     if type(returned) is AsyncGeneratorType:
         return await _all_items(returned, result)
     if isinstance(returned, Coroutine):
@@ -1648,7 +1684,7 @@ def _run(
         if not replaced:
             raise
         if result._preparing:
-            _tell_ahead(error, "args", result, plan)
+            _tell_ahead(error, result._preparing, result, plan)
             raise
         if result._mistakes and error is not result._mistakes[0]:
             _tell(result._mistakes[0], result)
@@ -2426,7 +2462,7 @@ def _stand_in(
 def _is_no_call_of_the_run(result: Result[object]) -> bool:
     """Whether the call being made is one of what makes the arguments of the target,
     or of what stands for the outside."""
-    return result._preparing or _called_within(result) is not None
+    return bool(result._preparing) or _called_within(result) is not None
 
 
 @ours

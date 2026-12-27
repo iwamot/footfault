@@ -85,7 +85,7 @@ def test_a_report_is_stored_whole_or_not_at_all():
 ```
 
 - An assertion is a function that takes `result` and asserts, named after what must hold. `check` calls each after every run. A failing test names the assertions that broke, and tells the first run that broke each.
-- The target is the function under test. `args` and `kwargs` are what to call it with. Where a run uses an argument up, such as a message half sent, give `args` a function, async or not, that makes the list anew for every run.
+- The target is the function under test. `args` and `kwargs` are what to call it with. Where a run uses an argument up, such as a message half sent, give `args` or `kwargs` a function, async or not, that makes the list or the dict anew for every run.
 - Assert on `result.return_value`, which is what the target returned, on `result.raised`, which is what it raised or `None`, and on what the run left behind.
 - Leave out the runs an assertion says nothing about with `if`, and only those: an assertion is reported as not checked when no run gets to one of its `assert`s. So use `assert`, not `pytest.fail` under an `if`. One that some parameters of the test cannot reach is given to `check` for the others only.
 - An exception the target raises ends the test unless it looks at it. Where raising is right, say so: `assert isinstance(result.raised, OSError)`.

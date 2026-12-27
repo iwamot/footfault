@@ -28,14 +28,14 @@ for result in run(
 | `target` | The function under test. It can be an `async def`, or a generator, whose items are then taken. |
 | `patches` | A list with a [`Patch`](#patchfunction--fakenone-failures) for each outside call. |
 | `args` | A list of the positional arguments to call `target` with, or [a function that makes it](#what-the-target-is-called-with). |
-| `kwargs` | A dict of the keyword arguments. |
+| `kwargs` | A dict of the keyword arguments, or [a function that makes it](#what-the-target-is-called-with). |
 | `reset` | A list of what to put back ahead of every run. [How it works.](#what-each-run-starts-from) |
 
 ### What the target is called with
 
 Every run gets the same arguments. Put back what a run changes with `reset`.
 
-Where that is not enough, give `args` a function. It is called ahead of every run, after `reset`, and returns the list. Use it for something a run uses up, such as a message that is half sent:
+Where that is not enough, give `args` a function that returns the list, or `kwargs` one that returns the dict. It is called ahead of every run, after `reset`. Use it for something a run uses up, such as a message that is half sent:
 
 ```python
 async def begun():
