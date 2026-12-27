@@ -278,11 +278,18 @@ class _Tries:
 @dataclass(frozen=True)
 class _Start:
     """A call a run fails, and, with `tries`, fails again each time the code
-    tries it again."""
+    tries it again. With `every`, each later call to its boundary fails too."""
 
     at: int
     failure: Failure
     tries: _Tries | None = None
+    # How many calls from it on this can fail, of the run with nothing failing.
+    every: int = 0
+
+    @property
+    def most(self) -> int:
+        """How many calls it fails before it lets the code through."""
+        return _MOST_TRIES * max(self.every, 1)
 
     @property
     def planned(self) -> tuple[int, ...]:
@@ -457,7 +464,8 @@ class Case[R]:
 def _named_run[R](case: Case[R], named: Callable[[Call], str] | None = None) -> str:
     named = named or _named_call
     failing = [
-        f"call #{start.at} to {named(case.calls[start.at])} failing with"
+        f"call #{start.at} to {named(case.calls[start.at])}"
+        f"{' and every one after it' if start.every else ''} failing with"
         f" {start.failure}{_how_often(case, start)}"
         for start in case._starts
         if start.at < len(case.calls)
@@ -466,6 +474,9 @@ def _named_run[R](case: Case[R], named: Callable[[Call], str] | None = None) -> 
 
 
 def _how_often[R](case: Case[R], start: _Start) -> str:
+    if start.every:
+        let_through = start.at in case._let_through
+        return f", and let through after {start.most} calls" if let_through else ""
     if start.tries is None:
         return ""
     if start.at in case._let_through:
@@ -553,8 +564,12 @@ def cases(
       the first way it can, and in the others if that takes a new path.
 
     This goes on from the runs it adds, so a run can fail any number of calls,
-    and ends once no run takes a new path. Failures that have nothing to do
-    with each other are not put together.
+    and ends once no run takes a new path.
+
+    Calls that have nothing to do with each other are failed together only
+    when they are to one boundary. Where the code goes on to others after one fails,
+    one more run fails the first call after which it does and every one after
+    it, in one way, and in the others if that takes a new path.
 
     Each case is yielded as soon as its run ends, so state the run left
     behind can be checked before the next run starts.
@@ -709,10 +724,19 @@ def _cases(
         for position, call in enumerate(happy.calls)
         for failure in call._ways
     )
-    # These come last, when the runs before them have shown most of the paths.
+    # These come last, when the runs before them have shown most of the paths: those
+    # that fail the calls the code goes on to after a failure, by where the calls
+    # that can meet it are; and what no new path led to.
+    together: dict[tuple[int, ...], list[_Plan]] = {}
     probes: deque[_Plan] = deque()
-    while plans or probes:
-        plan = plans.popleft() if plans else probes.popleft()
+    while plans or together or probes:
+        if plans:
+            plan = plans.popleft()
+        elif together:
+            first, *left = _most_of_each_way(together.pop(min(together)))
+            plan = replace(first, left=tuple(left))
+        else:
+            plan = probes.popleft()
         case = Case[object](plan.starts[0].at, plan.starts[0].failure)
         case._starts = plan.starts
         case = run(case, plan)
@@ -721,10 +745,65 @@ def _cases(
             plans.extend(plan.left)
         for following in _next_plans(plan, case, new_path, reached):
             (probes if following.probe else plans).append(following)
+        for alike, every in _every(happy, plan, case):
+            together.setdefault(alike, []).append(every)
         paths |= case._paths
         reached |= {_key(call) for call in case.calls}
         yield _shown(case)
         del case
+
+
+def _every(
+    happy: Case[object], plan: _Plan, case: Case[object]
+) -> Iterator[tuple[tuple[int, ...], _Plan]]:
+    """The run that fails the call `case` failed and every one to the boundary after
+    it, where the code went on to others it would have made anyway, with where all
+    those alike are. Where it did not, failing them too changes nothing."""
+    start = plan.starts[0]
+    if len(plan.starts) > 1 or start.every:
+        return
+
+    def alike(calls: Sequence[Call]) -> list[int]:
+        return [
+            at
+            for at, call in enumerate(calls)
+            if _key(call) == _key(happy.calls[start.at]) and start.failure in call._ways
+        ]
+
+    planned = alike(happy.calls)
+    if planned[-1] == start.at:
+        return
+    brought_about = _brought_about(plan.from_run, case, plan.at)
+    if start.tries is None and any(
+        _made_at(case.calls[at]) == _made_at(case.calls[start.at])
+        for at in brought_about
+    ):
+        # The run in which every try fails tells whether it goes on.
+        return
+    if not any(
+        at > plan.at and at not in brought_about and case.calls[at].failure is None
+        for at in alike(case.calls)
+    ):
+        return
+    every = sum(at >= start.at for at in planned)
+    yield (
+        tuple(planned),
+        _Plan(happy, start.at, [replace(start, tries=None, every=every)]),
+    )
+
+
+def _most_of_each_way(plans: Sequence[_Plan]) -> list[_Plan]:
+    """The plan that fails the most calls for each way they fail, those that fail
+    more of them first, and of those that fail as many, the way listed first."""
+
+    def order(plan: _Plan) -> tuple[int, int]:
+        ways = plan.from_run.calls[plan.at]._ways
+        return plan.at, ways.index(plan.failure)
+
+    most: dict[int, _Plan] = {}
+    for plan in sorted(plans, key=order):
+        most.setdefault(id(plan.failure), plan)
+    return list(most.values())
 
 
 def _next_plans(
@@ -761,13 +840,14 @@ def _next_plans(
             ]
             if new_path or _key(call) not in reached:
                 yield from ways
-            elif ways and len(plan.starts) == 1:
+            elif ways and len(plan.starts) == 1 and not plan.starts[0].every:
                 # What failing it leads to can depend on what the code holds by
                 # then, which no path has told yet.
                 yield replace(ways[0], probe=True, left=tuple(ways[1:]))
             continue
         start = plan.starts[nth]
-        if nth in tried or start.tries is not None or start.failure not in call._ways:
+        fails_again = start.tries is not None or start.every
+        if nth in tried or fails_again or start.failure not in call._ways:
             continue
         tried.add(nth)
         again = replace(start, tries=_tries(case.calls[start.at], call, at))
@@ -853,7 +933,7 @@ class _Tally:
         self.beyond: dict[str, None] = {}
         # Each promise `check` was given, with the runs it was checked on.
         self.promises: list[tuple[str, int]] = []
-        # The calls let through after so many tries, each once.
+        # The calls let through, with after how many tries, each once.
         self.let_through: dict[str, None] = {}
 
     def clear(self) -> None:
@@ -872,10 +952,14 @@ class _Tally:
         self.runs += 1
         for start in case._starts:
             self.failed[str(case.calls[start.at].boundary)] += 1
-        for at in case._let_through:
-            place = _place(case._led_to[at], _here())
+        for start in case._starts:
+            if start.at not in case._let_through:
+                continue
+            place = _place(case._led_to[start.at], _here())
             self.let_through[
-                f"{case.calls[at].boundary}" + ("" if place is None else f" at {place}")
+                f"{start.most} {'calls' if start.every else 'tries'}:"
+                f" {case.calls[start.at].boundary}"
+                f"{'' if place is None else f' at {place}'}"
             ] = None
 
 
@@ -1133,10 +1217,7 @@ def promises() -> list[str]:
 def let_through() -> list[str]:
     """Each call the runs since then stopped failing though the code went on
     trying it: what it does as it gives up, if it does, was not reached."""
-    return [
-        f"let through after failing {_MOST_TRIES} tries: {call}"
-        for call in _TALLY.let_through
-    ]
+    return [f"let through after failing {each}" for each in _TALLY.let_through]
 
 
 def _why_missed(
@@ -2415,11 +2496,16 @@ def _ways(
 
 
 def _is_try(case: Case[object], start: _Start, call: Call) -> bool:
-    """Whether `call` tries again the one `start` fails on every try."""
-    tries = start.tries
-    if tries is None or start.at >= len(case.calls):
+    """Whether `call` tries again the one `start` fails on every try, or is one
+    of the calls it fails all of."""
+    if start.at >= len(case.calls):
         return False
     first = case.calls[start.at]
+    if start.every:
+        return _key(call) == _key(first)
+    tries = start.tries
+    if tries is None:
+        return False
     # Whose a file is was found out before the run, for every file that led to
     # the tries: finding it out makes calls that the run may have replaced.
     files = {file for file, _, _ in tries.lines}
@@ -2447,7 +2533,7 @@ def _is_try(case: Case[object], start: _Start, call: Call) -> bool:
 
 def _meets(case: Case[object], call: Call, tries: Sequence[_Start]) -> Failure | None:
     """The failure `call`, the next of `case`, meets. It is one of the `tries` of
-    the calls that fail on every try."""
+    the calls that fail on every try, or that fail with every other."""
     at = len(case.calls)
     for start in case._starts:
         if start.failure not in call._ways:
@@ -2455,9 +2541,9 @@ def _meets(case: Case[object], call: Call, tries: Sequence[_Start]) -> Failure |
         if at in start.planned:
             if case._planned[at] != _key(call):
                 continue
-        elif start.tries is None or at < start.tries.at or start not in tries:
+        elif start not in tries or (start.tries and at < start.tries.at):
             continue
-        elif case._tried[start.at] >= _MOST_TRIES:
+        elif case._tried[start.at] >= start.most:
             if start.at not in case._let_through:
                 case._let_through.append(start.at)
             continue

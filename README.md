@@ -170,6 +170,8 @@ def test_publish_keeps_its_promises():
 
 **Retries, clean-ups, and error messages** are called only after a failure. They are failed too: a call the code tries again fails once, and in another run until the code gives up.
 
+**Several calls to one boundary**, such as a search of each store, fail one at a time, and then all in one run, as when the service is down.
+
 **To see what is tested**, print the first case: `print(next(cases(target, boundaries)).explain())` lists the calls that the other runs fail, and the files, programs, and connections the code used that you gave no boundary for. `pytest -v` ends with how many runs each test made, and what they failed.
 
 ## Going further
@@ -204,7 +206,7 @@ SQLite is tested this way: [its tests](https://sqlite.org/testing.html) make the
 
 ## What it does not do
 
-- It does not try every combination of failures. A run fails one call, and then what the code does about that. Two calls that have nothing to do with each other do not fail together.
+- It does not try every combination of failures. A run fails one call, and then what the code does about that. Calls that have nothing to do with each other fail together only when they are to one boundary, and then all of them do, from the first that the code can do without.
 - It does not vary the order in which concurrent tasks run.
 - It finds only what your promises say. [Break your code on purpose](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-that-the-test-can-fail) to see that they do.
 

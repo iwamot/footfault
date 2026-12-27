@@ -57,7 +57,7 @@ def module(**functions: object) -> ModuleType:
     return outside
 
 
-def test_each_call_fails_alone_in_every_way_after_a_run_with_none_failing():
+def test_each_call_fails_alone_in_every_way_and_then_with_those_like_it():
     outside = module(read=lambda key: "real", write=lambda key: None)
     read = Boundary(
         outside,
@@ -91,6 +91,13 @@ def test_each_call_fails_alone_in_every_way_after_a_run_with_none_failing():
         ("call #1 to outside.read('b') failing with Refused()", ["A", "refused", True]),
         ("call #1 to outside.read('b') failing with empty", ["A", "", True]),
         ("call #2 to outside.write('c') failing with not written", ["A", "B", False]),
+        (
+            (
+                "call #0 to outside.read('a') and every one after it failing with"
+                " Refused()"
+            ),
+            ["refused", "refused", True],
+        ),
     ]
     assert [(c.args, c.kwargs) for c in runs[0].calls] == [
         (("a",), {}),
@@ -105,6 +112,7 @@ def test_each_call_fails_alone_in_every_way_after_a_run_with_none_failing():
         [None, "Refused()", None],
         [None, "empty", None],
         [None, None, "not written"],
+        ["Refused()", "Refused()", None],
     ]
     # The call failed is the one the run with none failing made there.
     assert [
@@ -182,6 +190,7 @@ def test_async_boundaries_and_targets_run_on_an_event_loop():
         ["", "B"],
         ["A", "refused"],
         ["A", ""],
+        ["refused", "refused"],
     ]
     assert outside.read is real
 
@@ -363,6 +372,8 @@ def test_a_static_or_class_method_is_called_and_put_back_as_one():
         ["real", "real", "refused", "real", "Branch"],
         ["real", "real", "real", "refused", "Branch"],
         ["real", "real", "real", "real", "refused"],
+        ["refused", "refused", "real", "real", "Branch"],
+        ["real", "real", "refused", "refused", "Branch"],
     ]
     # A class method is given the class it is called on.
     assert [c.args for c in runs[0].calls] == [(), (), (Client,), (Client,), (Branch,)]
@@ -718,7 +729,7 @@ def test_a_failing_step_of_a_stream_takes_its_item_from_the_answer_first():
     ]
 
 
-def test_failures_that_have_nothing_to_do_with_each_other_are_not_put_together():
+def test_calls_that_have_nothing_to_do_with_each_other_fail_alone_and_then_all():
     # Two stores are searched one after the other; a failed one is skipped.
     outside = module(read=lambda store: store)
     failures = [raises(TimeoutError), raises(ConnectionError)]
@@ -736,14 +747,17 @@ def test_failures_that_have_nothing_to_do_with_each_other_are_not_put_together()
     runs = list(cases(search, [boundary]))
 
     # Searching "b" is not brought about by "a" failing: it is searched anyway.
+    # No two fail in ways of their own.
     assert [(r.failed_at, r.failure, r.result) for r in runs] == [
         (None, None, ["a", "b"]),
         (0, failures[0], ["b"]),
         (0, failures[1], ["b"]),
         (1, failures[0], ["a"]),
         (1, failures[1], ["a"]),
+        (0, failures[0], "all failed"),
+        (0, failures[1], "all failed"),
     ]
-    assert all(len(r.failed_calls) == 1 for r in runs[1:])
+    assert [len(r.failed_calls) for r in runs] == [0, 1, 1, 1, 1, 2, 2]
 
 
 def test_a_call_holds_the_arguments_themselves_as_the_code_leaves_them():
@@ -836,8 +850,8 @@ def test_a_failure_made_directly_fails_one_call_and_is_not_answered_first():
         answered_by_run.append(list(answered))
         results.append(case.result)
 
-    assert results == [[1, 2], ["refused", 2], [1, "refused"]]
-    assert answered_by_run == [[1, 2], [2], [1]]
+    assert results == [[1, 2], ["refused", 2], [1, "refused"], ["refused"] * 2]
+    assert answered_by_run == [[1, 2], [2], [1], []]
 
 
 def test_a_long_run_tells_the_note_a_failure_brought_about_from_its_other_calls():
@@ -861,11 +875,14 @@ def test_a_long_run_tells_the_note_a_failure_brought_about_from_its_other_calls(
 
     runs = cases(target, [read, note])
 
-    # The note is failed after each, as it can fail in one way.
+    # The note is failed after each, as it can fail in one way. The first led to
+    # it, which was new.
     assert [failed_at(r) for r in runs] == [
         [],
         *([at] for at in range(250)),
-        *([at, 250] for at in range(250)),
+        [0, 250],
+        list(range(250)),
+        *([at, 250] for at in range(1, 250)),
     ]
 
 
@@ -935,13 +952,18 @@ def test_every_short_row_of_calls_is_failed_one_at_a_time_in_every_way():
             ]
 
             # The row is the same whatever fails, so no failure brings about a
-            # call, and none is failed along with another.
+            # call, and one is failed along only with those to its boundary.
             alone = [
                 tuple(way if at == each else "ok" for each in range(length))
                 for at in range(length)
                 for way in ("bad", "worse")
             ]
-            assert runs == [("ok",) * length, *alone], row
+            together = [
+                tuple("bad" if name == each else "ok" for name in row)
+                for each in dict.fromkeys(row)
+                if row.count(each) > 1
+            ]
+            assert runs == [("ok",) * length, *alone, *together], row
 
 
 class Tools:
@@ -1444,6 +1466,7 @@ def test_work_handed_to_a_thread_runs_one_at_a_time_in_the_order_handed():
         ["refused", 2, 3],
         [1, "refused", 3],
         [1, 2, "refused"],
+        ["refused", "refused", "refused"],
     ]
     assert all([c.args for c in r.calls] == [(1,), (2,), (3,)] for r in runs)
     # Each piece of work ends before the next starts.
@@ -1642,6 +1665,7 @@ def test_each_of_some_things_is_given_up_on_while_the_others_get_through():
         ([1], ["a", "b"]),
         ([0, 1, 2], ["b"]),
         ([1, 2, 3], ["a"]),
+        ([0, 1, 2, 3, 4, 5], []),
     ]
 
 

@@ -13,7 +13,7 @@ Yields a [`Case`](#case) after each run of `target`.
 | `before` | A plain function called ahead of each run, to put back what the last one changed. [`restores`](#restoresthing-more) makes one for fakes. The boundaries are not replaced yet, so its calls are real, and are not counted. |
 | `real_threads` | Let work that async code hands to a thread run alongside the event loop. |
 
-**Order of the runs.** First the one with nothing failing. Then, for each call it made and each failure of that call's boundary, a run failing that one. After those come the runs that also fail what the code did about a failure. The runs and their order are the same every time.
+**Order of the runs.** First the one with nothing failing. Then, for each call it made and each failure of that call's boundary, a run failing that one. After those come the runs that fail several calls: what the code did about a failure, and every call to one boundary. The runs and their order are the same every time.
 
 **What the code does about a failure** is failed as well:
 
@@ -22,7 +22,13 @@ Yields a [`Case`](#case) after each run of `target`.
 
 What the code does about those failures is failed in turn, until no run takes a new path. A path is told by the lines, branches, and exceptions the run went through in the code under test and its tests. [Libraries](#what-is-a-library) are not followed: for code that is installed as one, the first run to call a boundary is what counts.
 
-**What can be missed.** Code can treat one kind of failure apart, and only in some state, such as closing a stream it has opened when the note fails with a timeout. If no path is new before that and the first of the `failures` does not open it either, no run gets there. So list the failure that matters most first.
+**Every call to one boundary** fails in one more run, from the first call after which the code goes on to others when it fails. This is a service that is down, such as when no search of several gives anything. A call before it, which the code cannot do without, succeeds, as nothing after it would be reached otherwise. They fail in the way that fails the most of them, the first listed of several, and in the others if that opens a new path. `str(case)` says `and every one after it`. Of code that never gives up, the call after 100 for each that the run with nothing failing made is let through.
+
+**What can be missed:**
+
+- **Several boundaries failing at once**, each on its own account, such as a store and a queue that are both down.
+- **Some calls to a boundary failing and others not**, when it takes more than one, such as two searches of three. So too where a call the code cannot do without comes between or after those it can: the run ends there.
+- **A path that takes one kind of failure and some state.** Code can treat one kind of failure apart, and only in some state, such as closing a stream it has opened when the note fails with a timeout. If no path is new before that and the first of the `failures` does not open it either, no run gets there. The same goes for every call failing at once. So list the failure that matters most first.
 
 **Which calls those are.** The calls made after the failure are matched with those that the run without it made after the same point. What is left over was brought about by the failure. Calls are alike when they are to the same boundary and made from the same lines of the code, whatever their arguments. The calls of the task that met the failure are matched in order, and those of other tasks by their number. Where more calls are alike than were expected, as with a retry in a loop, the earlier ones are the added ones. A call left over is another try when it is like the one that failed. From then on, the tries are the calls like it that also have the arguments the first two had in common. Where the first two had the same arguments throughout, any call to the boundary with those is a try, from whatever line, as the last one after a loop is. A call with no arguments is a try only from the same lines.
 

@@ -21,7 +21,14 @@ import itertools
 import os
 import sys
 import weakref
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Collection,
+    Mapping,
+    Sequence,
+)
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -29,7 +36,7 @@ from typing import Literal, ParamSpec, TypeVar
 
 import pytest
 
-from footfault import Boundary, Failure, NoBoundaryCalled, cases, raises, returns
+from footfault import Boundary, Case, Failure, NoBoundaryCalled, cases, raises, returns
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
@@ -111,7 +118,7 @@ class World:
     def __init__(self, kind: str, style: str) -> None:
         self.kind = kind
         self.made = 0
-        self.fails_at: int | None = None
+        self.fails_at: Collection[int] = ()
         self.real = self.body(style, "real", counts=True)
         # What an instance is given in its place is a call to the boundary of
         # its class only where the class decides what is kept.
@@ -123,7 +130,7 @@ class World:
         def said(args: tuple[object, ...]) -> object:
             if counts:
                 self.made += 1
-                if self.made - 1 == self.fails_at:
+                if self.made - 1 in self.fails_at:
                     raise Refused
             return (label, *map(self.named, args))
 
@@ -298,19 +305,19 @@ def test_code_sees_a_replaced_call_as_the_real_one_until_it_fails():
         shown = f"program {number}: {kind}, {style}, boundaries on {owners}, {program}"
 
         def by_hand(
-            fails_at: int | None,
+            *fails_at: int,
             world: World = world,
             program: Sequence[tuple[str, str]] = program,
         ) -> tuple[object, int, dict[str, list[object]]]:
             world.reset()
             world.fails_at = fails_at
             gave = world.target(program)()
-            world.fails_at = None
+            world.fails_at = ()
             return gave, world.made, world.state()
 
         at_first = world.state()
-        happy = by_hand(None)
-        expected = [happy, *map(by_hand, range(happy[1]))]
+        happy = by_hand()
+        alone = [happy, *map(by_hand, range(happy[1]))]
         world.reset()
         boundaries = [
             Boundary(world.owners[name], READ, failures=[raises(Refused)])
@@ -322,7 +329,16 @@ def test_code_sees_a_replaced_call_as_the_real_one_until_it_fails():
                 next(runs)
             continue
 
-        for case, (gave, made, state) in itertools.zip_longest(runs, expected):
+        def compare(
+            case: Case[object],
+            left: dict[str, list[object]],
+            expected: tuple[object, int, dict[str, list[object]]],
+            at_first: dict[str, list[object]] = at_first,
+            shown: str = shown,
+            program: Sequence[tuple[str, str]] = program,
+            owners: Sequence[str] = owners,
+        ) -> None:
+            gave, made, state = expected
             assert case.result == gave, (shown, case)
             assert len(case.calls) == made, (shown, case)
             # What code took from one and gave to another stays there.
@@ -331,7 +347,24 @@ def test_code_sees_a_replaced_call_as_the_real_one_until_it_fails():
                 changed = state | {
                     name: at_first[name] for name in owners if name in INSTANCES
                 }
-                assert world.state() == changed, (shown, case)
+                assert left == changed, (shown, case)
+
+        for expected in alone:
+            case = next(runs)
+            compare(case, world.state(), expected)
+        # What is left are the runs that fail every call to a boundary.
+        for case in runs:
+            of = case.failed_calls[0]
+            failed = [
+                at for at, call in enumerate(case.calls) if call.failure is not None
+            ]
+            assert failed == [
+                at
+                for at, call in enumerate(case.calls)
+                if (call.boundary, call.step) == (of.boundary, of.step)
+            ], (shown, case)
+            assert len(failed) > 1, (shown, case)
+            compare(case, world.state(), by_hand(*failed))
 
 
 # What code does with calls of every style, and the ways they fail: each case
@@ -780,6 +813,8 @@ def test_what_the_task_that_met_a_failure_does_about_it_is_failed_too(
         failed = [
             [call.args for call in case.failed_calls]
             for case in cases(target, [Boundary(service, "ask", failures=[fails])])
+            # One in which every call fails, whatever led to it.
+            if case.failed_at is None or len(case.failed_calls) < len(case.calls)
         ]
 
         # What another task does is never taken for what the failure led to.
@@ -828,7 +863,7 @@ def test_what_other_tasks_do_about_a_failure_is_failed_too(sent: int):
     met = [
         (case.failed_at, case.failed_calls[1].args)
         for case in cases(target, boundaries)
-        if len(case.failed_calls) > 1
+        if {call.boundary.name for call in case.failed_calls} == {"fetch", "report"}
     ]
 
     assert [args for _, args in met] == [("failed",), ("retrying",)] * 2
