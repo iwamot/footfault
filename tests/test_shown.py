@@ -41,7 +41,7 @@ def publish():
 
 def runs():
     failures = [raises(OSError), raises(TimeoutError)]
-    return cases(publish, [Boundary(store, "put", failures=failures)], before=done.clear)
+    return cases(publish, [Boundary(store.put, failures=failures)], before=done.clear)
 
 
 def whole(result):
@@ -164,7 +164,7 @@ def test_it():
         """
 def test_it():
     failures = [raises(KeyError)]
-    for case in cases(publish, [Boundary(store, "put", failures=failures)]):
+    for case in cases(publish, [Boundary(store.put, failures=failures)]):
         pass
 """,
         [
@@ -182,7 +182,7 @@ def test_it():
         except OSError:
             pytest.fail("refused")
 
-    for case in cases(refusing, [Boundary(store, "put", failures=[raises(OSError)])]):
+    for case in cases(refusing, [Boundary(store.put, failures=[raises(OSError)])]):
         pass
 """,
         [
@@ -197,7 +197,7 @@ def test_it(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     tmp_path.rmdir()
     failures = [raises(KeyError)]
-    for case in cases(publish, [Boundary(store, "put", failures=failures)]):
+    for case in cases(publish, [Boundary(store.put, failures=failures)]):
         pass
 """,
         [
@@ -252,13 +252,13 @@ def test_what_passing_tests_tried_is_listed_when_pytest_is_verbose(
 
 def undone(*names):
     return [
-        Boundary(store, "put", failures=[raises(OSError), raises(TimeoutError)]),
-        Boundary(store, "undo", failures=[raises(OSError)]),
-        Boundary(store, "log"),
+        Boundary(store.put, failures=[raises(OSError), raises(TimeoutError)]),
+        Boundary(store.undo, failures=[raises(OSError)]),
+        Boundary(store.log),
     ]
 
 
-store.undo = store.log = lambda: None
+store.undo, store.log = lambda: None, lambda: None
 
 
 def target():
@@ -287,7 +287,7 @@ def test_twice():
 
 
 def test_only_answered():
-    list(cases(target, [Boundary(store, "put")]))
+    list(cases(target, [Boundary(store.put)]))
 
 
 def test_failing():
@@ -326,7 +326,7 @@ def test_tried(tries):
             except OSError:
                 pass
 
-    list(cases(target, [Boundary(store, "put", failures=[raises(OSError)])]))
+    list(cases(target, [Boundary(store.put, failures=[raises(OSError)])]))
 """
     )
 
@@ -427,7 +427,7 @@ def hanging():
 def test_it():
     # A shell that runs the tests in the background has Ctrl-C ignored.
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    for case in cases(hanging, [Boundary(store, "put", failures=[raises(OSError)])]):
+    for case in cases(hanging, [Boundary(store.put, failures=[raises(OSError)])]):
         pass
 """
     )
@@ -464,7 +464,8 @@ def test_it():
 def failing(target: Callable[[SimpleNamespace], object]) -> Case[object]:
     api = SimpleNamespace(get=lambda: "real", get_async=got)
     boundaries = [
-        Boundary(api, name, failures=[raises(OSError)]) for name in ("get", "get_async")
+        Boundary(getattr(api, name), failures=[raises(OSError)])
+        for name in ("get", "get_async")
     ]
     _, run = cases(lambda: target(api), boundaries)
     return run
@@ -519,7 +520,9 @@ def test_what_finding_a_place_takes_can_itself_be_failed(owner: object, name: st
             return "failed"
         return "whole"
 
-    _, *failed = cases(target, [Boundary(owner, name, failures=[raises(OSError)])])
+    _, *failed = cases(
+        target, [Boundary(getattr(owner, name), failures=[raises(OSError)])]
+    )
 
     assert failed
     (lines,) = failed[0]._led_to.values()

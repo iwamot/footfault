@@ -73,18 +73,20 @@ def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
 
     names = ("git", "rsync")
     one = SimpleNamespace(run=nothing)
-    each = SimpleNamespace(git=nothing, rsync=nothing)
+    each = SimpleNamespace(
+        git=lambda name: f"did {name}", rsync=lambda name: f"did {name}"
+    )
     of_one = [
         Boundary(
-            one,
-            "run",
+            one.run,
             failures=[
                 failure for name in names for failure in failures(name, told=True)
             ],
         )
     ]
     of_each = [
-        Boundary(each, name, failures=failures(name, told=False)) for name in names
+        Boundary(getattr(each, name), failures=failures(name, told=False))
+        for name in names
     ]
 
     def runs(
@@ -125,7 +127,7 @@ def test_when_is_asked_as_the_call_is_made():
         batch.clear()
         return 1
 
-    runs = cases(target, [Boundary(api, "send", failures=[raises(Refused, when=bool)])])
+    runs = cases(target, [Boundary(api.send, failures=[raises(Refused, when=bool)])])
 
     assert [case.result for case in runs] == [1, 0]
 
@@ -138,7 +140,7 @@ def test_a_when_that_holds_for_no_call_is_told():
         list(
             cases(
                 lambda: once(lambda name: api.run(name)),
-                [Boundary(api, "run", failures=[never])],
+                [Boundary(api.run, failures=[never])],
             )
         )
 
@@ -155,10 +157,10 @@ def test_a_when_that_raises_ends_the_runs_even_if_the_code_catches_it():
     wrong = raises(Refused, when=lambda: True)
 
     with pytest.raises(TypeError, match="takes 0 positional arguments") as caught:
-        list(cases(target, [Boundary(api, "run", failures=[wrong])]))
+        list(cases(target, [Boundary(api.run, failures=[wrong])]))
 
     assert (
-        "raised by the `when` of a failure of SimpleNamespace.run"
+        "raised by the `when` of a failure of test_when.nothing"
         in (caught.value.__notes__[0])
     )
 
@@ -169,8 +171,4 @@ def test_a_call_whose_arguments_no_longer_fit_the_when_makes_the_runs_differ():
     fails = raises(Refused, when=lambda name: name == "rsync")
 
     with pytest.raises(RunsDiffer, match="its arguments were others"):
-        list(
-            cases(
-                lambda: api.run(next(names)), [Boundary(api, "run", failures=[fails])]
-            )
-        )
+        list(cases(lambda: api.run(next(names)), [Boundary(api.run, failures=[fails])]))

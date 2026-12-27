@@ -145,7 +145,7 @@ def test_a_generator_gets_what_it_would_without_a_stand_in(
         log: Log = []
         (run,) = cases(
             lambda log=log, steps=steps, api=api: used(api.read(log), steps),
-            [Boundary(api, "read")],
+            [Boundary(api.read)],
         )
 
         assert (run.result, log) == (expected, alone), steps
@@ -165,7 +165,7 @@ def test_an_async_generator_gets_what_it_would_without_a_stand_in(
         log: Log = []
         (run,) = cases(
             lambda log=log, steps=steps, api=api: used_async(api.read(log), steps),
-            [Boundary(api, "read")],
+            [Boundary(api.read)],
         )
 
         assert (run.result, log) == (expected, alone), steps
@@ -188,7 +188,7 @@ TAKEN = ("next", "throw handled", "next")
 def test_a_step_taken_by_a_throw_can_fail():
     api = SimpleNamespace(read=lambda: goes_on([]))
     runs = cases(
-        lambda: used(api.read(), TAKEN), [Boundary(api, "read", failures=FAILING)]
+        lambda: used(api.read(), TAKEN), [Boundary(api.read, failures=FAILING)]
     )
 
     ended = ("ended", None)
@@ -203,7 +203,7 @@ def test_an_async_step_taken_by_a_throw_can_fail():
     async def target() -> Log:
         return await used_async(api.read(), TAKEN)
 
-    runs = cases(target, [Boundary(api, "read", failures=FAILING)])
+    runs = cases(target, [Boundary(api.read, failures=FAILING)])
 
     # One that has ended gives nothing for what is thrown into it.
     assert [case.result for case in runs] == [
@@ -223,7 +223,7 @@ def test_leaving_an_async_generator_open_takes_no_step():
         # Dropped here, it is closed by a task that ends with the loop.
         return await anext(api.read(log))
 
-    (run,) = cases(target, [Boundary(api, "read")])
+    (run,) = cases(target, [Boundary(api.read)])
 
     assert (run.result, len(run.calls), log) == ("a", 1, ["closed"])
 
@@ -248,11 +248,11 @@ def test_what_is_thrown_past_an_answer_that_takes_nothing_comes_back():
     steps = ("next", "throw handled")
 
     (run,) = cases(
-        lambda: used(api.read(), steps), [Boundary(api, "read", answer=lambda: "ab")]
+        lambda: used(api.read(), steps), [Boundary(api.read, answer=lambda: "ab")]
     )
     (later,) = cases(
         lambda: used_async(api.read_async(), steps),
-        [Boundary(api, "read_async", answer=Plain)],
+        [Boundary(api.read_async, answer=Plain)],
     )
 
     assert run.result == later.result == ["a", Handled]
@@ -270,11 +270,11 @@ def test_what_is_thrown_at_the_end_a_failure_hides_comes_back():
     lost = returns("lost", lambda: "lost")
 
     *_, run = cases(
-        lambda: used(api.read(), steps), [Boundary(api, "read", failures=[lost])]
+        lambda: used(api.read(), steps), [Boundary(api.read, failures=[lost])]
     )
     *_, later = cases(
         lambda: used_async(api.read_async(), steps),
-        [Boundary(api, "read_async", failures=[lost])],
+        [Boundary(api.read_async, failures=[lost])],
     )
 
     assert run.result == later.result == ["a", "lost", Handled]

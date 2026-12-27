@@ -13,12 +13,14 @@ import dataclasses
 import functools
 import inspect
 import sqlite3
-from collections.abc import Callable, Coroutine, Mapping
-from types import FunctionType, MethodType, ModuleType, SimpleNamespace
+from collections.abc import Callable, Coroutine, Iterable, Mapping
+from types import FunctionType, MethodType, SimpleNamespace
 
 import pytest
 
-from footfault import Boundary, cases, raises, returns
+from footfault import Boundary, NoBoundaryCalled, cases, raises, returns
+
+READ = "read"
 
 
 class Refused(Exception):
@@ -242,18 +244,18 @@ owner("a class with its own", lambda: type("Holder", (), {"read": staticmethod(r
 @pytest.mark.parametrize("name", OWNERS)
 def test_an_owner_is_left_as_it_was_however_the_runs_end(name: str, missing: str):
     held, state = OWNERS[name]()
+    boundary = Boundary(getattr(held, READ), failures=[raises(Refused)])
     before = state()
-    boundary = Boundary(held, "read", failures=[raises(Refused)])
-    absent = Boundary(ModuleType("outside"), "absent")
+    refusing = Boundary(Frozen().read)
     boundaries = {
         "": [boundary],
-        "before": [absent, boundary],
-        "after": [boundary, absent],
+        "before": [refusing, boundary],
+        "after": [boundary, refusing],
     }[missing]
     given: list[object] = []
 
     def target() -> None:
-        read: Callable[[], object] = getattr(held, boundary.name)
+        read: Callable[[], object] = getattr(held, READ)
         try:
             given.append(read())
         except Refused:
@@ -266,9 +268,9 @@ def test_an_owner_is_left_as_it_was_however_the_runs_end(name: str, missing: str
         assert missing or "then raises" in name
         # It did take the stand-in, so naming the class would change nothing.
         notes = getattr(error, "__notes__", [])
-        assert not any("Name the class" in note for note in notes)
+        assert missing or not any("instead" in note for note in notes)
     else:
-        fresh: Callable[[], object] = getattr(OWNERS[name]()[0], boundary.name)
+        fresh: Callable[[], object] = getattr(OWNERS[name]()[0], READ)
         assert given == [fresh(), "refused"]
 
     assert state() == before
@@ -369,10 +371,12 @@ PRICKLY: dict[str, Callable[[], tuple[object, object]]] = {
 @pytest.mark.parametrize("name", PRICKLY)
 def test_code_that_calling_does_not_run_does_not_get_in_the_way(name: str):
     held, reached = PRICKLY[name]()
-    boundary = Boundary(held, "read", failures=[raises(Refused), returns("odd", real)])
+    boundary = Boundary(
+        getattr(held, READ), failures=[raises(Refused), returns("odd", real)]
+    )
 
     async def target() -> object:
-        read: Callable[[], object] = getattr(reached, boundary.name)
+        read: Callable[[], object] = getattr(reached, READ)
         try:
             given = read()
             return await given if inspect.isawaitable(given) else given
@@ -410,7 +414,7 @@ def test_a_call_is_made_when_the_code_reads_it_where_the_class_is_the_owner():
             notes.append("refused")
         return list(notes)
 
-    boundary = Boundary(Made, "read", failures=[raises(Refused)])
+    boundary = Boundary(Made.read, failures=[raises(Refused)])
 
     assert [case.result for case in cases(target, [boundary])] == [
         ["started", "made"],
@@ -432,7 +436,7 @@ def test_a_method_written_in_c_that_an_instance_holds_is_still_bound_to_it():
             table.get == get,
         )
 
-    (run,) = cases(target, [Boundary(table, "get")])
+    (run,) = cases(target, [Boundary(table.get)])
 
     assert run.result == target()
     assert run.calls[0].args == ("a",)
@@ -445,7 +449,7 @@ def test_a_call_with_no_annotations_does_not_show_those_of_its_stand_in():
         outside.read()
         return inspect.get_annotations(outside.read)
 
-    assert [case.result for case in cases(target, [Boundary(outside, "read")])] == [{}]
+    assert [case.result for case in cases(target, [Boundary(outside.read)])] == [{}]
 
 
 class Documented:
@@ -462,24 +466,24 @@ def test_a_call_that_is_an_object_shows_its_documentation():
         outside.read()
         return inspect.getdoc(outside.read)
 
-    (run,) = cases(target, [Boundary(outside, "read")])
+    (run,) = cases(target, [Boundary(outside.read)])
 
     assert run.result == "Reads it."
 
 
 def test_a_class_whose_stand_in_the_code_deleted_is_left_without_it():
-    holder = type("Holder", (Static,), {})
-    name = "read"
+    holder = type("Holder", (dict,), {"get_all": dict.items})
+    name = "items"
 
     def target() -> object:
-        read: Callable[[], object] = getattr(holder, name)
-        given = read()
+        items: Callable[[object], Iterable[object]] = getattr(holder, name)
+        given = items(holder(a=1))
         delattr(holder, name)
-        return given
+        return list(given)
 
-    (run,) = cases(target, [Boundary(holder, name)])
+    (run,) = cases(target, [Boundary(getattr(holder, name))])
 
-    assert run.result == "real"
+    assert run.result == [("a", 1)]
     assert name not in vars(holder)
 
 
@@ -506,7 +510,7 @@ def test_a_property_of_an_instance_is_read_once_before_the_code_runs():
         counted.read()
         return reads
 
-    (run,) = cases(target, [Boundary(counted, "read")])
+    (run,) = cases(target, [Boundary(counted.read)])
 
     assert run.result == 1
 
@@ -521,15 +525,15 @@ def test_an_instance_that_refuses_the_stand_in_says_to_name_its_class():
     frozen = Frozen()
 
     with pytest.raises(dataclasses.FrozenInstanceError) as refused:
-        next(cases(frozen.read, [Boundary(frozen, "read")]))
+        next(cases(frozen.read, [Boundary(frozen.read)]))
 
     assert refused.value.__notes__ == [
         (
-            "footfault: Frozen instances do not take a stand-in for read. Name"
-            " the class as the owner instead."
+            "footfault: Frozen instances do not take a stand-in for read. Give"
+            " `Frozen.read` instead."
         )
     ]
-    by_class = cases(lambda: frozen.read(), [Boundary(Frozen, "read")])
+    by_class = cases(lambda: frozen.read(), [Boundary(Frozen.read)])
     assert [case.result for case in by_class] == ["real"]
 
 
@@ -537,25 +541,31 @@ class Connection(sqlite3.Connection):
     """A subclass made for the test, which Python lets the test change."""
 
 
-@pytest.mark.parametrize("by_class", [False, True])
-def test_a_type_no_one_can_change_says_to_use_a_subclass(by_class: bool):
+def test_a_type_no_one_can_change_says_to_use_a_subclass():
     connection = sqlite3.connect(":memory:")
-    owner = type(connection) if by_class else connection
+    boundary = Boundary(connection.execute)
 
     with pytest.raises((AttributeError, TypeError)) as refused:
-        next(
-            cases(lambda: connection.execute("select 1"), [Boundary(owner, "execute")])
-        )
+        next(cases(lambda: connection.execute("select 1"), [boundary]))
     connection.close()
 
     assert refused.value.__notes__ == [
         (
             "footfault: Python lets no one change Connection, so execute cannot"
             " be replaced on it or its instances. Have the code under test use a"
-            " subclass made for the test and name that as the owner, or replace"
-            " a call the code reaches it through, such as what makes it."
+            " subclass made for the test and give the method of that, or replace a"
+            " call the code reaches it through, such as what makes it."
         )
     ]
+
+
+def test_a_method_of_a_type_no_one_can_change_says_that_its_subclasses_have_it():
+    connection = sqlite3.connect(":memory:")
+    boundary = Boundary(sqlite3.Connection.execute)
+
+    with pytest.raises(NoBoundaryCalled, match="is replaced on its subclasses alone"):
+        next(cases(lambda: connection.execute("select 1"), [boundary]))
+    connection.close()
 
 
 def test_a_subclass_of_a_type_no_one_can_change_can_be_the_owner():
@@ -568,7 +578,7 @@ def test_a_subclass_of_a_type_no_one_can_change_can_be_the_owner():
         except sqlite3.OperationalError:
             return "failed"
 
-    runs = cases(target, [Boundary(Connection, "execute", failures=[failure])])
+    runs = cases(target, [Boundary(Connection.execute, failures=[failure])])
 
     assert [case.result for case in runs] == [(1,), "failed"]
     assert "execute" not in vars(Connection)
@@ -588,7 +598,7 @@ def test_a_coroutine_from_a_target_run_in_an_event_loop_is_refused():
 
     async def test() -> None:
         with pytest.raises(RuntimeError, match="test that is not async"):
-            next(cases(target, [Boundary(outside, "read")]))
+            next(cases(target, [Boundary(outside.read)]))
 
     asyncio.run(test())
 
@@ -608,6 +618,6 @@ class Fixed(metaclass=RefusesAll):
 
 def test_a_class_that_refuses_the_stand_in_is_not_told_to_name_itself():
     with pytest.raises(AttributeError, match="read is fixed") as refused:
-        next(cases(lambda: Fixed().read(), [Boundary(Fixed, "read")]))
+        next(cases(lambda: Fixed().read(), [Boundary(Fixed.read)]))
 
     assert not hasattr(refused.value, "__notes__")

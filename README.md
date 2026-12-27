@@ -49,7 +49,7 @@ def test_publish_leaves_all_or_nothing():
     bucket = Bucket()
     for case in cases(
         lambda: publish(bucket),
-        [Boundary(bucket, "put", failures=[raises(OSError)])],
+        [Boundary(bucket.put, failures=[raises(OSError)])],
         before=restores(bucket),
     ):
         assert bucket.objects == ({"a", "b"} if case.result else set())
@@ -95,8 +95,7 @@ from footfault import Boundary, cases, raises, returns
 import mytool
 
 RUN = Boundary(
-    subprocess,
-    "run",
+    subprocess.run,
     answer=lambda args, **_: subprocess.CompletedProcess(args, 0, "", ""),
     failures=[
         returns("exit 1", lambda: subprocess.CompletedProcess([], 1, "", "boom")),
@@ -111,7 +110,7 @@ def test_every_failing_call_is_reported_not_raised():
         assert case.result.exit_code in (0, 2)
 ```
 
-**`Boundary(owner, name, answer=, failures=)`** is an outside call: `owner.name` is replaced while the code runs. `answer` is called with the call's arguments, and returns what the call returns when it does not fail. Without it, the real `owner.name` is called: leave it out for a method of a fake you wrote, or for a file in a temporary directory. Async functions, generators, and context managers work too.
+**`Boundary(call, answer=, failures=)`** is an outside call: the function or the method itself, which is replaced while the code runs, however the code imports it. `answer` is called with the call's arguments, and returns what the call returns when it does not fail. Without it, the real one is called: leave it out for a method of a fake you wrote, or for a file in a temporary directory. Async functions, generators, and context managers work too.
 
 **A failure** is one way the call fails:
 
@@ -157,7 +156,7 @@ def test_publish_keeps_its_promises():
     check(
         cases(
             lambda: publish(bucket),
-            [Boundary(bucket, "put", failures=[raises(OSError)])],
+            [Boundary(bucket.put, failures=[raises(OSError)])],
             before=restores(bucket),
         ),
         true_means_both_are_there,

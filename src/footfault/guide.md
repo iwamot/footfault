@@ -21,7 +21,7 @@ Some questions the code cannot answer, such as whether a message may arrive twic
 
 ## 2. Name the outside calls
 
-`Boundary(owner, name)` replaces `owner.name` during each run. The owner is where the code looks the call up: `Boundary(subprocess, "run")` for `subprocess.run(...)`, `Boundary(app, "run")` for `from subprocess import run` in `app.py`, `Boundary(client, "send")` for a client the test passes in.
+`Boundary(call)` replaces a function or a method during each run, however the code imports it: `Boundary(subprocess.run)`, `Boundary(client.send)` for a client the test passes in, `Boundary(Client.send)` for the clients the code makes.
 
 - A call that only returns something gets `answer=`, a function that takes the call's arguments.
 - A service that remembers things gets a fake that remembers them too. Its methods are the boundaries, with no `answer`, and `before=restores(fake)` puts it back ahead of each run.
@@ -67,7 +67,7 @@ def save_report(store):
 
 def test_a_report_is_stored_whole_or_not_at_all():
     store = Store()
-    boundaries = [Boundary(store, "put", failures=[raises(TimeoutError)])]
+    boundaries = [Boundary(store.put, failures=[raises(TimeoutError)])]
 
     def true_means_both_are_stored(case):
         if case.result:
@@ -106,5 +106,5 @@ A test that passes may have reached nothing. Do all three:
 
 - Whole tests to start from: https://github.com/iwamot/footfault/blob/main/docs/examples.md
 - Choosing failures and promises, async code, reading a failing test: https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md
-- Owners, streams, threads, `NoBoundaryCalled`, `RunsDiffer`: https://github.com/iwamot/footfault/blob/main/docs/boundaries.md
+- Streams, threads, `NoBoundaryCalled`, `RunsDiffer`: https://github.com/iwamot/footfault/blob/main/docs/boundaries.md
 - Every argument and attribute: https://github.com/iwamot/footfault/blob/main/docs/reference.md

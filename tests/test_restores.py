@@ -310,7 +310,7 @@ def test_each_run_starts_from_the_same_state():
         copy.copy(shop.held)
         for _ in cases(
             order,
-            [Boundary(shop, "create", failures=[raises(OSError)])],
+            [Boundary(shop.create, failures=[raises(OSError)])],
             before=restores(shop),
         )
     ]

@@ -7,6 +7,8 @@ import sys
 from dataclasses import dataclass, field
 from types import CodeType, FrameType
 
+from footfault._ours import OURS
+
 # The events told of, and which of their arguments says what was called for.
 _EVENTS = {
     "open": 0,
@@ -94,9 +96,10 @@ def _keep(event: str, args: tuple[object, ...]) -> None:
     # What this calls may be what the run has replaced, so it only notes what
     # there is; sense is made of it after the run. A copy, as a thread can go on
     # past the run.
-    if event in _EVENTS:
-        for outside in _WATCHED[:]:
-            _add(outside, made(event, args), sys._getframe(1))
+    if event in _EVENTS and _WATCHED:
+        with OURS:
+            for outside in _WATCHED[:]:
+                _add(outside, made(event, args), sys._getframe(1))
 
 
 def made(event: str, args: tuple[object, ...]) -> Made:

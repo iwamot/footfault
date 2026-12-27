@@ -49,7 +49,7 @@ def given_a_result(case: Case[str]) -> None:
 def runs_of(store: Store) -> Iterator[Case[str]]:
     return cases(
         lambda: save(store),
-        [Boundary(store, "put", failures=[raises(OSError)])],
+        [Boundary(store.put, failures=[raises(OSError)])],
         before=restores(store),
     )
 
@@ -157,7 +157,7 @@ def test_a_run_too_long_for_pytest_to_show_whole_is_not_told_again_either():
 
     with pytest.raises(AssertionError) as told:
         check(
-            cases(lambda: save(store), [Boundary(store, "put", failures=[long])]),
+            cases(lambda: save(store), [Boundary(store.put, failures=[long])]),
             every_save_is_whole,
         )
 
@@ -181,7 +181,7 @@ def logging_save(store: Store, lines: int = 1) -> str:
 def logging_runs_of(store: Store, lines: int = 1) -> Iterator[Case[str]]:
     return cases(
         lambda: logging_save(store, lines),
-        [Boundary(store, "put", failures=[raises(lambda: OSError("disk full"))])],
+        [Boundary(store.put, failures=[raises(lambda: OSError("disk full"))])],
         before=restores(store),
     )
 
@@ -451,7 +451,7 @@ def never_kept(case):
     assert False, "never"
 
 try:
-    check(cases(save, [Boundary(store, "put", failures=[raises(OSError)])]), never_kept)
+    check(cases(save, [Boundary(store.put, failures=[raises(OSError)])]), never_kept)
 except AssertionError as error:
     print(str(error).splitlines()[0])
 print("pytest" in sys.modules)
@@ -828,7 +828,7 @@ def test_publish():
     check(
         cases(
             lambda: publish(bucket),
-            [Boundary(bucket, "put", failures=[raises(OSError)])],
+            [Boundary(bucket.put, failures=[raises(OSError)])],
             before=restores(bucket),
         ),
         all_is_there_once_published,

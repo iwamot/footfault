@@ -15,7 +15,7 @@ import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from types import ModuleType
+from types import MethodType, ModuleType
 from typing import assert_type, cast
 
 import pytest
@@ -60,14 +60,12 @@ def module(**functions: object) -> ModuleType:
 def test_each_call_fails_alone_in_every_way_and_then_with_those_like_it():
     outside = module(read=lambda key: "real", write=lambda key: None)
     read = Boundary(
-        outside,
-        "read",
+        outside.read,
         answer=lambda key: key.upper(),
         failures=[raises(Refused), returns("empty", lambda: "")],
     )
     write = Boundary(
-        outside,
-        "write",
+        outside.write,
         answer=lambda key: True,
         failures=[returns("not written", lambda: False)],
     )
@@ -126,7 +124,7 @@ def test_each_call_fails_alone_in_every_way_and_then_with_those_like_it():
 def test_before_runs_ahead_of_every_run():
     outside = module(read=lambda: "real")
     seen: list[str] = []
-    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+    read = Boundary(outside.read, answer=lambda: "ok", failures=[raises(Refused)])
 
     def target() -> None:
         seen.append("target")
@@ -143,7 +141,7 @@ def test_before_runs_ahead_of_every_run():
 def test_before_calls_the_real_boundaries():
     outside = module(read=lambda: "real")
     seen: list[object] = []
-    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+    read = Boundary(outside.read, answer=lambda: "ok", failures=[raises(Refused)])
 
     def target() -> None:
         try:
@@ -167,8 +165,7 @@ def test_async_boundaries_and_targets_run_on_an_event_loop():
 
     outside = module(read=real)
     read = Boundary(
-        outside,
-        "read",
+        outside.read,
         answer=answer,
         failures=[raises(Refused), returns("empty", lambda: "")],
     )
@@ -215,8 +212,8 @@ class Client:
 
 def test_a_method_on_an_instance_is_put_back_by_removing_the_stand_in():
     client = Client()
-    read = Boundary(client, "read", answer=lambda: "ok", failures=[raises(Refused)])
-    fetch = Boundary(client, "fetch", answer=lambda: "ok", failures=[])
+    read = Boundary(client.read, answer=lambda: "ok", failures=[raises(Refused)])
+    fetch = Boundary(client.fetch, answer=lambda: "ok", failures=[])
 
     async def target() -> str:
         try:
@@ -231,7 +228,7 @@ def test_a_method_on_an_instance_is_put_back_by_removing_the_stand_in():
 
 def test_a_method_on_a_class_is_put_back_as_it_was():
     original = Client.read
-    read = Boundary(Client, "read", answer=lambda self: "ok", failures=[])
+    read = Boundary(Client.read, answer=lambda self: "ok", failures=[])
 
     assert [r.result for r in cases(lambda: Client().read(), [read])] == ["ok"]
     assert Client.read is original
@@ -248,8 +245,7 @@ def test_each_step_of_a_stream_is_a_call_and_fails_on_its_own():
 
     outside = module(events=real)
     events = Boundary(
-        outside,
-        "events",
+        outside.events,
         answer=answer,
         failures=[raises(Refused), returns("garbled", lambda: "?")],
     )
@@ -286,7 +282,7 @@ def test_a_stream_answered_with_something_not_async_iterable_says_so():
         yield "real"
 
     outside = module(events=real)
-    events = Boundary(outside, "events", answer=lambda: ["a"], failures=[])
+    events = Boundary(outside.events, answer=lambda: ["a"], failures=[])
 
     async def target() -> list[str]:
         return [item async for item in outside.events()]
@@ -297,7 +293,7 @@ def test_a_stream_answered_with_something_not_async_iterable_says_so():
 
 def test_an_escaping_exception_names_the_failing_call():
     outside = module(read=lambda: "real")
-    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+    read = Boundary(outside.read, answer=lambda: "ok", failures=[raises(Refused)])
 
     with pytest.raises(Refused) as caught:
         list(cases(lambda: outside.read(), [read]))
@@ -323,7 +319,7 @@ class Slotted:
 def test_a_call_an_instance_holds_in_a_slot_is_put_back():
     client = Slotted()
     held = client.read
-    boundary = Boundary(client, "read", failures=[raises(Refused)])
+    boundary = Boundary(client.read, failures=[raises(Refused)])
 
     def target() -> str:
         try:
@@ -341,10 +337,10 @@ class Branch(Client):
 
 def test_a_static_or_class_method_is_called_and_put_back_as_one():
     held = (vars(Client)["connect"], vars(Client)["default"])
-    connect = Boundary(Client, "connect", failures=[raises(Refused)])
-    default = Boundary(Client, "default", failures=[raises(Refused)])
+    connect = Boundary(Client.connect, failures=[raises(Refused)])
+    default = Boundary(Client.default, failures=[raises(Refused)])
     named = Boundary(
-        Branch, "default", answer=lambda cls: cls.__name__, failures=[raises(Refused)]
+        Branch.default, answer=lambda cls: cls.__name__, failures=[raises(Refused)]
     )
 
     def target() -> list[str]:
@@ -395,9 +391,9 @@ def test_a_run_that_makes_another_call_where_it_was_to_fail_one_stops_the_runs()
     names: dict[str, str] = {}
     outside = module(look_up=lambda: "real", read=lambda: "real")
     look_up = Boundary(
-        outside, "look_up", answer=lambda: "Ann", failures=[raises(Refused)]
+        outside.look_up, answer=lambda: "Ann", failures=[raises(Refused)]
     )
-    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+    read = Boundary(outside.read, answer=lambda: "ok", failures=[raises(Refused)])
 
     def target() -> str:
         if "me" not in names:
@@ -418,9 +414,9 @@ def test_a_run_that_makes_another_call_where_it_was_to_fail_one_stops_the_runs()
 
 
 LOOK_UP = (
-    "Name each boundary's owner as the code under test looks the call up: a"
-    " function imported with `from module import name` is looked up on the"
-    " importing module."
+    "The code under test may reach another function, or keep this one where it is"
+    " not replaced: in a variable, a container, a default argument, or a `partial`"
+    " made before the run."
 )
 
 
@@ -429,8 +425,8 @@ def test_a_run_that_calls_another_boundary_of_the_same_name_says_it_is_another()
     # one by how many runs have gone.
     first, second = module(read=lambda: "real"), module(read=lambda: "real")
     boundaries = [
-        Boundary(first, "read", failures=[raises(Refused)]),
-        Boundary(second, "read"),
+        Boundary(first.read, failures=[raises(Refused)]),
+        Boundary(second.read),
     ]
     picked = itertools.cycle([first, second])
 
@@ -455,29 +451,13 @@ class Answering:
         return "real"
 
 
-@pytest.mark.parametrize(
-    ("of_class", "name", "advice"),
-    [
-        (
-            False,
-            "__call__",
-            (
-                "Python looks `__call__` up on the class of an object it calls"
-                " it for, so name `Answering` as the owner."
-            ),
-        ),
-        (True, "__call__", LOOK_UP),
-        (False, "__hidden", LOOK_UP),
-        (False, "unused", LOOK_UP),
-    ],
-)
-def test_only_a_special_method_named_on_an_instance_is_told_to_name_its_class(
-    of_class: bool, name: str, advice: str
+@pytest.mark.parametrize("of_class", [False, True])
+def test_only_a_special_method_of_an_instance_is_told_to_be_given_from_its_class(
+    of_class: bool,
 ):
     called = Answering()
-    owner = Answering if of_class else called
-    boundary = Boundary(owner, name, failures=[raises(Refused)])
-    vars(called).update({"__hidden": called, "unused": called})
+    call = Answering.__call__ if of_class else called.__call__
+    boundary = Boundary(call, failures=[raises(Refused)])
 
     # Got before the runs, so none of them reaches a stand-in.
     taken = Answering.__call__
@@ -485,8 +465,14 @@ def test_only_a_special_method_named_on_an_instance_is_told_to_name_its_class(
     with pytest.raises(NoBoundaryCalled) as caught:
         next(cases(lambda: taken(called), [boundary]))
 
+    advice = (
+        LOOK_UP
+        if of_class
+        else "Python looks `__call__` up on the class of an object it calls it for,"
+        " so give `Answering.__call__`."
+    )
     assert str(caught.value) == (
-        f"The run with no call failing called none of Answering.{name}. {advice}"
+        f"The run with no call failing called none of Answering.__call__. {advice}"
     )
 
 
@@ -497,31 +483,29 @@ class Hiding:
     def read(self) -> str:
         return self.__read()
 
+    def itself(self) -> MethodType:
+        return cast("MethodType", self.__read)
 
-@pytest.mark.parametrize(
-    ("name", "note"),
-    [
-        ("absent", "footfault: looking up Hiding.absent"),
-        ("__absent__", "footfault: looking up Hiding.__absent__"),
-        (
-            "__read",
-            (
-                "footfault: looking up Hiding.__read. A name that starts with"
-                " two underscores is kept as `_Hiding__read`, so name that."
-            ),
-        ),
-    ],
-)
-def test_a_name_the_owner_lacks_names_the_boundary(name: str, note: str):
-    with pytest.raises(AttributeError) as caught:
-        next(cases(lambda: Hiding().read(), [Boundary(Hiding, name)]))
 
-    assert caught.value.__notes__ == [note]
+def test_a_call_named_with_two_underscores_is_replaced_where_python_keeps_it():
+    hiding = Hiding()
+    given = [hiding.itself(), Hiding.itself(hiding).__func__]
+
+    def target() -> str:
+        try:
+            return hiding.read()
+        except Refused:
+            return "refused"
+
+    for call in given:
+        runs = list(cases(target, [Boundary(call, failures=[raises(Refused)])]))
+        assert [case.result for case in runs] == ["real", "refused"]
+        assert str(runs[0].calls[0].boundary) == "Hiding._Hiding__read"
 
 
 def test_cases_that_are_never_taken_warn_where_they_were_made():
     outside = module(read=lambda: "real")
-    boundaries = [Boundary(outside, "read", failures=[raises(OSError)])]
+    boundaries = [Boundary(outside.read, failures=[raises(OSError)])]
 
     with pytest.warns(RuntimeWarning, match="never taken, so nothing ran") as caught:
         cases(outside.read, boundaries)
@@ -536,7 +520,7 @@ def test_cases_that_are_never_taken_warn_where_they_were_made():
 @pytest.mark.filterwarnings("error")
 def test_cases_that_are_left_after_the_first_do_not_warn():
     outside = module(read=lambda: "real")
-    runs = cases(lambda: outside.read(), [Boundary(outside, "read")])
+    runs = cases(lambda: outside.read(), [Boundary(outside.read)])
 
     with warnings.catch_warnings(record=True) as caught:
         assert next(runs).result == "real"
@@ -547,7 +531,7 @@ def test_cases_that_are_left_after_the_first_do_not_warn():
 
 def test_a_target_that_gives_a_generator_is_told_to_take_its_items():
     outside = module(read=lambda: "real")
-    boundary = Boundary(outside, "read", failures=[raises(OSError)])
+    boundary = Boundary(outside.read, failures=[raises(OSError)])
 
     def lines() -> Iterator[str]:
         yield outside.read()
@@ -567,18 +551,6 @@ def test_a_target_that_gives_a_generator_is_told_to_take_its_items():
         assert str(caught.value) == expected
 
 
-def test_an_owner_given_as_text_is_told_to_be_the_object():
-    with pytest.raises(AttributeError) as caught:
-        next(cases(lambda: None, [Boundary("subprocess", "run")]))
-
-    assert caught.value.__notes__ == [
-        (
-            "footfault: looking up str.run. Its owner is given as text: give the"
-            " object itself, such as the module `subprocess`."
-        )
-    ]
-
-
 def test_no_boundary_at_all_leaves_nothing_to_fail():
     with pytest.raises(NoBoundaryCalled, match=r"^No boundary is given, so there is"):
         next(cases(lambda: None, []))
@@ -586,7 +558,7 @@ def test_no_boundary_at_all_leaves_nothing_to_fail():
 
 def test_what_before_raises_names_the_run_it_was_to_start():
     outside = module(read=lambda: "real")
-    boundary = Boundary(outside, "read", failures=[raises(Refused)])
+    boundary = Boundary(outside.read, failures=[raises(Refused)])
 
     def target() -> str:
         try:
@@ -622,8 +594,8 @@ def test_boundaries_the_code_goes_past_stop_the_runs():
     # The code took `read` from the module before the runs, as
     # `from outside import read` does, so replacing it there misses it.
     outside = module(read=lambda: "real", write=lambda: None)
-    write = Boundary(outside, "write")
-    read = Boundary(outside, "read", failures=[raises(OSError)])
+    write = Boundary(outside.write)
+    read = Boundary(outside.read, failures=[raises(OSError)])
     taken = outside.read
 
     with pytest.raises(NoBoundaryCalled) as caught:
@@ -638,7 +610,7 @@ def test_boundaries_the_code_goes_past_stop_the_runs():
 
 def test_a_target_that_is_the_call_itself_is_told_to_look_it_up_as_it_runs():
     outside = module(read=lambda: "real")
-    read = Boundary(outside, "read", failures=[raises(OSError)])
+    read = Boundary(outside.read, failures=[raises(OSError)])
 
     with pytest.raises(NoBoundaryCalled) as caught:
         next(cases(outside.read, [read]))
@@ -661,8 +633,8 @@ def test_a_run_that_makes_another_call_where_it_was_to_fail_one_fails_neither():
         raise Refused
 
     gone = Failure("gone", refuse)
-    read = Boundary(outside, "read", failures=[gone])
-    write = Boundary(outside, "write", failures=[])
+    read = Boundary(outside.read, failures=[gone])
+    write = Boundary(outside.write, failures=[])
 
     def target() -> str:
         try:
@@ -689,7 +661,7 @@ def test_a_failing_step_of_a_stream_takes_its_item_from_the_answer_first():
             yield line
 
     outside = module(lines=lines)
-    boundary = Boundary(outside, "lines", failures=[raises(Refused)])
+    boundary = Boundary(outside.lines, failures=[raises(Refused)])
 
     async def target() -> list[str] | str:
         try:
@@ -713,7 +685,7 @@ def test_calls_that_have_nothing_to_do_with_each_other_fail_alone_and_then_all()
     # Two stores are searched one after the other; a failed one is skipped.
     outside = module(read=lambda store: store)
     failures = [raises(TimeoutError), raises(ConnectionError)]
-    boundary = Boundary(outside, "read", failures=failures)
+    boundary = Boundary(outside.read, failures=failures)
 
     def search() -> list[str] | str:
         found = []
@@ -742,7 +714,7 @@ def test_calls_that_have_nothing_to_do_with_each_other_fail_alone_and_then_all()
 
 def test_a_call_holds_the_arguments_themselves_as_the_code_leaves_them():
     outside = module(write=lambda data: None)
-    boundary = Boundary(outside, "write", failures=[])
+    boundary = Boundary(outside.write, failures=[])
 
     def target() -> None:
         data = {"status": "pending"}
@@ -756,8 +728,8 @@ def test_a_call_holds_the_arguments_themselves_as_the_code_leaves_them():
 
 def test_changing_a_case_leaves_the_runs_still_to_come_as_planned():
     outside = module(read=lambda: "real", note=lambda: "noted")
-    read = Boundary(outside, "read", failures=[raises(Refused)])
-    note = Boundary(outside, "note", failures=[raises(Refused)])
+    read = Boundary(outside.read, failures=[raises(Refused)])
+    note = Boundary(outside.note, failures=[raises(Refused)])
 
     def target() -> str:
         try:
@@ -779,8 +751,8 @@ def test_changing_a_case_leaves_the_runs_still_to_come_as_planned():
 
 def test_a_run_started_while_another_is_going_on_is_refused():
     outside = module(read=lambda: "real")
-    inner = Boundary(outside, "read", answer=lambda: "inner", failures=[])
-    outer = Boundary(outside, "read", answer=lambda: "outer", failures=[])
+    inner = Boundary(outside.read, answer=lambda: "inner", failures=[])
+    outer = Boundary(outside.read, answer=lambda: "outer", failures=[])
     started: list[str] = []
 
     def nested() -> str:
@@ -813,7 +785,7 @@ def test_a_failure_made_directly_fails_one_call_and_is_not_answered_first():
 
     outside = module(read=read)
     refused = Failure("refused", refuse)
-    boundary = Boundary(outside, "read", failures=[refused])
+    boundary = Boundary(outside.read, failures=[refused])
 
     def target() -> list[int | str]:
         given: list[int | str] = []
@@ -837,8 +809,8 @@ def test_a_failure_made_directly_fails_one_call_and_is_not_answered_first():
 def test_a_long_run_tells_the_note_a_failure_brought_about_from_its_other_calls():
     # Hundreds of like calls are still matched with those the run makes anyway.
     outside = module(read=lambda: "real", note=lambda: "noted")
-    read = Boundary(outside, "read", failures=[raises(Refused)])
-    note = Boundary(outside, "note", failures=[raises(Refused)])
+    read = Boundary(outside.read, failures=[raises(Refused)])
+    note = Boundary(outside.note, failures=[raises(Refused)])
 
     def target() -> None:
         failed = False
@@ -871,8 +843,8 @@ def test_a_case_gives_every_call_that_met_a_failure():
     outside = module(read=lambda n: n, note=lambda: "noted")
     gone = raises(Refused)
     lost = raises(TimeoutError)
-    read = Boundary(outside, "read", failures=[gone])
-    note = Boundary(outside, "note", failures=[lost])
+    read = Boundary(outside.read, failures=[gone])
+    note = Boundary(outside.note, failures=[lost])
 
     def target() -> None:
         try:
@@ -901,7 +873,7 @@ def test_a_case_gives_every_call_that_met_a_failure():
 
 def test_a_result_has_the_type_the_target_returns():
     outside = module(read=lambda: 1)
-    read = Boundary(outside, "read", failures=[])
+    read = Boundary(outside.read, failures=[])
 
     def target() -> int:
         return outside.read()
@@ -919,7 +891,7 @@ def test_a_result_has_the_type_the_target_returns():
 def test_every_short_row_of_calls_is_failed_one_at_a_time_in_every_way():
     outside = module(a=lambda: "ok", b=lambda: "ok")
     failures = [returns("bad", lambda: "bad"), returns("worse", lambda: "worse")]
-    boundaries = [Boundary(outside, name, failures=failures) for name in "ab"]
+    boundaries = [Boundary(getattr(outside, name), failures=failures) for name in "ab"]
 
     for length in range(1, 6):
         for row in itertools.product("ab", repeat=length):
@@ -984,7 +956,7 @@ def test_a_replaced_call_reads_as_the_call_it_replaces(held_by: str):
         return [(c.__name__, c.__doc__, str(inspect.signature(c))) for c in calls]
 
     unreplaced = described()
-    boundaries = [Boundary(owner, name, failures=[]) for name in names]
+    boundaries = [Boundary(getattr(owner, name), failures=[]) for name in names]
 
     (run,) = cases(described, boundaries)
 
@@ -1009,7 +981,7 @@ class Settable:
 def test_a_call_an_instance_gives_by_a_property_is_put_back():
     client = Settable()
     held = client.read
-    boundary = Boundary(client, "read", failures=[raises(Refused)])
+    boundary = Boundary(client.read, failures=[raises(Refused)])
 
     def target() -> str:
         try:
@@ -1034,7 +1006,7 @@ def test_an_awaited_object_fails_where_it_is_awaited(wrapped: int):
     for _ in range(wrapped):
         read = functools.partial(read)
     outside = module(read=read)
-    boundary = Boundary(outside, "read", failures=[raises(Refused)])
+    boundary = Boundary(outside.read, failures=[raises(Refused)])
 
     async def target() -> str:
         reading = outside.read()
@@ -1055,16 +1027,28 @@ class Child(Parent):
     pass
 
 
-@pytest.mark.parametrize("nearer", ["instance", "subclass"])
+def test_a_method_is_replaced_where_it_is_defined_also_if_given_by_a_subclass():
+    boundary = Boundary(Child.read, failures=[raises(Refused)])
+
+    def target() -> str:
+        try:
+            return Parent().read()
+        except Refused:
+            return "refused"
+
+    runs = list(cases(target, [boundary]))
+
+    assert [case.result for case in runs] == ["real", "refused"]
+    assert str(boundary) == "Parent.read"
+
+
 @pytest.mark.parametrize("nearer_first", [True, False])
 def test_a_call_two_boundaries_can_reach_is_made_once_to_the_nearer(
-    nearer: str, nearer_first: bool
+    nearer_first: bool,
 ):
     child, parent = Child(), Parent()
-    wide = Boundary(Parent, "read", failures=[raises(Refused)])
-    near = Boundary(
-        child if nearer == "instance" else Child, "read", failures=[raises(Refused)]
-    )
+    wide = Boundary(Parent.read, failures=[raises(Refused)])
+    near = Boundary(child.read, failures=[raises(Refused)])
 
     def read(owner: Parent) -> str:
         try:
@@ -1089,6 +1073,18 @@ def test_a_call_two_boundaries_can_reach_is_made_once_to_the_nearer(
     assert "read" not in vars(Child)
 
 
+class Loud:
+    """A call that is a class."""
+
+    def __init__(self, said: str) -> None:
+        self.said = said.upper()
+
+    def __eq__(self, other: object) -> bool:
+        return self.said == other
+
+    __hash__ = None
+
+
 class Shout:
     """A call that is an object."""
 
@@ -1100,18 +1096,18 @@ class Holder:
     """Holds calls that do not take the instance they are called on."""
 
     builtin = len
-    kind = str
+    kind = Loud
     held = Shout()
 
 
 @pytest.mark.parametrize(
-    ("name", "result"), [("builtin", 2), ("kind", "hi"), ("held", "hi!")]
+    ("name", "result"), [("builtin", 2), ("kind", "HI"), ("held", "hi!")]
 )
 def test_a_call_a_class_holds_without_binding_it_gets_no_instance(
     name: str, result: object
 ):
     before = vars(Holder)[name]
-    boundary = Boundary(Holder, name, failures=[raises(Refused)])
+    boundary = Boundary(getattr(Holder, name), failures=[raises(Refused)])
 
     def target() -> object:
         try:
@@ -1140,7 +1136,7 @@ def test_an_async_before_stops_the_runs_before_the_target_runs():
         return outside.read()
 
     with pytest.raises(TypeError, match="`before` gave a coroutine"):
-        next(cases(target, [Boundary(outside, "read")], before=lambda: preparing))
+        next(cases(target, [Boundary(outside.read)], before=lambda: preparing))
 
     assert ran == []
     assert inspect.getcoroutinestate(preparing) == inspect.CORO_CLOSED
@@ -1148,8 +1144,8 @@ def test_an_async_before_stops_the_runs_before_the_target_runs():
 
 def test_two_boundaries_for_one_call_stop_the_runs_before_they_start():
     outside = module(read=lambda: "real")
-    first = Boundary(outside, "read", failures=[raises(TimeoutError)])
-    second = Boundary(outside, "read", failures=[raises(Refused)])
+    first = Boundary(outside.read, failures=[raises(TimeoutError)])
+    second = Boundary(outside.read, failures=[raises(Refused)])
     started: list[str] = []
 
     with pytest.raises(ValueError, match="outside.read is given"):
@@ -1169,8 +1165,8 @@ def test_calling_only_boundaries_that_answer_stops_the_runs():
     # `read` only answers; `write`, the boundary that can fail, is never
     # called.
     outside = module(read=lambda: "real", write=lambda: None)
-    read = Boundary(outside, "read")
-    write = Boundary(outside, "write", failures=[raises(OSError)])
+    read = Boundary(outside.read)
+    write = Boundary(outside.write, failures=[raises(OSError)])
 
     with pytest.raises(NoBoundaryCalled) as caught:
         next(cases(lambda: outside.read(), [read, write]))
@@ -1185,7 +1181,7 @@ def test_a_run_that_ends_before_its_failing_call_stops_the_runs():
     reads = iter([2, 1, 1])
     outside = module(read=lambda: "real")
     read = Boundary(
-        outside, "read", answer=lambda: "ok", failures=[returns("empty", lambda: "")]
+        outside.read, answer=lambda: "ok", failures=[returns("empty", lambda: "")]
     )
 
     def target() -> int:
@@ -1211,7 +1207,7 @@ def test_a_run_that_ends_before_its_failing_call_stops_the_runs():
 def test_an_exception_from_a_run_that_strayed_is_the_cause_of_the_stop():
     runs = 0
     outside = module(read=lambda: "real")
-    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+    read = Boundary(outside.read, answer=lambda: "ok", failures=[raises(Refused)])
 
     def target() -> None:
         nonlocal runs
@@ -1230,17 +1226,6 @@ def test_an_exception_from_a_run_that_strayed_is_the_cause_of_the_stop():
     assert isinstance(caught.value.__cause__, RuntimeError)
 
 
-def test_a_boundary_that_cannot_be_replaced_leaves_the_others_as_they_were():
-    outside = module(read=lambda: "real")
-    read = Boundary(outside, "read", answer=lambda: "ok", failures=[])
-    misspelt = Boundary(outside, "raed", answer=lambda: "ok", failures=[])
-
-    with pytest.raises(AttributeError):
-        list(cases(lambda: outside.read(), [read, misspelt]))
-
-    assert outside.read() == "real"
-
-
 class Fixed:
     """A client that takes no attribute of its own."""
 
@@ -1253,7 +1238,7 @@ class Fixed:
 def test_a_boundary_whose_owner_refuses_it_leaves_the_others_as_they_were():
     outside = module(read=lambda: "real")
     held = outside.read
-    boundaries = [Boundary(outside, "read"), Boundary(Fixed(), "read")]
+    boundaries = [Boundary(outside.read), Boundary(Fixed().read)]
 
     with pytest.raises(AttributeError):
         next(cases(lambda: outside.read(), boundaries))
@@ -1277,7 +1262,7 @@ def test_a_stream_closes_its_answer_when_it_is_closed_or_fails():
             open_answers -= 1
 
     outside = module(events=real)
-    events = Boundary(outside, "events", answer=answer, failures=[raises(Refused)])
+    events = Boundary(outside.events, answer=answer, failures=[raises(Refused)])
 
     async def target() -> int:
         # Takes the first item only, then closes the stream; the answer is
@@ -1299,10 +1284,9 @@ def test_a_stream_closes_its_answer_when_it_is_closed_or_fails():
 
 def test_the_calls_a_failure_brought_about_are_failed_as_well():
     outside = module(read=lambda: "real", log=lambda text: None)
-    read = Boundary(outside, "read", answer=lambda: "data", failures=[raises(Refused)])
+    read = Boundary(outside.read, answer=lambda: "data", failures=[raises(Refused)])
     log = Boundary(
-        outside,
-        "log",
+        outside.log,
         answer=lambda text: None,
         failures=[returns("lost", lambda: None)],
     )
@@ -1341,9 +1325,11 @@ def test_the_calls_a_failure_brought_about_are_failed_as_well():
 
 
 def test_what_is_done_about_a_failure_of_what_was_done_about_one_is_failed_too():
-    outside = module(**dict.fromkeys(("save", "undo", "tell", "log"), lambda: None))
+    outside = module(
+        save=lambda: None, undo=lambda: None, tell=lambda: None, log=lambda: None
+    )
     boundaries = [
-        Boundary(outside, name, failures=[raises(Refused)])
+        Boundary(getattr(outside, name), failures=[raises(Refused)])
         for name in ("save", "undo", "tell", "log")
     ]
 
@@ -1390,7 +1376,7 @@ def test_a_run_that_strays_before_its_second_failure_stops_the_runs():
     # does not make it.
     retries = iter([True, True, False])
     outside = module(read=lambda: "real")
-    read = Boundary(outside, "read", answer=lambda: "ok", failures=[raises(Refused)])
+    read = Boundary(outside.read, answer=lambda: "ok", failures=[raises(Refused)])
 
     def target() -> None:
         retry = next(retries)
@@ -1424,7 +1410,7 @@ def test_work_handed_to_a_thread_runs_one_at_a_time_in_the_order_handed():
         return n
 
     outside = module(read=lambda n: n)
-    boundary = Boundary(outside, "read", answer=read, failures=[raises(Refused)])
+    boundary = Boundary(outside.read, answer=read, failures=[raises(Refused)])
 
     async def target() -> list[int | str]:
         loop = asyncio.get_running_loop()
@@ -1466,8 +1452,8 @@ def test_work_handed_to_a_thread_ends_before_the_loop_goes_on():
 
     outside = module(read=lambda n: n, note=lambda: None)
     boundaries = [
-        Boundary(outside, "read", answer=read, failures=[raises(Refused)]),
-        Boundary(outside, "note", answer=lambda: steps.append("loop")),
+        Boundary(outside.read, answer=read, failures=[raises(Refused)]),
+        Boundary(outside.note, answer=lambda: steps.append("loop")),
     ]
 
     async def target() -> int | str:
@@ -1487,7 +1473,7 @@ def test_work_handed_to_a_thread_ends_before_the_loop_goes_on():
 
 def test_what_work_handed_to_a_thread_raises_comes_out_where_it_is_awaited():
     outside = module(read=lambda: "real")
-    boundary = Boundary(outside, "read", failures=[raises(Refused)])
+    boundary = Boundary(outside.read, failures=[raises(Refused)])
 
     async def target() -> str:
         handed = asyncio.get_running_loop().run_in_executor(None, outside.read)
@@ -1507,7 +1493,7 @@ def test_real_threads_run_handed_work_on_threads_of_their_own():
         return "ok"
 
     outside = module(read=lambda: "real")
-    boundary = Boundary(outside, "read", answer=read, failures=[])
+    boundary = Boundary(outside.read, answer=read, failures=[])
 
     async def target() -> str:
         return await asyncio.to_thread(outside.read)
@@ -1526,7 +1512,7 @@ def test_work_handed_by_a_loop_method_held_on_to_runs_one_at_a_time():
         hand = asyncio.get_running_loop().run_in_executor
         await asyncio.gather(*(hand(None, outside.read) for _ in range(3)))
 
-    list(cases(target, [Boundary(outside, "read")]))
+    list(cases(target, [Boundary(outside.read)]))
 
     assert len(threads) == 1
 
@@ -1543,7 +1529,7 @@ def test_code_that_chooses_an_executor_for_its_loop_gets_that_one(handed_first: 
         await asyncio.to_thread(outside.read)
         return await asyncio.to_thread(outside.read)
 
-    (case,) = cases(target, [Boundary(outside, "read")])
+    (case,) = cases(target, [Boundary(outside.read)])
 
     assert case.result.startswith("chosen")
 
@@ -1555,9 +1541,9 @@ def test_a_boundary_with_no_answer_is_answered_by_what_it_replaced():
 
     client = Client()
     outside = module(lines=real_lines)
-    on_instance = Boundary(client, "read", failures=[raises(Refused)])
-    on_class = Boundary(Client, "fetch")
-    stream = Boundary(outside, "lines")
+    on_instance = Boundary(client.read, failures=[raises(Refused)])
+    on_class = Boundary(Client.fetch)
+    stream = Boundary(outside.lines)
 
     async def target() -> str:
         try:
@@ -1579,8 +1565,8 @@ def test_a_boundary_with_no_answer_is_answered_by_what_it_replaced():
 def test_a_call_tried_again_is_failed_once_and_then_until_the_code_gives_up(times: int):
     outside = module(read=lambda: "real", log=lambda text: None)
     logged: list[str] = []
-    read = Boundary(outside, "read", answer=lambda: "data", failures=[raises(Refused)])
-    log = Boundary(outside, "log", answer=logged.append)
+    read = Boundary(outside.read, answer=lambda: "data", failures=[raises(Refused)])
+    log = Boundary(outside.log, answer=logged.append)
 
     def target() -> str:
         for _ in range(times):
@@ -1604,7 +1590,7 @@ def test_a_call_tried_again_is_failed_once_and_then_until_the_code_gives_up(time
 
 def test_code_that_never_gives_up_gets_through_after_a_hundred_tries():
     outside = module(read=lambda: "data")
-    read = Boundary(outside, "read", failures=[raises(Refused)])
+    read = Boundary(outside.read, failures=[raises(Refused)])
 
     def target() -> str:
         while True:
@@ -1627,7 +1613,7 @@ def test_each_of_some_things_is_given_up_on_while_the_others_get_through():
     def save(name: str, *, into: str) -> None: ...
 
     outside = module(save=save)
-    boundary = Boundary(outside, "save", failures=[raises(Refused)])
+    boundary = Boundary(outside.save, failures=[raises(Refused)])
 
     def target() -> list[str]:
         saved = []
@@ -1664,7 +1650,7 @@ def test_tries_are_told_by_what_stays_the_same_in_their_arguments():
 
     sent: list[int] = []
     outside = module(send=lambda session, attempt, odd: sent.append(attempt))
-    boundary = Boundary(outside, "send", failures=[raises(Refused)])
+    boundary = Boundary(outside.send, failures=[raises(Refused)])
 
     def target() -> str:
         session = Session()
@@ -1680,7 +1666,7 @@ def test_tries_are_told_by_what_stays_the_same_in_their_arguments():
 def test_a_last_try_made_from_another_line_fails_with_those_before_it():
     """The arguments tell it. Another call to the boundary gets through."""
     outside = module(get=lambda url, *, timeout: url)
-    boundary = Boundary(outside, "get", failures=[raises(Refused)])
+    boundary = Boundary(outside.get, failures=[raises(Refused)])
 
     def fetched(url: str) -> str:
         for _ in range(2):
@@ -1707,7 +1693,7 @@ def test_a_last_try_made_from_another_line_fails_with_those_before_it():
 def test_a_call_with_no_arguments_from_another_line_is_not_another_try():
     """Nothing tells it from a call that has nothing to do with the failure."""
     outside = module(commit=lambda: None)
-    boundary = Boundary(outside, "commit", failures=[raises(Refused)])
+    boundary = Boundary(outside.commit, failures=[raises(Refused)])
 
     def target() -> str:
         for _ in range(2):
@@ -1727,7 +1713,7 @@ def test_a_call_with_no_arguments_from_another_line_is_not_another_try():
 def test_a_call_a_library_tries_again_is_failed_until_it_gives_up():
     """The lines of a library, here one of Python's, are no path of the code."""
     outside = module(read=lambda nth: "data")
-    boundary = Boundary(outside, "read", failures=[returns("503", lambda: None)])
+    boundary = Boundary(outside.read, failures=[returns("503", lambda: None)])
 
     def target() -> object:
         return next(filter(None, map(outside.read, range(3))), "gave up")
@@ -1740,7 +1726,8 @@ def test_a_call_a_library_tries_again_is_failed_until_it_gives_up():
 def test_a_clean_up_that_is_tried_again_is_failed_until_the_code_gives_up():
     outside = module(save=lambda: None, undo=lambda: None)
     boundaries = [
-        Boundary(outside, name, failures=[raises(Refused)]) for name in ("save", "undo")
+        Boundary(getattr(outside, name), failures=[raises(Refused)])
+        for name in ("save", "undo")
     ]
 
     def tried(call: Callable[[], object]) -> bool:
@@ -1770,7 +1757,7 @@ def test_a_stream_opened_again_fails_at_the_same_step_until_the_code_gives_up():
         yield "two"
 
     outside = module(lines=lines)
-    boundary = Boundary(outside, "lines", failures=[raises(Refused)])
+    boundary = Boundary(outside.lines, failures=[raises(Refused)])
 
     async def target() -> object:
         for _ in range(3):
@@ -1790,7 +1777,7 @@ def test_a_stream_opened_again_fails_at_the_same_step_until_the_code_gives_up():
 def test_a_case_given_as_an_assertion_message_names_its_run():
     outside = module(read=lambda: "real")
     read = Boundary(
-        outside, "read", answer=lambda: "ok", failures=[returns("empty", lambda: "")]
+        outside.read, answer=lambda: "ok", failures=[returns("empty", lambda: "")]
     )
     failing = list(cases(lambda: outside.read(), [read]))[1]
 

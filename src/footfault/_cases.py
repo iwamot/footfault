@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import inspect
 import itertools
 import os
 import re
 import reprlib
+import sys
 import sysconfig
 import threading
 import warnings
@@ -41,9 +43,11 @@ from functools import WRAPPER_ASSIGNMENTS, cache, cached_property, partial
 from pathlib import Path
 from sys import _getframe
 from types import (
+    AsyncGeneratorType,
     BuiltinFunctionType,
     BuiltinMethodType,
     ClassMethodDescriptorType,
+    CodeType,
     FrameType,
     FunctionType,
     GetSetDescriptorType,
@@ -57,6 +61,16 @@ from types import (
 from typing import Literal, ParamSpec, Protocol, TypeVar, cast, overload
 from weakref import ref
 
+from footfault._held import (
+    WRITTEN_IN_C,
+    Holder,
+    bound_to,
+    holders,
+    is_fixed,
+    is_same_call,
+)
+from footfault._held import own as _own
+from footfault._ours import OURS, THEIRS, WORKING, ours
 from footfault._outside import Made, Outside, called, unwatch, watch
 from footfault._paths import Path as _Path
 from footfault._paths import Paths, in_library
@@ -64,8 +78,6 @@ from footfault._paths import Paths, in_library
 _Wait = Literal["await", "enter", "enter async", "either"]
 # A file, a line of it, and the function the line is in.
 _Line = tuple[str, int, str]
-# Py_TPFLAGS_IMMUTABLETYPE: a type whose attributes cannot be set.
-_IMMUTABLE_TYPE = 1 << 8
 # How many tries of one call a run fails before it lets the next through. Code
 # gives up long before, or never does, as when it polls until it is stopped.
 _MOST_TRIES = 100
@@ -107,10 +119,6 @@ def raises(
         Failure: The failure, labelled with the exception's repr.
     """
 
-    def act(*_: object, **__: object) -> object:
-        __tracebackhide__ = True
-        raise make()
-
     if isinstance(make, BaseException):
         raise TypeError(
             f"`raises` takes what builds the exception, as each run needs a new one:"
@@ -126,7 +134,7 @@ def raises(
                 f" {make.__name__}(...))`."
             )
         raise
-    return Failure(label, act, when)
+    return Failure(label, _Raises(make), when)
 
 
 def returns(
@@ -155,6 +163,17 @@ def returns(
 
 
 @dataclass(frozen=True, eq=False)
+class _Raises:
+    """Raises what `make` builds, whatever the arguments of the call."""
+
+    make: Callable[[], BaseException]
+
+    def __call__(self, *_: object, **__: object) -> object:
+        __tracebackhide__ = True
+        raise self.make()
+
+
+@dataclass(frozen=True, eq=False)
 class _Builds:
     """Gives what `make` builds, whatever the arguments of the call."""
 
@@ -165,18 +184,25 @@ class _Builds:
         return self.make()
 
 
-# Compared by identity: two boundaries alike are still two places.
+# Compared by identity: two boundaries of one call are still two.
 @dataclass(frozen=True, eq=False)
 class Boundary:
     """
-    Where code reaches the outside world, and how that call is answered.
+    A call that reaches the outside world, and how it is answered.
 
-    While a run goes, `owner.name` is replaced by a stand-in that records
-    each call and answers it with `answer`, unless it is the call that run
-    fails, which `failures` answers instead. Without `answer`, the call is
-    answered by what the stand-in replaced, such as a fake's own method or
-    a real part that runs in the test. The owner can be a module, a class,
-    or an instance.
+    `call` is the function or the method itself, such as `subprocess.run` or
+    `client.send`. While a run goes, it is replaced wherever a module, a class
+    or an instance holds it by a stand-in that records each call and answers it
+    with `answer`, unless it is the call that run fails, which `failures` answers
+    instead. Without `answer`, the call itself answers, such as a fake's own
+    method or a real part that runs in the test.
+
+    A method of an instance, as `client.send`, is that of this instance alone. A
+    method of a class, as `Client.send`, is that of every instance, which
+    `answer` and the failures get as the first argument.
+
+    What a call does itself to answer or to fail, such as calling another
+    boundary, is neither recorded nor failed. Code that it calls back is.
 
     A boundary that is an `async def` gets a stand-in that is one too, and
     `answer` or a failure may give a plain value or an awaitable. A boundary
@@ -186,8 +212,7 @@ class Boundary:
     stream closes the answer, as does a failure that raises.
     """
 
-    owner: object
-    name: str
+    call: Callable[..., object] | property | cached_property[Callable[..., object]]
     answer: Callable[..., object] | None = None
     failures: Sequence[Failure] = ()
 
@@ -207,9 +232,20 @@ class Boundary:
                 f" give, as `failures=[raises(OSError)]` does, and not {given!r}."
             )
 
+    @cached_property
+    def _home(self) -> Holder:
+        """The place it is named by, where code reaches it."""
+        _find([self])
+        return self._home
+
+    @property
+    def name(self) -> str:
+        """The name of the call, as `put` for `Bucket.put`."""
+        return self._home[1]
+
     def __str__(self) -> str:
-        named = _own_text(self.owner, "__name__")
-        return f"{named or type(self.owner).__name__}.{self.name}"
+        owner, name = self._home
+        return f"{_own_text(owner, '__name__') or type(owner).__name__}.{name}"
 
 
 @dataclass(frozen=True, repr=False)
@@ -319,6 +355,10 @@ class Case[R]:
     )
     _boundaries: Sequence[Boundary] = field(
         default=(), init=False, repr=False, compare=False
+    )
+    # The code that a call to a boundary runs, which is not under test.
+    _outsiders: set[CodeType] = field(
+        default_factory=set, init=False, repr=False, compare=False
     )
     # What mistakes in the test raised from a call, which the code under test may
     # have caught: an answer that could not take the arguments, or a `make` of
@@ -487,7 +527,7 @@ class NoBoundaryCalled(Exception):
     The run with no call failing made no call that can fail.
 
     It leaves no call to fail, so the runs would test nothing. A boundary
-    replaces the call on the owner it names, and code that looks the call
+    replaces the call where it is held, and code that looks the call
     up somewhere else, such as on the module it imported the call into,
     goes past it.
     """
@@ -641,23 +681,23 @@ def _cases(
 ) -> Generator[Case[object]]:
     __tracebackhide__ = True
     started.append(True)
-    seen: set[tuple[int, str]] = set()
     for boundary in boundaries:
-        # The later of two would replace the earlier, which no run would
-        # call or fail.
-        where = (id(boundary.owner), boundary.name)
-        if where in seen:
-            raise ValueError(f"{boundary} is given as a boundary more than once.")
-        seen.add(where)
-        if (
-            boundary.name == "__new__"
-            and getattr(boundary.owner, "__new__", None) is object.__new__
-        ):
+        if boundary.call is object.__new__:
             # Python does not let a class go back to it once it is replaced.
             raise ValueError(
-                f"{boundary} is `object.__new__`, which cannot be put back."
-                " Name `__init__` instead."
+                "A boundary is `object.__new__`, which cannot be put back. Give"
+                " the `__init__` of the class instead."
             )
+    for one, other in itertools.combinations(boundaries, 2):
+        # The later of two would replace the earlier, which no run would
+        # call or fail.
+        if is_same_call(one.call, other.call):
+            raise ValueError(
+                f"{other} is given as a boundary more than once. One function that"
+                " is held under two names is one call: give each name a function of"
+                " its own."
+            )
+    places: list[_Known] = []
 
     def run(case: Case[object], plan: _Plan | None = None) -> Case[object]:
         __tracebackhide__ = True
@@ -670,7 +710,7 @@ def _cases(
                 " one at a time."
             )
         try:
-            return _run(target, boundaries, before, real_threads, case, plan)
+            return _run(target, boundaries, before, real_threads, case, plan, places)
         finally:
             _RUNNING.release()
 
@@ -685,7 +725,7 @@ def _cases(
         raise NoBoundaryCalled(
             "In the run with no call failing, the `when` of no failure held for any"
             " call. It is called with the arguments of the call, which start with"
-            " the instance where the owner is a class."
+            " the instance for a method of a class."
         )
     if not called & set(looked_for):
         beyond = [f"\n  {each}" for each in _beyond(happy)]
@@ -1049,9 +1089,9 @@ def _brief(value: object, by: _Brief = _ARGUMENT) -> str:
 def _shown_arguments(call: Call) -> str:
     """The arguments the code gave, as many as fit on a line with the rest."""
     given = call.args
-    owner = call.boundary.owner
+    owner, name = call.boundary._home
     if isinstance(owner, type) and given:
-        held = inspect.getattr_static(owner, call.boundary.name, None)
+        held = inspect.getattr_static(owner, name, None)
         first = given[0]
         kind = first if isinstance(first, type) else type(first)
         if not isinstance(held, staticmethod) and issubclass(kind, owner):
@@ -1219,28 +1259,34 @@ def _why_missed(
             f" are taken: take them in the target, as `{taking}` does."
         )
     for boundary in missed:
-        held = inspect.getattr_static(boundary.owner, boundary.name, None)
-        if _function_of(target) is _function_of(held):
+        if _function_of(target) is _function_of(boundary.call):
             return (
                 f" The target is {boundary} itself, got before the run"
                 " replaced it: have the target look it up as it runs, as"
                 f" `lambda: owner.{boundary.name}()` does."
             )
-        name = boundary.name
+        owner, name = boundary._home
+        call = boundary.call
+        if isinstance(call, WRITTEN_IN_C) and is_fixed(call.__objclass__):
+            return (
+                f" Python lets no one change {call.__objclass__.__name__}, so {name}"
+                " is replaced on its subclasses alone. Have the code under test use"
+                " one, or replace a call the code reaches it through, such as what"
+                " makes it."
+            )
         if (
             name.startswith("__")
             and name.endswith("__")
-            and not isinstance(boundary.owner, type | ModuleType)
+            and not isinstance(owner, type | ModuleType)
         ):
             return (
                 f" Python looks `{name}` up on the class of an object it"
-                f" calls it for, so name `{type(boundary.owner).__name__}` as"
-                " the owner."
+                f" calls it for, so give `{type(owner).__name__}.{name}`."
             )
     return (
-        " Name each boundary's owner as the code under test looks the call"
-        " up: a function imported with `from module import name` is looked up"
-        " on the importing module."
+        " The code under test may reach another function, or keep this one where"
+        " it is not replaced: in a variable, a container, a default argument, or"
+        " a `partial` made before the run."
     )
 
 
@@ -1355,9 +1401,11 @@ def _run(
     real_threads: bool,
     case: Case[object],
     plan: _Plan | None,
+    places: list[_Known],
 ) -> Case[object]:
     __tracebackhide__ = True
     case._boundaries = boundaries
+    case._outsiders = _outsiders(boundaries)
     if plan is not None:
         case._planned = {
             at: _key(plan.from_run.calls[at])
@@ -1382,18 +1430,20 @@ def _run(
     replaced = False
     paths = Paths((*_python(), "<"))
     try:
-        with _replaced(boundaries, case):
+        with OURS, _replaced(boundaries, case, places):
             replaced = True
             if case._outside is not None:
                 watch(case._outside)
             paths.watch()
-            result = target()
+            with THEIRS:
+                result = target()
             if inspect.iscoroutine(result):
                 _refuse_in_a_loop(result)
                 with asyncio.Runner() as runner:
                     if not real_threads:
                         _take_turns(runner.get_loop())
-                    result = runner.run(result)
+                    with THEIRS:
+                        result = runner.run(result)
             case.result = result
             if case._mistakes:
                 raise case._mistakes[0]
@@ -1525,25 +1575,46 @@ def _key(call: Call) -> tuple[Boundary, int | None]:
     return (call.boundary, call.step)
 
 
-def _misnamed(boundary: Boundary) -> str:
-    name = boundary.name
-    owner = boundary.owner
-    if isinstance(owner, str):
-        return (
-            ". Its owner is given as text: give the object itself, such as the"
-            f" module `{owner}`."
-        )
-    if not name.startswith("__") or name.endswith("__"):
-        return ""
-    kind = owner if isinstance(owner, type) else type(owner)
-    return (
-        f". A name that starts with two underscores is kept as"
-        f" `_{kind.__name__.lstrip('_')}{name}`, so name that."
-    )
+@dataclass(frozen=True, eq=False)
+class _Known:
+    """A place that holds the call of a boundary."""
+
+    boundary: Boundary
+    owner: object
+    name: str
+    # Whether it is the one the boundary is named by.
+    is_home: bool
+
+
+def _find(boundaries: Sequence[Boundary]) -> list[_Known]:
+    """Every place that holds a call of `boundaries`, which learn their names."""
+    known: list[_Known] = []
+    for boundary, held in zip(
+        boundaries, holders([each.call for each in boundaries]), strict=True
+    ):
+        if not held:
+            raise ValueError(
+                f"footfault finds nothing that holds {boundary.call!r}, so it cannot"
+                " replace it. Give the function or the method that the code under"
+                " test calls, as an attribute of a module, a class, or an instance."
+                " Where a class makes it anew each time, give what makes it, as"
+                " `vars(Client)['send']` does."
+            )
+        home = vars(boundary).setdefault("_home", held[0])
+        seen: set[tuple[int, str]] = set()
+        for owner, name in (home, *held):
+            if (id(owner), name) not in seen:
+                known.append(_Known(boundary, owner, name, not seen))
+                seen.add((id(owner), name))
+    return known
 
 
 @contextmanager
-def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[None]:
+def _replaced(
+    boundaries: Sequence[Boundary], case: Case[object], places: list[_Known]
+) -> Generator[None]:
+    """Replace the calls while the run goes. `places` is where they are held,
+    found by the first run and kept for the others."""
     # What the owner holds itself is put back as it was held, so a
     # staticmethod stays one. A method found through an instance's class is
     # put back by removing the stand-in, so the instance is left as it was
@@ -1551,25 +1622,49 @@ def _replaced(boundaries: Sequence[Boundary], case: Case[object]) -> Generator[N
     # Every call is looked up before any is replaced: an instance finds its
     # class's stand-in once that is in place, and one call would be recorded
     # by both.
-    made: set[tuple[str, int]] = set()
+    if not places:
+        places += _find(boundaries)
+    imported = set(sys.modules)
+    made: set[int] = set()
     # Looking a call up can change its owner, as a cached property does, and
     # can fail, so each is set to be put back from then on.
     with ExitStack() as put_back:
-        replacing: list[tuple[_Place, object]] = []
-        for boundary in boundaries:
-            place = _Place(boundary.owner, boundary.name)
+        replacing: list[tuple[_Known, _Place, object]] = []
+        stand_ins: dict[int, tuple[object, _Known]] = {}
+        for known in places:
+            place = _Place(known.owner, known.name)
+            if not known.is_home and not place.holds(known.boundary.call):
+                # The test has put something else there since it was found.
+                continue
             put_back.callback(place.put_back)
-            try:
-                stand_in = _replacement(boundary, place, case, made)
-            except AttributeError as error:
-                error.add_note(
-                    f"footfault: looking up {boundary}" + _misnamed(boundary)
-                )
-                raise
-            replacing.append((place, stand_in))
-        for place, stand_in in replacing:
-            place.fill(stand_in)
+            stand_in = _replacement(known, place, case, made)
+            stand_ins[id(stand_in)] = stand_in, known
+            replacing.append((known, place, stand_in))
+        put_back.callback(_put_back_imported, imported, stand_ins, places)
+        after = {known.boundary: known for known, *_ in replacing}
+        taken: set[Boundary] = set()
+        for known, place, stand_in in replacing:
+            # A place that takes none is passed over where another does.
+            last = known.boundary not in taken and known is after[known.boundary]
+            with suppress(*() if last else (Exception,)):
+                place.fill(stand_in)
+                taken.add(known.boundary)
         yield
+
+
+def _put_back_imported(
+    imported: set[str],
+    stand_ins: Mapping[int, tuple[object, _Known]],
+    places: list[_Known],
+) -> None:
+    """Put back the calls in the modules the run was the first to import, which
+    got the stand-ins of that run, and have later runs replace them there too."""
+    for module in [sys.modules[name] for name in sys.modules.keys() - imported]:
+        for name, held in list(_own(module).items()):
+            stand_in, known = stand_ins.get(id(held), (None, None))
+            if known is not None and held is stand_in:
+                setattr(module, name, known.boundary.call)
+                places.append(_Known(known.boundary, module, name, is_home=False))
 
 
 class _Place:
@@ -1584,6 +1679,7 @@ class _Place:
         self._is_data = _is_data(type(owner), name)
         self._filled = False
         self._passed_on = False
+        self._set: Callable[[object, str, object], None] = setattr
         self._found: object = _MISSING
         self._held = self._look()
 
@@ -1599,6 +1695,13 @@ class _Place:
                 return _MISSING
         return _own(self._owner).get(self._name, _MISSING)
 
+    def holds(self, call: object) -> bool:
+        """Whether it is still there, as itself or as a class holds it."""
+        held = self._gives() if self._held is _MISSING else self._held
+        if isinstance(held, staticmethod | classmethod):
+            held = held.__func__
+        return is_same_call(held, call)
+
     def call(self) -> object:
         """The call as code gets it from the owner."""
         if self._is_data and self._held is not _MISSING:
@@ -1609,8 +1712,10 @@ class _Place:
     def fill(self, stand_in: object) -> None:
         self._filled = True
         try:
-            setattr(self._owner, self._name, stand_in)
+            self._set(self._owner, self._name, stand_in)
         except BaseException as error:
+            if self._takes_it_unasked(stand_in):
+                return
             # An owner can refuse what it has been set to already.
             self._filled = self._look() is stand_in
             self._passed_on = not self._filled and self._gives() is stand_in
@@ -1623,22 +1728,34 @@ class _Place:
         # they are set to as an item.
         self._passed_on = not self._is_data and self._look() is not stand_in
 
+    def _takes_it_unasked(self, stand_in: object) -> bool:
+        """Put it in an instance that keeps a call of its own and lets no one set
+        another, as one of a frozen dataclass."""
+        if self._held is _MISSING or isinstance(self._owner, type | ModuleType):
+            return False
+        with suppress(AttributeError, TypeError):
+            object.__setattr__(self._owner, self._name, stand_in)
+        if self._look() is not stand_in:
+            return False
+        self._set = object.__setattr__
+        return True
+
     def _refused(self) -> str:
         """What to name instead, for an owner that refused the stand-in."""
         kind = cast("type", self._owner) if self._of_class else type(self._owner)
-        if kind.__flags__ & _IMMUTABLE_TYPE:
+        if is_fixed(kind):
             return (
                 f"footfault: Python lets no one change {kind.__qualname__}, so"
                 f" {self._name} cannot be replaced on it or its instances."
                 " Have the code under test use a subclass made for the test and"
-                " name that as the owner, or replace a call the code reaches it"
+                " give the method of that, or replace a call the code reaches it"
                 " through, such as what makes it."
             )
         if self._of_class:
             return ""
         return (
             f"footfault: {kind.__name__} instances do not take a stand-in for"
-            f" {self._name}. Name the class as the owner instead."
+            f" {self._name}. Give `{kind.__name__}.{self._name}` instead."
         )
 
     def _gives(self) -> object:
@@ -1650,7 +1767,7 @@ class _Place:
     def put_back(self) -> None:
         if self._held is not _MISSING:
             if self._filled:
-                setattr(self._owner, self._name, self._held)
+                self._set(self._owner, self._name, self._held)
         elif self._passed_on:
             self._put_back_beyond()
         elif self._of_class or self._is_data:
@@ -1668,46 +1785,35 @@ class _Place:
             delattr(self._owner, self._name)
         # Deleting is enough where the call was found through a class. Where
         # it was held itself, it is gone, or another shows from behind it.
-        if not _is_same_call(self._gives(), self._found):
+        if not is_same_call(self._gives(), self._found):
             setattr(self._owner, self._name, self._found)
 
 
-def _is_same_call(one: object, other: object) -> bool:
-    """Whether `one` and `other` are the same call, without asking either:
-    a method is got anew each time, bound to the same object."""
-    if type(one) is MethodType and type(other) is MethodType:
-        return one.__self__ is other.__self__ and one.__func__ is other.__func__
-    if type(one) is type(other) and type(one) in (BuiltinMethodType, MethodWrapperType):
-        method, same = cast("BuiltinMethodType", one), cast("BuiltinMethodType", other)
-        return method.__self__ is same.__self__ and method.__name__ == same.__name__
-    return one is other
-
-
 def _replacement(
-    boundary: Boundary,
+    known: _Known,
     place: _Place,
     case: Case[object],
-    made: set[tuple[str, int]],
+    made: set[int],
 ) -> object:
     """What to hold in place of the call: for a class, what binds as the call
     does; for any other owner, the stand-in itself. `made` gets the stand-ins
-    of the run, by the name of the call and their id."""
-    owner, name = boundary.owner, boundary.name
+    of the run, by their id."""
+    boundary, owner, name = known.boundary, known.owner, known.name
     if isinstance(owner, type) and not _is_data(type(owner), name):
-        for of_metaclass, holders in ((False, owner), (True, type(owner))):
-            for holder in holders.__mro__:
+        for of_metaclass, kind in ((False, owner), (True, type(owner))):
+            for holder in kind.__mro__:
                 if name in vars(holder):
                     held = vars(holder)[name]
-                    kind = _BoundData if _takes_what_is_set(held) else _Bound
-                    return kind(boundary, held, of_metaclass, case, made)
+                    bound = _BoundData if _takes_what_is_set(held) else _Bound
+                    return bound(known, held, of_metaclass, case, made)
     original = _call(place.call())
-    if _is_method(original):
+    if bound_to(original) is not None:
         # A method stays one, though what it is bound to is not recorded.
         function = _stand_in(boundary, original, case, unrecorded=1)
-        made.add((name, id(function)))
+        made.add(id(function))
         return MethodType(function, cast("MethodType", original).__self__)
     stand_in = _stand_in(boundary, original, case)
-    made.add((name, id(stand_in)))
+    made.add(id(stand_in))
     return stand_in
 
 
@@ -1721,13 +1827,14 @@ class _Bound:
 
     def __init__(
         self,
-        boundary: Boundary,
+        known: _Known,
         held: object,
         of_metaclass: bool,
         case: Case[object],
-        made: set[tuple[str, int]],
+        made: set[int],
     ) -> None:
-        self._boundary = boundary
+        self._boundary = known.boundary
+        self._name = known.name
         self._held = held
         self._of_metaclass = of_metaclass
         self._case = case
@@ -1738,12 +1845,13 @@ class _Bound:
             tuple[int, ...], tuple[object, Callable[..., object]]
         ] = {}
 
+    @ours
     def __get__(self, instance: object, owner: type) -> object:
         held = self._held
         if self._of_metaclass:
             if instance is not None:
                 # Only a class finds what its metaclass holds.
-                name = self._boundary.name
+                name = self._name
                 raise AttributeError(
                     f"{owner.__name__!r} object has no attribute {name!r}",
                     name=name,
@@ -1751,12 +1859,14 @@ class _Bound:
                 )
             instance, owner = owner, type(owner)
         bind = getattr(type(held), "__get__", None)
-        given = held if bind is None else bind(held, instance, owner)
+        # What a property does to give the call is of the code.
+        with THEIRS:
+            given = held if bind is None else bind(held, instance, owner)
         if not callable(given):
             # A class gives a property itself, which is no call.
             return given
         function = given.__func__ if isinstance(given, MethodType) else given
-        if (self._boundary.name, id(function)) in self._made:
+        if id(function) in self._made:
             # An instance keeps a stand-in already: that of a boundary of its
             # own, or one the code got from another instance.
             return given
@@ -1792,7 +1902,7 @@ class _Bound:
             )
             # Kept with what it stands for, so that neither id is another's.
             self._stand_ins[key] = (original, stand_in)
-            self._made.add((self._boundary.name, id(stand_in)))
+            self._made.add(id(stand_in))
         return self._stand_ins[key][1]
 
 
@@ -1807,17 +1917,17 @@ class _BoundData(_Bound):
 
     def __set__(self, instance: object, value: object) -> None:
         if isinstance(self._held, cached_property):
-            vars(instance)[self._boundary.name] = value
+            vars(instance)[self._name] = value
         else:
             cast("_Data", self._held).__set__(instance, value)
 
     def __delete__(self, instance: object) -> None:
         if not isinstance(self._held, cached_property):
             cast("_Data", self._held).__delete__(instance)
-        elif self._boundary.name in vars(instance):
-            del vars(instance)[self._boundary.name]
+        elif self._name in vars(instance):
+            del vars(instance)[self._name]
         else:
-            raise AttributeError(self._boundary.name)
+            raise AttributeError(self._name)
 
 
 class _Data(Protocol):
@@ -1841,15 +1951,6 @@ def _takes_what_is_set(held: object) -> bool:
     return inspect.isdatadescriptor(held) or isinstance(held, cached_property)
 
 
-def _own(thing: object) -> Mapping[str, object]:
-    """What `thing` holds itself, read past any code of its own."""
-    try:
-        held: Mapping[str, object] = object.__getattribute__(thing, "__dict__")
-    except AttributeError:
-        return {}
-    return held
-
-
 def _own_text(thing: object, name: str) -> str | None:
     """The text `thing` has under `name`, such as its name, unless only code
     of its own would give one."""
@@ -1857,16 +1958,6 @@ def _own_text(thing: object, name: str) -> str | None:
     if isinstance(text, GetSetDescriptorType):
         text = getattr(thing, name, None)
     return text if isinstance(text, str) else None
-
-
-def _is_method(call: object) -> bool:
-    """Whether `call` is bound to an instance or a class."""
-    # By its type, since a mock can say that it is of another class.
-    if type(call) in (BuiltinMethodType, MethodWrapperType):
-        # A function written in C is bound to its module, or to nothing.
-        bound = cast("BuiltinMethodType", call).__self__
-        return not isinstance(bound, ModuleType | None)
-    return type(call) is MethodType
 
 
 _MISSING = object()
@@ -1901,9 +1992,22 @@ def _stand_in(
         held_by = bound if isinstance(bound, type) else type(bound)
         signed_as = inspect.getattr_static(held_by, original.__name__, original)
 
+    # What footfault calls itself as the run goes, as `len`.
+    of_python = type(original) is BuiltinFunctionType and original.__self__ is builtins
+
+    def is_ours() -> bool:
+        """Whether the call is one that footfault, or a tool that follows the code
+        as it runs, makes for itself."""
+        caller = _getframe(2)
+        return (
+            WORKING.yes
+            or (of_python and caller.f_code.co_filename == __file__)
+            or _is_of_a_tool(caller)
+        )
+
     def answer(*args: object, **kwargs: object) -> object:
         __tracebackhide__ = True
-        if boundary.answer is not None:
+        if boundary.answer is not None and _called_within(case) is not boundary:
             try:
                 return boundary.answer(*args, **kwargs)
             except TypeError as error:
@@ -1916,12 +2020,16 @@ def _stand_in(
 
     def call(*args: object, **kwargs: object) -> object:
         __tracebackhide__ = True
+        if is_ours():
+            return original(*args[unrecorded:], **kwargs)
         args = (*bound_to, *args[unrecorded:])
+        if _called_within(case) is not None:
+            return answer(*args, **kwargs)
         at = _record(case, boundary, args, kwargs)
         failure = case.calls[at].failure
         if failure is None:
             given = answer(*args, **kwargs)
-            if inspect.isasyncgen(given) and _taken_back(case, at):
+            if type(given) is AsyncGeneratorType and _taken_back(case, at):
                 return streaming(lambda *_, **__: given)(*args, **kwargs)
             if _is_generator(given) and _taken_back(case, at):
                 return iterating(lambda *_, **__: given)(*args, **kwargs)
@@ -1943,6 +2051,8 @@ def _stand_in(
     async def call_async(*args: object, **kwargs: object) -> object:
         __tracebackhide__ = True
         args = (*bound_to, *args[unrecorded:])
+        if _called_within(case) is not None:
+            return await _resolved(answer(*args, **kwargs))
         failure = case.calls[_record(case, boundary, args, kwargs)].failure
         if failure is None:
             return await _resolved(answer(*args, **kwargs))
@@ -1956,6 +2066,7 @@ def _stand_in(
         ) -> AsyncGenerator[object, object]:
             __tracebackhide__ = True
             args = (*bound, *args[skipped:])
+            recorded = _called_within(case) is None
             # The stream ends here, whether taken to its end, closed early, or
             # failed, and the answer ends with it, as the real stream would:
             # first the iterator it gave, then the answer itself where that is
@@ -1972,8 +2083,10 @@ def _stand_in(
                     _close_with(closing, items)
                 take = partial(anext, items)
                 for step in itertools.count():
-                    at = _record(case, boundary, args, kwargs, step)
-                    failure = case.calls[at].failure
+                    failure = None
+                    if recorded:
+                        at = _record(case, boundary, args, kwargs, step)
+                        failure = case.calls[at].failure
                     item: object = None
                     # A failing step takes its item too, as one lost on the way.
                     try:
@@ -2014,6 +2127,7 @@ def _stand_in(
         ) -> Generator[object, object, object]:
             __tracebackhide__ = True
             args = (*bound, *args[skipped:])
+            recorded = _called_within(case) is None
             with ExitStack() as closing:
                 answered = give(*args, **kwargs)
                 if not isinstance(answered, Iterable):
@@ -2025,8 +2139,10 @@ def _stand_in(
                     closing.callback(items.close)
                 take = partial(next, items)
                 for step in itertools.count():
-                    at = _record(case, boundary, args, kwargs, step)
-                    failure = case.calls[at].failure
+                    failure = None
+                    if recorded:
+                        at = _record(case, boundary, args, kwargs, step)
+                        failure = case.calls[at].failure
                     item: object = None
                     value: object = None
                     try:
@@ -2099,6 +2215,82 @@ def _stand_in(
     return stand_in
 
 
+@ours
+def _called_within(case: Case[object]) -> Boundary | None:
+    """The boundary that makes the call being made, if one does: what it does to
+    answer or to fail is outside the code, unlike what it calls back."""
+    frame = _getframe(1)
+    # Past those of the stand-in that asks.
+    while frame is not None and _is_footfaults(frame):
+        frame = frame.f_back
+    if frame is not None and _is_code(frame.f_code.co_filename):
+        if frame.f_code not in case._outsiders:
+            return None
+        frame = frame.f_back
+    while frame is not None and frame.f_code is not _run.__code__:
+        if _is_footfaults(frame):
+            within = frame.f_locals.get("boundary")
+            if isinstance(within, Boundary):
+                return within
+        elif _is_code(frame.f_code.co_filename):
+            return None
+        frame = frame.f_back
+    return None
+
+
+# The packages of the tools that Python calls at each line of the code: those that
+# measure coverage, and debuggers.
+_TOOLS = ("coverage", "bdb", "pdb", "pydevd", "_pydevd_bundle", "debugpy")
+
+
+@ours
+def _is_of_a_tool(frame: FrameType | None) -> bool:
+    """Whether it is such a tool, rather than the code, that got to `frame`."""
+    while frame is not None and not _is_code(frame.f_code.co_filename):
+        module = frame.f_globals.get("__name__")
+        if module is not None and module.partition(".")[0] in _TOOLS:
+            return True
+        if _is_footfaults(frame):
+            return False
+        frame = frame.f_back
+    return False
+
+
+def _is_footfaults(frame: FrameType) -> bool:
+    return frame.f_globals.get("__package__") == __package__
+
+
+def _outsiders(boundaries: Sequence[Boundary]) -> set[CodeType]:
+    """The code of the calls, and of what the test gives to answer or fail them."""
+    return {
+        code
+        for boundary in boundaries
+        for given in (
+            boundary.call,
+            boundary.answer,
+            *(failure.act for failure in boundary.failures),
+        )
+        for code in _codes(given)
+    }
+
+
+def _codes(given: object) -> Iterator[CodeType]:
+    """The code that runs as `given` is called, within what wraps it too."""
+    while given is not None:
+        if type(given) is partial:
+            given = given.func
+        elif type(given) is MethodType:
+            given = given.__func__
+        elif isinstance(given, _Raises | _Builds):
+            given = given.make
+        elif type(given) is FunctionType:
+            yield given.__code__
+            given = vars(given).get("__wrapped__")
+        else:
+            call = inspect.getattr_static(type(given), "__call__", None)
+            given = call if isinstance(call, FunctionType) else None
+
+
 def _failed(
     case: Case[object],
     failure: Failure,
@@ -2140,9 +2332,9 @@ def _misfit(boundary: Boundary) -> str:
         f"footfault: the answer of {boundary} does not take the arguments the call"
         " was made with."
     )
-    if isinstance(boundary.owner, type):
+    if isinstance(boundary._home[0], type):
         said += (
-            " With a class as the owner, they start with the instance, or the"
+            " For a method of a class, they start with the instance, or with the"
             " class for a class method."
         )
     return said
@@ -2205,6 +2397,7 @@ _METHODS = (
 )
 
 
+@ours
 def _close_with(closing: AsyncExitStack, opened: object) -> None:
     close = getattr(opened, "aclose", None)
     if close is not None:
@@ -2226,11 +2419,13 @@ _CONTEXT = type(_sync_context())
 _ASYNC_CONTEXT = type(_async_context())
 
 
+@ours
 def _is_generator(given: object) -> bool:
     # A generator can also be a coroutine of the old kind, which is awaited.
     return inspect.isgenerator(given) and not inspect.isawaitable(given)
 
 
+@ours
 def _waits_for(given: object) -> _Wait | None:
     """How code waits for `given`, if that leaves all its work until then, as
     a future, say, does not."""
@@ -2341,6 +2536,7 @@ class _Either(_EnteredAsync, Coroutine[object, object, object]):
         return self._failing.__await__()
 
 
+@ours
 def _taken_back(case: Case[object], at: int) -> bool:
     """Take back the call recorded at `at`, which gave a stream, so that the
     steps of the stream are what can fail. One that made calls of its own
@@ -2352,6 +2548,7 @@ def _taken_back(case: Case[object], at: int) -> bool:
     return True
 
 
+@ours
 def _planned_wait(case: Case[object], at: int) -> _Wait | None:
     """How code waits for what the call at `at`, which met a failure, gives,
     from the run this one is planned from. A later try fails as the first did."""
@@ -2379,6 +2576,7 @@ def _leading_here() -> list[_Line]:
     return lines
 
 
+@ours
 def _record(
     case: Case[object],
     boundary: Boundary,
@@ -2499,4 +2697,6 @@ def _meets(case: Case[object], call: Call, tries: Sequence[_Start]) -> Failure |
 
 async def _resolved(value: object) -> object:
     __tracebackhide__ = True
-    return await value if inspect.isawaitable(value) else value
+    with OURS:
+        waits = inspect.isawaitable(value)
+    return await value if waits else value

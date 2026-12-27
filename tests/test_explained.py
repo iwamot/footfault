@@ -45,7 +45,7 @@ def given(*args: object, **kwargs: object) -> str:
         with contextlib.suppress(Refused):
             api.send(*args, **kwargs)
 
-    (case,) = failed(target, Boundary(api, "send", failures=[raises(Refused)]))
+    (case,) = failed(target, Boundary(api.send, failures=[raises(Refused)]))
     said = re.fullmatch(
         r"call #0 to SimpleNamespace\.send\((.*)\) failing with Refused\(\)", str(case)
     )
@@ -120,7 +120,7 @@ def test_what_a_method_is_bound_to_is_not_shown(
         with contextlib.suppress(Refused):
             call(client)
 
-    (case,) = failed(target, Boundary(owner, name, failures=[raises(Refused)]))
+    (case,) = failed(target, Boundary(getattr(owner, name), failures=[raises(Refused)]))
 
     assert str(case) == f"call #0 to Client.{shown} failing with Refused()"
 
@@ -133,7 +133,8 @@ def test_saying_what_an_argument_is_does_not_count_as_a_call_of_the_run():
             return f"Asks({api.name()})"
 
     boundaries = [
-        Boundary(api, name, failures=[raises(Refused)]) for name in ("name", "send")
+        Boundary(getattr(api, name), failures=[raises(Refused)])
+        for name in ("name", "send")
     ]
     runs = cases(lambda: api.send(Asks()), boundaries)
     happy = next(runs)
@@ -169,8 +170,8 @@ def test_a_case_explains_what_led_to_its_failure_and_what_followed():
 
     runs = failed(
         target,
-        Boundary(api, "post", failures=[raises(Refused)]),
-        Boundary(api, "read"),
+        Boundary(api.post, failures=[raises(Refused)]),
+        Boundary(api.read),
     )
 
     once, _, _, every, *_ = (re.sub(r":\d+", ":N", case.explain()) for case in runs)
@@ -182,8 +183,8 @@ def test_a_case_explains_what_led_to_its_failure_and_what_followed():
         "    from tests/test_explained.py:N in target",
         (
             "after that: SimpleNamespace.post('0'), SimpleNamespace.post('1'),"
-            " SimpleNamespace.post('2'), SimpleNamespace.read() step 0,"
-            " SimpleNamespace.read() step 1"
+            " SimpleNamespace.post('2'), test_explained.streamed() step 0,"
+            " test_explained.streamed() step 1"
         ),
         "the target returned 3",
     ]
@@ -195,7 +196,7 @@ def test_a_case_explains_what_led_to_its_failure_and_what_followed():
         (
             "after that: SimpleNamespace.post('0') (failed),"
             " SimpleNamespace.post('1'), SimpleNamespace.post('2'),"
-            " SimpleNamespace.read() step 0, SimpleNamespace.read() step 1"
+            " test_explained.streamed() step 0, test_explained.streamed() step 1"
         ),
         "the target returned 2",
     ]
@@ -209,9 +210,9 @@ def test_the_run_with_none_failing_lists_the_calls_that_are_failed():
 
     first = raises(Refused, when=lambda n: n == 1)
     boundaries = [
-        Boundary(api, "get", failures=[first]),
-        Boundary(api, "read"),
-        Boundary(api, "undo", failures=[raises(Refused)]),
+        Boundary(api.get, failures=[first]),
+        Boundary(api.read),
+        Boundary(api.undo, failures=[raises(Refused)]),
     ]
     happy = next(cases(target, boundaries))
 
@@ -220,8 +221,8 @@ def test_the_run_with_none_failing_lists_the_calls_that_are_failed():
         "no call failing",
         f"call #0 to SimpleNamespace.get(1) {place}",
         f"call #1 to SimpleNamespace.get(2) {place} (has no failure)",
-        f"call #2 to SimpleNamespace.read() step 0 {place} (has no failure)",
-        f"call #3 to SimpleNamespace.read() step 1 {place} (has no failure)",
+        f"call #2 to test_explained.streamed() step 0 {place} (has no failure)",
+        f"call #3 to test_explained.streamed() step 1 {place} (has no failure)",
         "not called: SimpleNamespace.undo",
         "the target returned 4",
     ]
@@ -236,7 +237,7 @@ def test_the_first_and_the_last_of_many_calls_that_followed_are_named():
                 api.get(n)
 
     first, second, third, *_ = failed(
-        target, Boundary(api, "get", failures=[raises(Refused)])
+        target, Boundary(api.get, failures=[raises(Refused)])
     )
 
     def followed(case: Case[object]) -> str:
@@ -276,7 +277,8 @@ def test_the_runs_failing_two_calls_do_not_keep_what_the_others_were_given():
                     api.note()
 
     boundaries = [
-        Boundary(api, name, failures=[raises(Refused)]) for name in ("send", "note")
+        Boundary(getattr(api, name), failures=[raises(Refused)])
+        for name in ("send", "note")
     ]
     most = max(len(kept) for _ in cases(target, boundaries))
 
@@ -297,8 +299,8 @@ def test_what_was_called_between_two_failures_is_told():
         return None
 
     boundaries = [
-        Boundary(api, "get", failures=[raises(Refused)]),
-        Boundary(api, "undo", failures=[raises(Refused)]),
+        Boundary(api.get, failures=[raises(Refused)]),
+        Boundary(api.undo, failures=[raises(Refused)]),
     ]
     *_, both = cases(target, boundaries)
 
@@ -318,7 +320,7 @@ def test_a_call_in_an_assertion_is_told_shortly():
         with contextlib.suppress(Refused):
             api.put("a")
 
-    happy, failed = cases(target, [Boundary(api, "put", failures=[raises(Refused)])])
+    happy, failed = cases(target, [Boundary(api.put, failures=[raises(Refused)])])
 
     assert repr(happy.calls) == "[<Call to SimpleNamespace.put('a')>]"
     assert repr(failed.failed_calls) == (

@@ -38,8 +38,8 @@ def failed(
     """What each run failed, in order: the arguments of the calls to `search`,
     with which of the failures they met, and the names of the others."""
     boundaries = [
-        Boundary(api, "search", failures=failures),
-        *(Boundary(api, name, failures=[REFUSED]) for name in others),
+        Boundary(api.search, failures=failures),
+        *(Boundary(getattr(api, name), failures=[REFUSED]) for name in others),
     ]
     return [
         [
@@ -339,7 +339,7 @@ def test_code_that_never_gives_up_is_let_through_when_all_fail():
                 waiting.append(name)
         return waiting
 
-    *_, last = cases(target, [Boundary(api, "search", failures=[REFUSED])])
+    *_, last = cases(target, [Boundary(api.search, failures=[REFUSED])])
 
     assert last.result == []
     assert str(last) == (
@@ -356,7 +356,7 @@ def test_the_run_in_which_all_fail_says_so():
             with contextlib.suppress(Refused):
                 api.search(name)
 
-    *_, last = cases(target, [Boundary(api, "search", failures=[REFUSED])])
+    *_, last = cases(target, [Boundary(api.search, failures=[REFUSED])])
 
     assert str(last) == (
         "call #0 to SimpleNamespace.search('a') and every one after it failing with"
@@ -379,6 +379,6 @@ def test_what_escapes_only_when_all_fail_ends_the_runs_with_that_run_named():
             raise Stopped
 
     with pytest.raises(Stopped) as told:
-        list(cases(target, [Boundary(api, "search", failures=[REFUSED])]))
+        list(cases(target, [Boundary(api.search, failures=[REFUSED])]))
 
     assert "and every one after it failing with" in "\n".join(told.value.__notes__)
