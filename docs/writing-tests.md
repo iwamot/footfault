@@ -55,16 +55,8 @@ Fail as the real call would with the arguments it gets. `shutil.rmtree(path, ign
 
 Then go through these:
 
-- **A call that changes something** also needs `answered=True`: the work is done, and the code cannot tell. This is where things happen twice. Do not leave it out: in [a study of cloud applications](https://www.usenix.org/conference/nsdi23/presentation/chen-yinfang), losing the first answer to a call showed 67 of the 73 bugs found.
-- **A call the code retries** needs nothing more: it fails once, and in another run until the code gives up. Make the wait between retries short in the test, or answer it: `Boundary(time, "sleep", answer=lambda seconds: None)`.
+- **A call the code retries** needs nothing added: it fails once, and in another run until the code gives up. Make the wait between retries short in the test, or answer it: `Boundary(time, "sleep", answer=lambda seconds: None)`.
 - **A call the code makes again, or something it reads twice,** also needs a failure during which the other side changes, since someone else can change it between the two. [Write that one yourself](#write-a-failure-of-your-own).
-- **The same failure in more than one way** need not be written again. `dataclasses.replace` changes one that is made:
-
-  ```python
-  refused = [raises(TimeoutError), raises(ConnectionError)]
-  answer_lost = [replace(failure, answered=True) for failure in refused]
-  ```
-
 - **An answer the code is meant to act on is not a failure.** If a 404 means "not published yet", answer with it in a test of its own.
 - **A failure of some calls only**, such as one program among those `subprocess.run` runs, takes `when`. It is called with the arguments of each call, which start with the instance where the owner is a class. The calls it does not hold for get no run:
 
@@ -82,7 +74,7 @@ Then go through these:
   raises(Declined, when=lambda guest, amount, key: key not in bank.charges)
   ```
 
-  Without it, the retry of a charge that went through is declined in some run, and a promise breaks on what no bank does.
+  Without it, a charge that went through and is asked for again is declined in some run, and a promise breaks on what no bank does.
 
 - **Two failures of the same exception** are told apart in the output by their messages, so give them different ones.
 
@@ -158,10 +150,10 @@ Most promises have one of these shapes:
 |---|---|---|
 | All or nothing | The state is that of a run with nothing failing, or as it was before | Files left by a half-finished job |
 | Nothing is left open | In `target`, count what is open and return the count | A stream closed only when it is read to its end |
-| Nothing happens twice | Count what arrived for each thing sent | A resend after an answer that was lost |
+| Nothing happens twice | Count what arrived for each thing sent | A retry of a whole batch, which sends again what had gone through |
 | It says so when it fails | A result that is not whole says it is not | An error reported as "nothing found" |
 | It recovers | After a failure that passes, the result is whole | A retry that skips an item |
-| The error tells the cause | The error that gets out is the failure that was put in, or names it | A retry after a lost answer that reports only "already exists" |
+| The error tells the cause | The error that gets out is the failure that was put in, or names it | A clean-up that fails, and whose error hides the first one |
 | What the code remembers is true | What it keeps, such as a status or a cache, matches what the other side holds | A bucket noted as created before the call that creates it, which failed |
 
 Some habits help:
@@ -181,7 +173,6 @@ Some habits help:
 - **Check both directions.** "Everything marked as uploaded is there" misses an upload that was never marked. Add "everything there is marked".
 - **Say how each kind of failure must end.** "The reply is whole, or it ends with a note" is kept by code that retries what it should not. Write a promise for each: `len(case.failed("send")) == 1` is a failure that passed, and more than one is one that stayed. To tell kinds apart, keep the failures in names and look at `case.failure is TIMED_OUT`. The [HTTP example](examples.md#an-http-client-that-retries) does both.
 - **Say one promise in each function.** An assertion of several is named after none of them, and the first to break hides the others. [Give each a name and check them together](#check-the-promises).
-- **Allow for a lost answer, where nothing can be done about it.** After a failure with `answered=True`, the work may be there or not, and the code cannot know. Allow both only if it can neither check nor undo the work. Code that tells a guest the booking failed can still cancel the room.
 - **Leave out runs in which the promise cannot hold, and no others.** If deleting a file is what failed, the file is still there: `if not case.failed("unlink"):`. Leaving out every run with several failures would hide bugs.
 - **Read a database through another connection.** The one the code used also sees what it never committed.
 - **Do a second go in `target`.** Once a run has ended, the calls are the real ones again. To check that the code recovers when it is run once more, have `target` run it twice.
@@ -311,7 +302,7 @@ async def events():
             dropped.append("events")
 ```
 
-**To have tasks take turns, let the answers wait.** An answer that awaits nothing gives no other task a turn, so tasks that should overlap run one after the other. Put `await asyncio.sleep(0)` in the methods of the fake. A call that fails returns at once too, unless it is `answered=True` or its `Failure` has an `async def` that waits.
+**To have tasks take turns, let the answers wait.** An answer that awaits nothing gives no other task a turn, so tasks that should overlap run one after the other. Put `await asyncio.sleep(0)` in the methods of the fake. A call that fails returns at once too, unless its `Failure` has an `async def` that waits.
 
 ## Test code that can hang
 
@@ -345,7 +336,7 @@ E   footfault: after that: subprocess.run(['rm', 'shop.dump'])
 E   footfault: the target returned 0
 ```
 
-`on every try` after a failure means that each time the code tried the call again, it failed too, and `after answering` means an `answered` one. In "after that", `(failed)` marks a later call that met a failure too.
+`on every try` after a failure means that each time the code tried the call again, it failed too. In "after that", `(failed)` marks a later call that met a failure too.
 
 Arguments are shown as they are after the run, and cut to fit the line. Do not put real credentials in a test: they would show here.
 

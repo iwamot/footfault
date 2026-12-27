@@ -13,7 +13,7 @@ Do this before any test code. Read the code under test and what is written about
 | What the code tells people: a return value, an exit code, a message | It is true in every run that says it |
 | Docstrings, comments, and the README | What they say holds in every run |
 | What the code opens, locks, holds, or marks | It is closed, released, or taken off in the end |
-| What it sends, charges, or posts | It does not happen twice, even when an answer is lost |
+| What it sends, charges, or posts | It does not happen twice |
 | Several things written one after another | All of them are there, or none |
 | A result it reads and returns | A result that is not whole says so |
 
@@ -28,10 +28,9 @@ Some questions the code cannot answer, such as whether a message may arrive twic
 
 ## 3. Choose the failures
 
-List what the library really raises and what the service really answers with: `raises(TimeoutError)`, `raises(lambda: httpx.ReadTimeout("timed out"))`, `returns("exit 1", lambda: subprocess.CompletedProcess([], 1, "", "boom"))`. Then add:
+List what the library really raises and what the service really answers with: `raises(TimeoutError)`, `raises(lambda: httpx.ReadTimeout("timed out"))`, `returns("exit 1", lambda: subprocess.CompletedProcess([], 1, "", "boom"))`.
 
-- `answered=True` for a call that changes something: the work is done, and only the answer is lost. This is where things happen twice or are left behind.
-- `when=` for a failure that cannot happen as things stand, such as a bank declining a charge it has already taken: `raises(Declined, when=lambda guest, amount, key: key not in bank.charges)`. It is called with the arguments of each call, as the call is made, so it can look at the fake.
+Add `when=` to a failure that cannot happen as things stand, such as a bank declining a charge it has already taken: `raises(Declined, when=lambda guest, amount, key: key not in bank.charges)`. It is called with the arguments of each call, as the call is made, so it can look at the fake.
 
 ## 4. Write each promise as a function, and check them all
 
@@ -66,15 +65,9 @@ def save_report(store):
     return True
 
 
-FAILURES = [
-    raises(TimeoutError),
-    raises(TimeoutError, answered=True),
-]
-
-
 def test_a_report_is_stored_whole_or_not_at_all():
     store = Store()
-    boundaries = [Boundary(store, "put", failures=FAILURES)]
+    boundaries = [Boundary(store, "put", failures=[raises(TimeoutError)])]
 
     def true_means_both_are_stored(case):
         if case.result:

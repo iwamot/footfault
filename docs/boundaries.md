@@ -52,7 +52,7 @@ Some calls do nothing until the code uses what they return. They fail there, as 
 | a context manager made with `contextlib`, such as `httpx.stream` | as the code enters the `with` | a context manager |
 | a function that returns a coroutine | where the code awaits it | a coroutine |
 
-Taking an item is a call, so a stream of three items makes four calls. The item of a step that fails is lost, with or without `answered=True`. When the code closes the stream, or a failure raises from it, the answer is closed too. An answer can therefore tell whether the code closes its streams.
+Taking an item is a call, so a stream of three items makes four calls. The item of a step that fails is lost. When the code closes the stream, or a failure raises from it, the answer is closed too. An answer can therefore tell whether the code closes its streams.
 
 **A stream that ends too early**, with no error, is `raises(StopAsyncIteration)`, or `raises(StopIteration)` for a generator that is not async.
 

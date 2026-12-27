@@ -383,14 +383,7 @@ CALLS = {
 CALLED = [name for name, style in CALLS.items() if style != "stream"]
 STREAMS = [name for name, style in CALLS.items() if style == "stream"]
 
-FAILURES = [
-    failing
-    for answered in (False, True)
-    for failing in (
-        raises(Refused, answered=answered),
-        returns("bad", lambda: "bad", answered=answered),
-    )
-]
+FAILURES = [raises(Refused), returns("bad", lambda: "bad")]
 
 
 def answers(log: list[str]) -> dict[str, Callable[..., object]]:
@@ -446,16 +439,12 @@ class ByHand:
         failure = self.meets(name)
         if failure is None:
             return self.answers[name]()
-        if failure.answered:
-            self.answers[name]()
         return failure.act()
 
     async def call_async(self, name: str) -> object:
         failure = self.meets(name)
         if failure is None:
             return await used(self.answers[name])
-        if failure.answered:
-            await used(self.answers[name])
         return failure.act()
 
     async def stream(self, name: str) -> AsyncGenerator[object, None]:
@@ -797,14 +786,13 @@ JOBS = [
 ]
 
 
-@pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("first", JOBS)
 def test_what_the_task_that_met_a_failure_does_about_it_is_failed_too(
-    first: Sequence[tuple[int, bool]], answered: bool
+    first: Sequence[tuple[int, bool]],
 ):
     """Whatever turns the tasks take, which a failure changes."""
     service = Jobs()
-    fails = raises(Refused, answered=answered)
+    fails = raises(Refused)
     for second in JOBS:
 
         async def target(second: Sequence[tuple[int, bool]] = second) -> None:

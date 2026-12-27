@@ -54,11 +54,9 @@ def undone(run: Callable[[str], object]) -> object:
             return "not undone"
 
 
-@pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("program", [once, retried, undone])
 def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
     program: Callable[[Callable[[str], object]], object],
-    answered: bool,
 ):
     """One function that runs two programs, whose failures say which program
     they are of, against a function for each."""
@@ -69,8 +67,8 @@ def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
 
         only = when if told else None
         return [
-            raises(Refused, answered=answered, when=only),
-            returns("bad", lambda: "bad", answered=answered, when=only),
+            raises(Refused, when=only),
+            returns("bad", lambda: "bad", when=only),
         ]
 
     names = ("git", "rsync")

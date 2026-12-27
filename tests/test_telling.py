@@ -207,12 +207,9 @@ def unbuilt() -> str:
     raise KeyError("text")
 
 
-@pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("kind", ["function", "coroutine", "stream", "async stream"])
 @pytest.mark.parametrize("reaction", ["swallows", "turns", "lets through"])
-def test_a_return_value_that_cannot_be_built_stops_the_runs(
-    reaction: str, kind: str, answered: bool
-):
+def test_a_return_value_that_cannot_be_built_stops_the_runs(reaction: str, kind: str):
     outside = SimpleNamespace(
         read={
             "function": lambda: "real",
@@ -242,7 +239,7 @@ def test_a_return_value_that_cannot_be_built_stops_the_runs(
                 raise RuntimeError from error
             raise
 
-    lost = returns("lost", unbuilt, answered=answered)
+    lost = returns("lost", unbuilt)
     runs = cases(target, [Boundary(outside, "read", failures=[lost, raises(Refused)])])
     next(runs)
 
@@ -252,7 +249,7 @@ def test_a_return_value_that_cannot_be_built_stops_the_runs(
     # A comprehension is a place of its own before Python 3.12, so how many
     # callers there are differs.
     built, run, made, *callers, _ = caught.value.__notes__
-    assert built.startswith("footfault: raised by the `make` of `returns` for 'lost")
+    assert built.startswith("footfault: raised by the `make` of `returns` for 'lost'")
     assert run.startswith("footfault: call #0 to SimpleNamespace.read")
     assert made.startswith("footfault: call #0 was made at ")
     assert callers
@@ -325,7 +322,6 @@ async def opened_async() -> AsyncGenerator[str]:
     yield "real"
 
 
-@pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize(
     "call",
     [
@@ -340,7 +336,7 @@ async def opened_async() -> AsyncGenerator[str]:
     ],
 )
 def test_pytest_leaves_footfault_out_of_what_it_shows_of_an_escape(
-    call: Callable[[], object], answered: bool
+    call: Callable[[], object],
 ):
     outside = SimpleNamespace(read=call)
 
@@ -360,7 +356,7 @@ def test_pytest_leaves_footfault_out_of_what_it_shows_of_an_escape(
 
     runs = cases(
         target,
-        [Boundary(outside, "read", failures=[raises(Refused, answered=answered)])],
+        [Boundary(outside, "read", failures=[raises(Refused)])],
     )
     next(runs)
     with pytest.raises(Refused) as caught:

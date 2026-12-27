@@ -138,24 +138,21 @@ An outside call. See [Boundaries](boundaries.md).
 | `answer` | Called with the arguments of the call, to give what it returns. Without it, the call that was replaced answers. |
 | `failures` | The ways the call fails. A boundary without any is only answered and recorded, and if none has any, only the run with nothing failing is made. |
 
-## `raises(make, *, answered=False, when=None)`
+## `raises(make, *, when=None)`
 
-A [`Failure`](#failurelabel-act-answeredfalse-whennone) that raises what `make()` gives: an exception class, or a function that builds an exception. Its label is the exception's `repr`.
+A [`Failure`](#failurelabel-act-whennone) that raises what `make()` gives: an exception class, or a function that builds an exception. Its label is the exception's `repr`.
 
-## `returns(label, make, *, answered=False, when=None)`
+## `returns(label, make, *, when=None)`
 
 A `Failure` that returns what `make()` gives. For a stream, that is an item in place of the one that was to come, or one more at its end.
 
 - **`when`**: called with the arguments of each call, as the call is made. A call it does not hold for has no run failing it this way.
-- **`answered`**: the call is answered before it fails, so what the answer does is done. If the answer raises, the code gets that instead. The output adds `after answering` to the label.
 
-## `Failure(label, act, answered=False, when=None)`
+## `Failure(label, act, when=None)`
 
 A failure of your own. `act` is called with the arguments of the call, and what it returns or raises is what the code gets. For an async call or a stream it can be an `async def`.
 
-A failure is a frozen dataclass, so `dataclasses.replace(failure, answered=True)` gives another that differs in that alone.
-
-What it is given can be read back, as in `case.failure.answered`. To see which failure a run had, keep it in a name and compare with `is`: `case.failure is TIMED_OUT`.
+To see which failure a run had, keep it in a name and compare with `is`: `case.failure is TIMED_OUT`.
 
 ## `Case`
 
@@ -191,8 +188,6 @@ One call of a run.
 | `args`, `kwargs` | The arguments, as `answer` got them. They are the objects themselves, so a list the code changes later is seen changed. For a step of a stream, they are those the stream was made with. |
 | `step` | Which step of a stream it was, from 0. `None` for any other call. |
 | `failure` | The failure it met, or `None`. |
-
-A call whose answer raised, under a failure with `answered=True`, still has that failure.
 
 ## With pytest
 

@@ -10,55 +10,57 @@ Each is a whole file: save it, and run it with pytest. In each, a promise is a f
 
 The service is a class with a method for each thing it does, behind `httpx.MockTransport`. The client's own code all runs, and each method is a boundary of its own.
 
-A call that fails is tried again, so each outage fails it once in one run, and on every try in another. The promises say what holds when an outage passes, and what holds when it stays.
+A page that cannot be read is tried again, so each outage fails it once in one run, and on every try in another. The promises say what holds when an outage passes, and what holds when it stays.
 
 ```python
-import json
-
 import httpx
 
 from footfault import Boundary, cases, check, raises, returns
 
 
-class OrderFailed(Exception):
-    """The order was not placed."""
+class ListFailed(Exception):
+    """The list could not be read to its end."""
 
 
-class OrderUncertain(OrderFailed):
-    """The order may have been placed."""
-
-
-def place(client, key, item):
-    """Place an order, in up to three tries. The key makes them count once."""
-    lost = False
+def read_page(client, number):
+    """Read one page, in up to three tries."""
     for _ in range(3):
         try:
-            answer = client.post("/orders", json={"key": key, "item": item})
-        except httpx.ConnectError:
-            continue
+            answer = client.get("/items", params={"page": number})
         except httpx.TransportError:
-            lost = True
             continue
-        if answer.status_code == 201:
-            return answer.json()["id"]
+        if answer.status_code == 200:
+            return answer.json()
         if answer.status_code < 500:
             break
-    raise OrderUncertain if lost else OrderFailed
+    raise ListFailed(f"page {number}")
+
+
+def read_all(client):
+    """Read every item of the list, page by page."""
+    items = []
+    number = 1
+    while number is not None:
+        page = read_page(client, number)
+        items += page["items"]
+        number = page["next"]
+    return items
 
 
 class Shop:
     """What the service does, in memory."""
 
-    def __init__(self):
-        self.orders = {}
+    pages = {1: ["tea", "milk"], 2: ["rice"]}
 
-    def create(self, key, item):
-        self.orders.setdefault(key, item)
-        return httpx.Response(201, json={"id": key})
+    def list_items(self, number):
+        following = number + 1 if number + 1 in self.pages else None
+        return httpx.Response(
+            200, json={"items": self.pages[number], "next": following}
+        )
 
     def handle(self, request):
         # A service with more to do picks the method by request.url.path here.
-        return self.create(**json.loads(request.content))
+        return self.list_items(int(request.url.params["page"]))
 
 
 shop = Shop()
@@ -67,53 +69,50 @@ client = httpx.Client(
 )
 
 
-def order():
+def target():
     try:
-        return place(client, "k1", "tea")
-    except OrderFailed as error:
+        return read_all(client)
+    except ListFailed as error:
         return error
 
 
 REFUSED = returns("400", lambda: httpx.Response(400))
 OUTAGES = [
     raises(lambda: httpx.ConnectError("refused")),
-    raises(lambda: httpx.ReadTimeout("timed out"), answered=True),
+    raises(lambda: httpx.ReadTimeout("timed out")),
     returns("503", lambda: httpx.Response(503)),
 ]
 
 
-def test_an_order_gets_through_or_says_whether_it_may_have_been_placed():
-    create = Boundary(shop, "create", failures=[*OUTAGES, REFUSED])
+def test_the_list_is_whole_or_said_to_have_failed():
+    listing = Boundary(shop, "list_items", failures=[*OUTAGES, REFUSED])
 
-    def passed(case):
-        return case.failure is not REFUSED and len(case.failed("create")) == 1
+    def tries_failed(case):
+        return len(case.failed("list_items"))
 
-    def the_shop_never_holds_another_order(case):
-        assert shop.orders in ({}, {"k1": "tea"})
+    def a_list_is_whole(case):
+        if not isinstance(case.result, ListFailed):
+            assert case.result == ["tea", "milk", "rice"]
 
-    def an_outage_that_passes_leaves_the_caller_with_the_order(case):
-        if passed(case):
-            assert case.result == "k1"
+    def an_outage_that_passes_does_no_harm(case):
+        if case.failure in OUTAGES and tries_failed(case) == 1:
+            assert not isinstance(case.result, ListFailed)
 
-    def an_order_the_caller_has_is_held_by_the_shop(case):
-        if case.result == "k1":
-            assert shop.orders == {"k1": "tea"}
+    def an_outage_that_stays_is_told(case):
+        if tries_failed(case) > 1:
+            assert isinstance(case.result, ListFailed)
 
-    def a_failure_that_stays_fails_the_order(case):
-        if case.failure is not None and not passed(case):
-            assert isinstance(case.result, OrderFailed)
-
-    def an_order_that_failed_but_is_held_is_said_to_be_uncertain(case):
-        if case.result != "k1" and shop.orders:
-            assert isinstance(case.result, OrderUncertain)
+    def a_refusal_is_told_and_not_tried_again(case):
+        if case.failure is REFUSED:
+            assert isinstance(case.result, ListFailed)
+            assert tries_failed(case) == 1
 
     check(
-        cases(order, [create], before=shop.orders.clear),
-        the_shop_never_holds_another_order,
-        an_outage_that_passes_leaves_the_caller_with_the_order,
-        an_order_the_caller_has_is_held_by_the_shop,
-        a_failure_that_stays_fails_the_order,
-        an_order_that_failed_but_is_held_is_said_to_be_uncertain,
+        cases(target, [listing]),
+        a_list_is_whole,
+        an_outage_that_passes_does_no_harm,
+        an_outage_that_stays_is_told,
+        a_refusal_is_told_and_not_tried_again,
     )
 ```
 
@@ -184,11 +183,7 @@ RUN = Boundary(
     failures=[
         exits(1),
         raises(FileNotFoundError),
-        raises(
-            lambda: subprocess.TimeoutExpired("rsync", 600),
-            answered=True,
-            when=runs("rsync"),
-        ),
+        raises(lambda: subprocess.TimeoutExpired("rsync", 600), when=runs("rsync")),
     ],
 )
 WRITE = Boundary(Path, "write_text", failures=[Failure("half written", half_written)])

@@ -5,15 +5,12 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Generator
 from types import SimpleNamespace
 
-import pytest
-
 from footfault import Boundary, cases, raises
 
 EACH_END = [["a", "b"], [], ["a"], ["a", "b"]]
 
 
-@pytest.mark.parametrize("answered", [False, True])
-def test_a_stream_ends_where_it_is_cut_short(answered: bool):
+def test_a_stream_ends_where_it_is_cut_short():
     closed: list[str] = []
 
     async def lines() -> AsyncIterator[str]:
@@ -30,7 +27,7 @@ def test_a_stream_ends_where_it_is_cut_short(answered: bool):
         assert closed == ["lines"]
         return got
 
-    ends = raises(StopAsyncIteration, answered=answered)
+    ends = raises(StopAsyncIteration)
     runs = cases(target, [Boundary(api, "lines", failures=[ends])], before=closed.clear)
 
     assert [case.result for case in runs] == EACH_END
