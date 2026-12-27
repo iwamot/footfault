@@ -322,7 +322,7 @@ After a failure, code does more: it retries, deletes what it made, or posts a no
 - **A call the code tries again** fails on every try, until the code gives up. With the run in which it fails once, that covers a retry that helps and one that does not.
 - **A clean-up or a note** fails in each way listed for its boundary. So does what the code does about that, and so on.
 
-There is nothing to ask for. Give those calls boundaries with failures, as any other. The same clean-up after another failure is not failed again, since the code takes no new path there.
+There is nothing to ask for. Give those calls boundaries with failures, as any other. Where the code took no new path, the call is failed only in the first way listed, so put the failure that matters most first.
 
 **Two calls that have nothing to do with each other do not fail together**, such as searches of two stores in turn. To test what is said when every search failed, search one store, or have a failure in `target` itself.
 

@@ -60,7 +60,7 @@ from weakref import ref
 
 from footfault._outside import Made, Outside, called, unwatch, watch
 from footfault._paths import Path as _Path
-from footfault._paths import Paths
+from footfault._paths import Paths, in_library
 
 _Wait = Literal["await", "enter", "enter async", "either", "future"]
 # A file, a line of it, and the function the line is in.
@@ -549,7 +549,8 @@ def cases(
     - Where it is another, such as a clean-up or a note saying the call
       failed, it is failed as well, in each way it can fail, when the run took
       the code down a path that no run before it had, or is the first to call
-      that boundary.
+      that boundary. After any other run that fails one call, it is failed in
+      the first way it can, and in the others if that takes a new path.
 
     This goes on from the runs it adds, so a run can fail any number of calls,
     and ends once no run takes a new path. Failures that have nothing to do
@@ -708,12 +709,18 @@ def _cases(
         for position, call in enumerate(happy.calls)
         for failure in call._ways
     )
-    while plans:
-        plan = plans.popleft()
+    # These come last, when the runs before them have shown most of the paths.
+    probes: deque[_Plan] = deque()
+    while plans or probes:
+        plan = plans.popleft() if plans else probes.popleft()
         case = Case[object](plan.starts[0].at, plan.starts[0].failure)
         case._starts = plan.starts
         case = run(case, plan)
-        plans.extend(_next_plans(plan, case, not case._paths <= paths, reached))
+        new_path = not case._paths <= paths
+        if new_path:
+            plans.extend(plan.left)
+        for following in _next_plans(plan, case, new_path, reached):
+            (probes if following.probe else plans).append(following)
         paths |= case._paths
         reached |= {_key(call) for call in case.calls}
         yield _shown(case)
@@ -748,9 +755,16 @@ def _next_plans(
             None,
         )
         if nth is None:
+            ways = [
+                _Plan(kept, at, [*plan.starts, _Start(at, failure)])
+                for failure in call._ways
+            ]
             if new_path or _key(call) not in reached:
-                for failure in call._ways:
-                    yield _Plan(kept, at, [*plan.starts, _Start(at, failure)])
+                yield from ways
+            elif ways and len(plan.starts) == 1:
+                # What failing it leads to can depend on what the code holds by
+                # then, which no path has told yet.
+                yield replace(ways[0], probe=True, left=tuple(ways[1:]))
             continue
         start = plan.starts[nth]
         if nth in tried or start.tries is not None or start.failure not in call._ways:
@@ -1063,30 +1077,21 @@ def _directories(*names: str) -> tuple[str, ...]:
 
 
 @cache
-def _installed() -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Where the libraries are, and where Python and footfault are."""
+def _python() -> tuple[str, ...]:
+    """Where Python and footfault are."""
     return (
-        _directories("purelib", "platlib"),
-        (
-            *_directories("stdlib", "platstdlib"),
-            str(Path(os.path.realpath(__file__)).parent) + os.sep,
-        ),
+        *_directories("stdlib", "platstdlib"),
+        str(Path(os.path.realpath(__file__)).parent) + os.sep,
     )
-
-
-def _others() -> tuple[str, ...]:
-    """Where the files that are not of the code under test or its tests are."""
-    libraries, python = _installed()
-    return (*libraries, *python, "<")
 
 
 def _whose(file: str) -> Literal["code", "library", "python"]:
     """Whose a file is; footfault's own counts as Python's."""
     path = os.path.realpath(file)
-    libraries, python = _installed()
-    if path.startswith(libraries):
+    # An installed file can be a link to one kept elsewhere.
+    if in_library(file) or in_library(path):
         return "library"
-    if path.startswith(python) or file.startswith("<"):
+    if path.startswith(_python()) or file.startswith("<"):
         return "python"
     return "code"
 
@@ -1307,7 +1312,7 @@ def _run(
             " that is not async, or do its work at the start of the target."
         )
     replaced = False
-    paths = Paths(_others())
+    paths = Paths((*_python(), "<"))
     try:
         with _replaced(boundaries, case):
             replaced = True
@@ -1403,6 +1408,10 @@ class _Plan:
     from_run: Case[object]
     at: int
     starts: list[_Start]
+    # Whether it fails a call that no new path led to, and the plans to fail that
+    # call in its other ways, for when this one takes a new path.
+    probe: bool = False
+    left: tuple[_Plan, ...] = ()
 
     @property
     def failure(self) -> Failure:

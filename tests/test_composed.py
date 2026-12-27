@@ -831,8 +831,8 @@ def test_what_other_tasks_do_about_a_failure_is_failed_too(sent: int):
         if len(case.failed_calls) > 1
     ]
 
-    # The second fetch that fails leads down no path that is new.
-    assert met == [(0, ("failed",)), (0, ("retrying",))]
+    assert [args for _, args in met] == [("failed",), ("retrying",)] * 2
+    assert [first == 0 for first, _ in met] == [True, True, False, False]
 
 
 def left_over(expected: Sequence[str], after: Sequence[str]) -> list[int]:

@@ -3,9 +3,21 @@ the exceptions it goes through."""
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Callable
 from types import CodeType
+
+# The folders that installers put libraries in, in any environment.
+_LIBRARIES = tuple(
+    f"{os.sep}{name}{os.sep}" for name in ("site-packages", "dist-packages")
+)
+
+
+def in_library(file: str) -> bool:
+    """Whether a file is where an installer puts those of a library."""
+    return any(folder in file for folder in _LIBRARIES)
+
 
 # A place in a file, and what happened there.
 Path = tuple[str, int, str, int]
@@ -62,23 +74,26 @@ class Paths:
     # What these call may be what the run has replaced, so they only note what
     # there is; whose the files are is settled after the run.
 
+    def _skips(self, file: str) -> bool:
+        return file.startswith(self._others) or in_library(file)
+
     def _line(self, code: CodeType, line: int) -> object:
-        if code.co_filename.startswith(self._others):
+        if self._skips(code.co_filename):
             return _MONITORING.DISABLE
         self.taken.add((code.co_filename, line, "line", 0))
         return None
 
     def _branch(self, code: CodeType, at: int, to: int) -> object:
-        if code.co_filename.startswith(self._others):
+        if self._skips(code.co_filename):
             return _MONITORING.DISABLE
         # Told apart by where it goes, within the code at this line.
         self.taken.add((code.co_filename, code.co_firstlineno, f"branch {at}", to))
         return None
 
     def _handled(self, code: CodeType, at: int, _: BaseException) -> None:
-        if not code.co_filename.startswith(self._others):
+        if not self._skips(code.co_filename):
             self.taken.add((code.co_filename, code.co_firstlineno, "handled", at))
 
     def _left(self, code: CodeType, at: int, _: BaseException) -> None:
-        if not code.co_filename.startswith(self._others):
+        if not self._skips(code.co_filename):
             self.taken.add((code.co_filename, code.co_firstlineno, "left", at))

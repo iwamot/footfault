@@ -298,12 +298,12 @@ def test_failing():
 
     assert tried(pytester, "-v") == [
         (
-            "test_it.py::test_tried: 4 runs, failing"
-            " SimpleNamespace.put x3, SimpleNamespace.undo x1"
+            "test_it.py::test_tried: 5 runs, failing"
+            " SimpleNamespace.put x4, SimpleNamespace.undo x2"
         ),
         (
-            "test_it.py::test_twice: 8 runs, failing"
-            " SimpleNamespace.put x6, SimpleNamespace.undo x2"
+            "test_it.py::test_twice: 10 runs, failing"
+            " SimpleNamespace.put x8, SimpleNamespace.undo x4"
         ),
         "test_it.py::test_only_answered: 1 run, failing nothing",
     ]

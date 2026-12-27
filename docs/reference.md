@@ -18,9 +18,11 @@ Yields a [`Case`](#case) after each run of `target`.
 **What the code does about a failure** is failed as well:
 
 - **A call it tries again** fails on every try in one more run, until the code gives up. After 100 tries the next is let through, as code that never gives up would not end. `str(case)` says so, and so does `pytest -v`. If the code does give up, but later than that, lower its number of tries in the test.
-- **Any other call**, such as a clean-up or a note about the failure, is failed in each way it can fail, when the run took the code down a path that no run before it had. The same clean-up after ten failures is failed after the first of them.
+- **Any other call**, such as a clean-up or a note about the failure, is failed in each way it can fail, when the run took the code down a path that no run before it had. When it did not, the call is failed only in the first way of its boundary's `failures` that can fail it, and in the others if that opens a new path. A run that fails two calls or more and took no new path has none of these calls failed.
 
-What the code does about those failures is failed in turn, until no run takes a new path. A path is told by the lines, branches, and exceptions the run went through in the code under test and its tests. Libraries are not followed: for code that is installed as one, the first run to call a boundary is what counts.
+What the code does about those failures is failed in turn, until no run takes a new path. A path is told by the lines, branches, and exceptions the run went through in the code under test and its tests. [Libraries](#what-is-a-library) are not followed: for code that is installed as one, the first run to call a boundary is what counts.
+
+**What can be missed.** Code can treat one kind of failure apart, and only in some state, such as closing a stream it has opened when the note fails with a timeout. If no path is new before that and the first of the `failures` does not open it either, no run gets there. So list the failure that matters most first.
 
 **Which calls those are.** The calls made after the failure are matched with those that the run without it made after the same point. What is left over was brought about by the failure. Calls are alike when they are to the same boundary and made from the same lines of the code, whatever their arguments. The calls of the task that met the failure are matched in order, and those of other tasks by their number. Where more calls are alike than were expected, as with a retry in a loop, the earlier ones are the added ones. A call left over is another try when it is like the one that failed. From then on, the tries are the calls like it that also have the arguments the first two had in common. Where the first two had the same arguments throughout, any call to the boundary with those is a try, from whatever line, as the last one after a loop is. A call with no arguments is a try only from the same lines.
 
@@ -36,6 +38,13 @@ What the code does about those failures is failed in turn, until no run takes a 
 | `RuntimeError` | Another run is going on in the process, or other tools have taken every place that [`sys.monitoring`](https://docs.python.org/3/library/sys.monitoring.html) has. |
 
 A call to `cases` that is never looped over runs nothing, and gives a `RuntimeWarning`.
+
+### What is a library
+
+Python's own files, and those in a folder named `site-packages` or `dist-packages`, in any environment. The rest is the code under test and its tests, which includes:
+
+- **what is installed as editable**, as with `pip install -e` or `uv sync` in a project: its files stay where they are. The project under test is often installed so. Another library installed so is followed too, which makes more runs.
+- **what is copied elsewhere**, as with `pip install --target vendor`.
 
 ## `check(runs, *promises)`
 

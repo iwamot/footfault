@@ -861,11 +861,11 @@ def test_a_long_run_tells_the_note_a_failure_brought_about_from_its_other_calls(
 
     runs = cases(target, [read, note])
 
-    # The note is failed once, as the later runs take no path that is new.
+    # The note is failed after each, as it can fail in one way.
     assert [failed_at(r) for r in runs] == [
         [],
         *([at] for at in range(250)),
-        [0, 250],
+        *([at, 250] for at in range(250)),
     ]
 
 
