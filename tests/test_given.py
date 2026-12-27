@@ -128,28 +128,26 @@ async def every(api: SimpleNamespace) -> object:
     return [*done, await read_twice(api), await retried(api)]
 
 
-def bad(*, answered: bool = False) -> Failure:
-    return returns("bad", lambda: "bad", answered=answered)
+def bad() -> Failure:
+    return returns("bad", lambda: "bad")
 
 
-def refused(*, answered: bool = False) -> Failure:
-    return raises(Refused, answered=answered)
+def refused() -> Failure:
+    return raises(Refused)
 
 
 @pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize("make", [refused, bad])
-@pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize(
     "use", [apart, together, as_tasks, retried, read_twice, left_early, every]
 )
 def test_a_function_that_gives_a_coroutine_or_a_stream_fails_as_an_async_one(
     use: Callable[[SimpleNamespace], Coroutine[object, object, object]],
-    make: Callable[..., Failure],
-    answered: bool,
+    make: Callable[[], Failure],
 ):
     def runs(wrap: Callable[[Callable[..., object]], object]) -> list[object]:
         service = Service(wrap)
-        failure = make(answered=answered)
+        failure = make()
         boundaries = [
             Boundary(service.api, name, failures=[failure])
             for name in ("send", "read", "note")
@@ -241,14 +239,14 @@ class Request(Coroutine[object, object, str]):
 
 @pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize(
-    ("way", "left"),
+    ("way", "done"),
     [("await", ["sent"]), ("task", ["sent"]), ("enter", ["sent", "closed"])],
 )
 @pytest.mark.parametrize(
     ("make", "gives"), [(refused, "refused"), (bad, "bad")], ids=["raises", "returns"]
 )
-def test_a_request_whose_answer_is_lost_is_sent_however_the_code_waits_for_it(
-    way: str, left: list[str], make: Callable[..., Failure], gives: str
+def test_a_request_fails_unsent_however_the_code_waits_for_it(
+    way: str, done: list[str], make: Callable[[], Failure], gives: str
 ):
     log: list[str] = []
     api = SimpleNamespace(get=lambda: Request(log))
@@ -264,15 +262,15 @@ def test_a_request_whose_answer_is_lost_is_sent_however_the_code_waits_for_it(
         except Refused:
             return "refused"
 
-    boundary = Boundary(api, "get", failures=[make(answered=True)])
+    boundary = Boundary(api, "get", failures=[make()])
     runs = [
         (case.result, list(log)) for case in cases(target, [boundary], before=log.clear)
     ]
 
-    assert runs == [("real", left), (gives, left)]
+    assert runs == [("real", done), (gives, [])]
 
 
-def test_a_request_whose_answer_is_lost_can_be_cancelled():
+def test_a_request_that_hangs_can_be_cancelled():
     log: list[str] = []
     api = SimpleNamespace(get=lambda: Request(log))
 
@@ -291,13 +289,16 @@ def test_a_request_whose_answer_is_lost_can_be_cancelled():
         (ended,) = await asyncio.gather(asking, return_exceptions=True)
         return type(ended)
 
+    async def hang() -> None:
+        await asyncio.Event().wait()
+
     runs: list[object] = []
-    boundary = Boundary(api, "get", failures=[refused(answered=True)])
+    boundary = Boundary(api, "get", failures=[Failure("hangs", hang)])
     for case in cases(cancelling, [boundary]):
         runs.append(case.result)
 
     assert runs == ["real", asyncio.CancelledError]
-    assert log == ["sent", "sent"]
+    assert log == ["sent"]
 
 
 class Lines:
@@ -334,9 +335,8 @@ class Calling:
 HELD = ["function", "partial", "object", "decorated"]
 
 
-@pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("held", HELD)
-def test_each_step_of_a_generator_fails_on_its_own(held: str, answered: bool):
+def test_each_step_of_a_generator_fails_on_its_own(held: str):
     lines = Lines(held)
 
     def target() -> object:
@@ -362,7 +362,7 @@ def test_each_step_of_a_generator_fails_on_its_own(held: str, answered: bool):
             except Refused:
                 return [*read, "refused"]
 
-    boundary = Boundary(lines.api, "lines", failures=[refused(answered=answered)])
+    boundary = Boundary(lines.api, "lines", failures=[refused()])
     runs = [
         (case.result, [call.step for call in case.calls], lines.log[-1])
         for case in cases(one_by_one, [boundary], before=lines.log.clear)
@@ -570,20 +570,15 @@ async def lent_async(log: list[str]) -> AsyncGenerator[str]:
 
 @pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize("name", ["connect", "connect_async"])
-@pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("how", ["raises", "returns", "returns one to enter"])
-def test_what_is_entered_later_fails_as_it_is_entered(
-    how: str, answered: bool, name: str
-):
+def test_what_is_entered_later_fails_as_it_is_entered(how: str, name: str):
     connecting = Connecting()
     log = connecting.log
     lend = lent if name == "connect" else lent_async
     failure = {
-        "raises": lambda: refused(answered=answered),
-        "returns": lambda: bad(answered=answered),
-        "returns one to enter": lambda: returns(
-            "lent", lambda: lend(log), answered=answered
-        ),
+        "raises": refused,
+        "returns": bad,
+        "returns one to enter": lambda: returns("lent", lambda: lend(log)),
     }[how]()
     fails, leaves = {
         "raises": ("refused", []),
@@ -612,12 +607,11 @@ def test_what_is_entered_later_fails_as_it_is_entered(
     ]
 
     real = ["opened", "closed"]
-    failed = [*(real if answered else []), *leaves]
     assert runs == [
         (["real", "real"], real * 2),
-        ([fails, "real"], failed + real),
-        (["real", fails], real + failed),
-        ([fails, fails], failed * 2),
+        ([fails, "real"], leaves + real),
+        (["real", fails], real + leaves),
+        ([fails, fails], leaves * 2),
     ]
 
 
@@ -646,8 +640,7 @@ def test_what_is_entered_in_place_of_an_answer_can_keep_an_exception_in():
 
 
 @pytest.mark.filterwarnings("error")
-@pytest.mark.parametrize("answered", [False, True])
-def test_a_request_fails_where_it_is_awaited(answered: bool):
+def test_a_request_fails_where_it_is_awaited():
     log: list[str] = []
     api = SimpleNamespace(get=lambda: Request(log))
 
@@ -655,22 +648,20 @@ def test_a_request_fails_where_it_is_awaited(answered: bool):
         got = await asyncio.gather(api.get(), api.get(), return_exceptions=True)
         return [repr(each) for each in got]
 
-    boundary = Boundary(api, "get", failures=[refused(answered=answered)])
+    boundary = Boundary(api, "get", failures=[refused()])
     runs = [
         (case.result, len(log)) for case in cases(target, [boundary], before=log.clear)
     ]
 
-    sent = 2 if answered else 1
     assert runs == [
         (["'real'", "'real'"], 2),
-        (["Refused()", "'real'"], sent),
-        (["'real'", "Refused()"], sent),
-        (["Refused()", "Refused()"], 2 if answered else 0),
+        (["Refused()", "'real'"], 1),
+        (["'real'", "Refused()"], 1),
+        (["Refused()", "Refused()"], 0),
     ]
 
 
-@pytest.mark.parametrize("answered", [False, True])
-def test_a_future_whose_answer_is_lost_is_still_a_future(answered: bool):
+def test_a_call_that_gives_a_future_fails_as_it_is_called():
     async def target() -> object:
         try:
             given = api.start()
@@ -688,12 +679,12 @@ def test_a_future_whose_answer_is_lost_is_still_a_future(answered: bool):
         return future
 
     api = SimpleNamespace(start=start)
-    boundary = Boundary(api, "start", failures=[refused(answered=answered)])
+    boundary = Boundary(api, "start", failures=[refused()])
 
     assert [case.result for case in cases(target, [boundary])] == [
         ("'real'", [True]),
-        # The work of a future starts with the call, which so can fail itself.
-        ("Refused()", [True]) if answered else "refused as it is called",
+        # The work of a future starts with the call.
+        "refused as it is called",
     ]
 
 

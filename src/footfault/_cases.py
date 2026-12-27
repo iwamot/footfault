@@ -16,7 +16,6 @@ from collections import Counter, deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
-    Awaitable,
     Callable,
     Coroutine,
     Generator,
@@ -62,7 +61,7 @@ from footfault._outside import Made, Outside, called, unwatch, watch
 from footfault._paths import Path as _Path
 from footfault._paths import Paths, in_library
 
-_Wait = Literal["await", "enter", "enter async", "either", "future"]
+_Wait = Literal["await", "enter", "enter async", "either"]
 # A file, a line of it, and the function the line is in.
 _Line = tuple[str, int, str]
 # Py_TPFLAGS_IMMUTABLETYPE: a type whose attributes cannot be set.
@@ -77,10 +76,6 @@ class Failure:
     """
     One way a call fails: `act` stands in for the call when it fails.
 
-    An answered failure lets the call be answered before `act` stands in
-    for what it gives back, as when a service does what it was asked and
-    its answer is lost on the way back.
-
     A failure with `when` is one only of the calls it holds for, as of one
     program among those a function runs. It is called with the arguments of
     each call, and the others neither fail nor get a run of their own.
@@ -88,17 +83,15 @@ class Failure:
 
     label: str
     act: Callable[..., object]
-    answered: bool = False
     when: Callable[..., object] | None = None
 
     def __str__(self) -> str:
-        return f"{self.label} after answering" if self.answered else self.label
+        return self.label
 
 
 def raises(
     make: Callable[[], BaseException],
     *,
-    answered: bool = False,
     when: Callable[..., object] | None = None,
 ) -> Failure:
     """
@@ -107,8 +100,6 @@ def raises(
     Args:
         make (Callable[[], BaseException]): Builds a fresh exception each
             time the call fails.
-        answered (bool): Answer the call first, then raise in place of
-            what it gives back. An answer that raises raises that instead.
         when (Callable[..., object] | None): Fail only the calls it holds
             for. It is called with their arguments.
 
@@ -135,14 +126,13 @@ def raises(
                 f" {make.__name__}(...))`."
             )
         raise
-    return Failure(label, act, answered, when)
+    return Failure(label, act, when)
 
 
 def returns(
     label: str,
     make: Callable[[], object],
     *,
-    answered: bool = False,
     when: Callable[..., object] | None = None,
 ) -> Failure:
     """
@@ -152,9 +142,6 @@ def returns(
         label (str): How the failure is named in a case.
         make (Callable[[], object]): Builds what the call returns when it
             fails, or what a stream gives in place of its item.
-        answered (bool): Answer the call first, then return what `make`
-            builds in place of what it gives back. An answer that raises
-            raises that instead.
         when (Callable[..., object] | None): Fail only the calls it holds
             for. It is called with their arguments.
 
@@ -164,7 +151,7 @@ def returns(
     Returns:
         Failure: The failure.
     """
-    return Failure(label, _Builds(make), answered, when)
+    return Failure(label, _Builds(make), when)
 
 
 @dataclass(frozen=True, eq=False)
@@ -1932,38 +1919,33 @@ def _stand_in(
         args = (*bound_to, *args[unrecorded:])
         at = _record(case, boundary, args, kwargs)
         failure = case.calls[at].failure
-        if failure is not None and not failure.answered:
-            given = None
-            waits = _planned_wait(case, at)
-        else:
-            given = answer(*args, **kwargs)
-            waits = _waits_for(given)
         if failure is None:
+            given = answer(*args, **kwargs)
             if inspect.isasyncgen(given) and _taken_back(case, at):
                 return streaming(lambda *_, **__: given)(*args, **kwargs)
             if _is_generator(given) and _taken_back(case, at):
                 return iterating(lambda *_, **__: given)(*args, **kwargs)
-        if waits is not None and _does_nothing_yet(given):
-            case._waits[at] = waits
-        if failure is None:
+            waits = _waits_for(given)
+            if waits is not None:
+                case._waits[at] = waits
             return given
+        waits = _planned_wait(case, at)
         if waits is None:
             return _failed(case, failure, args, kwargs)
+        case._waits[at] = waits
 
         def act() -> object:
             __tracebackhide__ = True
             return _failed(case, failure, args, kwargs)
 
-        return _failing_later(waits, given, act)
+        return _failing_later(waits, act)
 
     async def call_async(*args: object, **kwargs: object) -> object:
         __tracebackhide__ = True
         args = (*bound_to, *args[unrecorded:])
         failure = case.calls[_record(case, boundary, args, kwargs)].failure
-        if failure is None or failure.answered:
-            given = await _resolved(answer(*args, **kwargs))
-            if failure is None:
-                return given
+        if failure is None:
+            return await _resolved(answer(*args, **kwargs))
         return await _resolved(_failed(case, failure, args, kwargs))
 
     def streaming(
@@ -2250,47 +2232,29 @@ def _is_generator(given: object) -> bool:
 
 
 def _waits_for(given: object) -> _Wait | None:
-    """How code waits for `given`, if it does."""
+    """How code waits for `given`, if that leaves all its work until then, as
+    a future, say, does not."""
     if type(given) is _CONTEXT:
         return "enter"
     if type(given) is _ASYNC_CONTEXT:
         return "enter async"
-    if not inspect.isawaitable(given):
+    if not isinstance(given, Coroutine):
         return None
-    if asyncio.isfuture(given):
-        return "future"
     return "either" if isinstance(given, AbstractAsyncContextManager) else "await"
 
 
-def _does_nothing_yet(given: object) -> bool:
-    """Whether what a call gave leaves all its work until the code waits, as
-    a future, say, does not. None stands for what a failed call would give."""
-    return (
-        given is None
-        or isinstance(given, Coroutine)
-        or type(given) in (_CONTEXT, _ASYNC_CONTEXT)
-    )
-
-
-def _failing_later(waits: _Wait, given: object, act: Callable[[], object]) -> object:
-    """What fails with `act` once the code waits for it, after `given`, the
-    answer, where there is one."""
+def _failing_later(waits: _Wait, act: Callable[[], object]) -> object:
+    """What fails with `act` once the code waits for it."""
     if waits == "enter":
-        return _Entered(cast("AbstractContextManager[object] | None", given), act)
-    entered = cast("AbstractAsyncContextManager[object] | None", given)
+        return _Entered(act)
     if waits == "enter async":
-        return _EnteredAsync(entered, act)
-    failing = _then(cast("Awaitable[object] | None", given), act)
-    if waits == "either":
-        return _Either(entered, act, failing)
-    return asyncio.ensure_future(failing) if waits == "future" else failing
+        return _EnteredAsync(act)
+    failing = _awaited(act)
+    return _Either(act, failing) if waits == "either" else failing
 
 
-async def _then(given: Awaitable[object] | None, act: Callable[[], object]) -> object:
-    """Wait for the answer to be given, if any, then fail in its place."""
+async def _awaited(act: Callable[[], object]) -> object:
     __tracebackhide__ = True
-    if given is not None:
-        await given
     return await _resolved(act())
 
 
@@ -2298,20 +2262,12 @@ class _Entered:
     """Fails as it is entered. Where the failure gives something to enter in
     its place, that is entered."""
 
-    def __init__(
-        self,
-        given: AbstractContextManager[object] | None,
-        act: Callable[[], object],
-    ) -> None:
-        self._given = given
+    def __init__(self, act: Callable[[], object]) -> None:
         self._act = act
         self._within = ExitStack[bool | None]()
 
     def __enter__(self) -> object:
         __tracebackhide__ = True
-        if self._given is not None:
-            with self._given:
-                pass
         instead = self._act()
         if isinstance(instead, AbstractContextManager):
             return self._within.enter_context(instead)
@@ -2329,20 +2285,12 @@ class _Entered:
 class _EnteredAsync:
     """What `_Entered` is, for `async with`."""
 
-    def __init__(
-        self,
-        given: AbstractAsyncContextManager[object] | None,
-        act: Callable[[], object],
-    ) -> None:
-        self._given = given
+    def __init__(self, act: Callable[[], object]) -> None:
         self._act = act
         self._within = AsyncExitStack[bool | None]()
 
     async def __aenter__(self) -> object:
         __tracebackhide__ = True
-        if self._given is not None:
-            async with self._given:
-                pass
         instead = await _resolved(self._act())
         if isinstance(instead, AbstractAsyncContextManager):
             return await self._within.enter_async_context(instead)
@@ -2362,12 +2310,9 @@ class _Either(_EnteredAsync, Coroutine[object, object, object]):
     of aiohttp. `failing` is what to await."""
 
     def __init__(
-        self,
-        given: AbstractAsyncContextManager[object] | None,
-        act: Callable[[], object],
-        failing: Coroutine[object, object, object],
+        self, act: Callable[[], object], failing: Coroutine[object, object, object]
     ) -> None:
-        super().__init__(given, act)
+        super().__init__(act)
         self._failing = failing
 
     async def __aenter__(self) -> object:

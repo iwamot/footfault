@@ -94,10 +94,7 @@ def test_the_test_in_the_guide_passes_and_fails_once_the_code_is_broken(
     pytester: pytest.Pytester,
 ):
     (test,) = blocks(GUIDE, "python")
-    broken = test.replace("            tried.append(name)\n", "").replace(
-        '            store.put(name, b"...")\n',
-        '            store.put(name, b"...")\n            tried.append(name)\n',
-    )
+    broken = test.replace("            store.delete(name)\n", "            pass\n")
     assert broken != test
 
     pytester.makepyfile(test_guide=test)
@@ -108,7 +105,7 @@ def test_the_test_in_the_guide_passes_and_fails_once_the_code_is_broken(
     passed.assert_outcomes(passed=1)
     failed.assert_outcomes(failed=1)
     failed.stdout.fnmatch_lines(
-        ["*call #0 to Store.put('report', b'...') failing with * after answering"]
+        ["*call #1 to Store.put('index', b'...') failing with TimeoutError()"]
     )
 
 
