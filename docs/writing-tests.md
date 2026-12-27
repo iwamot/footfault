@@ -326,7 +326,7 @@ After a failure, code does more: it retries, deletes what it made, or posts a no
 
 There is nothing to ask for. Give those calls boundaries with failures, as any other. Where the code took no new path, the call is failed only in the first way listed, so put the failure that matters most first.
 
-**Calls that have nothing to do with each other** fail together when they are to one boundary, such as searches of several stores in turn. One more run fails all of them, and shows what is said when every search failed. So a promise about `case.failure` alone can break there: look at `case.failed_calls`.
+**Calls that have nothing to do with each other** fail together when they are to one boundary, such as searches of several stores in turn. One more run fails all of them, and shows what is said when every search failed. If the code stops when the first fails, that one succeeds and those after it fail. So a promise about `case.failure` alone can break there: look at `case.failed_calls`.
 
 **Calls to different boundaries do not fail together** unless one was made because the other failed. To test what happens when both services are down, have one of them fail in `target` itself. [What else can be missed.](reference.md#casestarget-boundaries--before-real_threadsfalse)
 

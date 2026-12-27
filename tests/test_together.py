@@ -121,6 +121,86 @@ def test_a_way_that_ends_the_calls_is_passed_over_for_one_that_does_not():
     ]
 
 
+def test_calls_after_one_the_code_cannot_do_without_fail_together():
+    api = service()
+
+    def target() -> str:
+        try:
+            api.search("a")
+        except (Refused, TimeoutError):
+            return "failed"
+        found: list[str] = []
+        for name in ("b", "c"):
+            with contextlib.suppress(Refused, TimeoutError):
+                found.append(api.search(name))
+        if not found:
+            return "alone"
+        return "found"
+
+    assert failed(target, api, [REFUSED, TIMED_OUT]) == [
+        *each_alone(0, 1),
+        every_one(0)[1:],
+        every_one(1)[1:],
+    ]
+
+
+def test_each_way_fails_the_calls_from_the_first_that_the_code_goes_on_after_it():
+    api = service()
+
+    def target() -> str:
+        found: list[str] = []
+        for name in STORES:
+            try:
+                found.append(api.search(name))
+            except TimeoutError:
+                pass
+            except Refused:
+                if name == "a":
+                    return "failed"
+        if not found:
+            return "nothing"
+        return "found"
+
+    # The way that fails the most of them comes first.
+    assert failed(target, api, [REFUSED, TIMED_OUT]) == [
+        *each_alone(0, 1),
+        every_one(1),
+        every_one(0)[1:],
+    ]
+
+
+def test_the_way_listed_first_comes_first_though_it_is_tried_again():
+    api = service()
+
+    def target() -> None:
+        for name in STORES:
+            for _ in range(2):
+                try:
+                    api.search(name)
+                except Refused:
+                    continue
+                except TimeoutError:
+                    pass
+                break
+
+    assert failed(target, api, [REFUSED, TIMED_OUT])[-1] == [
+        (name, 0) for name in STORES for _ in range(2)
+    ]
+
+
+def test_the_last_call_alone_is_not_failed_again():
+    api = service()
+
+    def target() -> None:
+        with contextlib.suppress(Refused):
+            api.search("a")
+            api.search("b")
+            with contextlib.suppress(Refused):
+                api.search("c")
+
+    assert failed(target, api, [REFUSED]) == each_alone(0)
+
+
 def test_calls_from_different_lines_fail_together():
     api = service()
 

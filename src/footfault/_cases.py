@@ -283,7 +283,7 @@ class _Start:
     at: int
     failure: Failure
     tries: _Tries | None = None
-    # How many calls the run with nothing failing made that this can fail.
+    # How many calls from it on this can fail, of the run with nothing failing.
     every: int = 0
 
     @property
@@ -567,10 +567,9 @@ def cases(
     and ends once no run takes a new path.
 
     Calls that have nothing to do with each other are failed together only
-    when they are to one boundary. Where the first run called it several times,
-    and the code goes on to the others after the first of them fails, one more
-    run fails them all, in the first way after which it does, and in the others
-    if that takes a new path.
+    when they are to one boundary. Where the code goes on to others after one fails,
+    one more run fails the first call after which it does and every one after
+    it, in one way, and in the others if that takes a new path.
 
     Each case is yielded as soon as its run ends, so state the run left
     behind can be checked before the next run starts.
@@ -725,16 +724,16 @@ def _cases(
         for position, call in enumerate(happy.calls)
         for failure in call._ways
     )
-    # These come last, when the runs before them have shown most of the paths: the
-    # calls that go on when the first of them fails, by where that is, with the
-    # failures after which they do; and what no new path led to.
-    together: dict[int, list[_Plan]] = {}
+    # These come last, when the runs before them have shown most of the paths: those
+    # that fail the calls the code goes on to after a failure, by where the calls
+    # that can meet it are; and what no new path led to.
+    together: dict[tuple[int, ...], list[_Plan]] = {}
     probes: deque[_Plan] = deque()
     while plans or together or probes:
         if plans:
             plan = plans.popleft()
         elif together:
-            first, *left = together.pop(min(together))
+            first, *left = _most_of_each_way(together.pop(min(together)))
             plan = replace(first, left=tuple(left))
         else:
             plan = probes.popleft()
@@ -746,22 +745,23 @@ def _cases(
             plans.extend(plan.left)
         for following in _next_plans(plan, case, new_path, reached):
             (probes if following.probe else plans).append(following)
-        every = _every(happy, plan, case)
-        if every is not None:
-            together.setdefault(every.at, []).append(every)
+        for alike, every in _every(happy, plan, case):
+            together.setdefault(alike, []).append(every)
         paths |= case._paths
         reached |= {_key(call) for call in case.calls}
         yield _shown(case)
         del case
 
 
-def _every(happy: Case[object], plan: _Plan, case: Case[object]) -> _Plan | None:
-    """The run that fails every call to a boundary, where `case`, in which the first
-    of them failed, went on to others the code would have made anyway. Where it did
-    not, failing them all changes nothing."""
+def _every(
+    happy: Case[object], plan: _Plan, case: Case[object]
+) -> Iterator[tuple[tuple[int, ...], _Plan]]:
+    """The run that fails the call `case` failed and every one to the boundary after
+    it, where the code went on to others it would have made anyway, with where all
+    those alike are. Where it did not, failing them too changes nothing."""
     start = plan.starts[0]
     if len(plan.starts) > 1 or start.every:
-        return None
+        return
 
     def alike(calls: Sequence[Call]) -> list[int]:
         return [
@@ -771,21 +771,39 @@ def _every(happy: Case[object], plan: _Plan, case: Case[object]) -> _Plan | None
         ]
 
     planned = alike(happy.calls)
-    if planned[0] != start.at or len(planned) == 1:
-        return None
+    if planned[-1] == start.at:
+        return
     brought_about = _brought_about(plan.from_run, case, plan.at)
     if start.tries is None and any(
         _made_at(case.calls[at]) == _made_at(case.calls[start.at])
         for at in brought_about
     ):
         # The run in which every try fails tells whether it goes on.
-        return None
+        return
     if not any(
         at > plan.at and at not in brought_about and case.calls[at].failure is None
         for at in alike(case.calls)
     ):
-        return None
-    return _Plan(happy, start.at, [replace(start, tries=None, every=len(planned))])
+        return
+    every = sum(at >= start.at for at in planned)
+    yield (
+        tuple(planned),
+        _Plan(happy, start.at, [replace(start, tries=None, every=every)]),
+    )
+
+
+def _most_of_each_way(plans: Sequence[_Plan]) -> list[_Plan]:
+    """The plan that fails the most calls for each way they fail, those that fail
+    more of them first, and of those that fail as many, the way listed first."""
+
+    def order(plan: _Plan) -> tuple[int, int]:
+        ways = plan.from_run.calls[plan.at]._ways
+        return plan.at, ways.index(plan.failure)
+
+    most: dict[int, _Plan] = {}
+    for plan in sorted(plans, key=order):
+        most.setdefault(id(plan.failure), plan)
+    return list(most.values())
 
 
 def _next_plans(
