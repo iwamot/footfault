@@ -10,32 +10,40 @@ Each is a whole file: save it, and run it with pytest. In each, a promise is a f
 
 The service is a class with a method for each thing it does, behind `httpx.MockTransport`. The client's own code all runs, and each method is a boundary of its own.
 
-A call that fails is tried again, so each outage fails it once in one run, and on every try in another. The promises say what holds when an outage passes, and what holds when it stays.
+A call that fails is tried again, so each outage fails it once in one run, and on every try in another. The promises say what holds when an outage passes, and what holds when it stays. In one of the outages the order is placed, and only the answer is missing: that failure is [written by hand](writing-tests.md#write-a-failure-of-your-own).
 
 ```python
 import json
 
 import httpx
 
-from footfault import Boundary, cases, check, raises, returns
+from footfault import Boundary, Failure, cases, check, raises, returns
 
 
 class OrderFailed(Exception):
     """The order was not placed."""
 
 
+class OrderUncertain(OrderFailed):
+    """The order may have been placed."""
+
+
 def place(client, key, item):
-    """Place an order, in up to three tries."""
+    """Place an order, in up to three tries. The key makes them count once."""
+    lost = False
     for _ in range(3):
         try:
             answer = client.post("/orders", json={"key": key, "item": item})
+        except httpx.ConnectError:
+            continue
         except httpx.TransportError:
+            lost = True
             continue
         if answer.status_code == 201:
             return answer.json()["id"]
         if answer.status_code < 500:
             break
-    raise OrderFailed
+    raise OrderUncertain if lost else OrderFailed
 
 
 class Shop:
@@ -66,16 +74,25 @@ def order():
         return error
 
 
+# Got before the runs replace it.
+create = shop.create
+
+
+def placed_with_no_answer(**order):
+    create(**order)
+    raise httpx.ReadTimeout("timed out")
+
+
 REFUSED = returns("400", lambda: httpx.Response(400))
 OUTAGES = [
     raises(lambda: httpx.ConnectError("refused")),
-    raises(lambda: httpx.ReadTimeout("timed out")),
+    Failure("placed, with no answer", placed_with_no_answer),
     returns("503", lambda: httpx.Response(503)),
 ]
 
 
-def test_an_order_is_placed_or_said_to_have_failed():
-    create = Boundary(shop, "create", failures=[*OUTAGES, REFUSED])
+def test_an_order_gets_through_or_says_whether_it_may_have_been_placed():
+    creating = Boundary(shop, "create", failures=[*OUTAGES, REFUSED])
 
     def passed(case):
         return case.failure is not REFUSED and len(case.failed("create")) == 1
@@ -95,17 +112,17 @@ def test_an_order_is_placed_or_said_to_have_failed():
         if case.failure is not None and not passed(case):
             assert isinstance(case.result, OrderFailed)
 
-    def an_order_that_failed_is_not_held(case):
-        if isinstance(case.result, OrderFailed):
-            assert shop.orders == {}
+    def an_order_that_failed_but_is_held_is_said_to_be_uncertain(case):
+        if case.result != "k1" and shop.orders:
+            assert isinstance(case.result, OrderUncertain)
 
     check(
-        cases(order, [create], before=shop.orders.clear),
+        cases(order, [creating], before=shop.orders.clear),
         the_shop_never_holds_another_order,
         an_outage_that_passes_leaves_the_caller_with_the_order,
         an_order_the_caller_has_is_held_by_the_shop,
         a_failure_that_stays_fails_the_order,
-        an_order_that_failed_is_not_held,
+        an_order_that_failed_but_is_held_is_said_to_be_uncertain,
     )
 ```
 

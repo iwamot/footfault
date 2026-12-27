@@ -53,13 +53,13 @@ class Store:
 
 def save_report(store):
     """Store the report and its index. True means both are stored, False neither."""
-    stored = []
+    tried = []
     try:
         for name in ("report", "index"):
+            tried.append(name)
             store.put(name, b"...")
-            stored.append(name)
     except OSError:
-        for name in stored:
+        for name in tried:
             store.delete(name)
         return False
     return True

@@ -102,6 +102,36 @@ async def hang(*args, **kwargs):
 Failure("hangs", hang)
 ```
 
+**It can do all of the work, and give no answer,** as when a request times out after the service did what it asked. Think of this one where doing the work twice, or saying that it was not done, would matter. Call the real function, and then raise:
+
+```python
+create = shop.create
+
+
+def created_with_no_answer(*args, **kwargs):
+    create(*args, **kwargs)
+    raise TimeoutError
+
+
+Boundary(shop, "create", failures=[Failure("created, with no answer", created_with_no_answer)])
+```
+
+For an async call, await it:
+
+```python
+send = client.send
+
+
+async def sent_with_no_answer(*args, **kwargs):
+    await send(*args, **kwargs)
+    raise TimeoutError
+
+
+Boundary(client, "send", failures=[Failure("sent, with no answer", sent_with_no_answer)])
+```
+
+Get the function before the runs, as here. During a run `shop.create` is the boundary, so calling that from the failure would be one more call to fail.
+
 **It can also change what the other side holds,** as someone else may do while the call fails. Here a download is cut off, and the object is replaced before the code tries again:
 
 ```python

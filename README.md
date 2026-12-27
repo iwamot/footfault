@@ -191,6 +191,7 @@ In a study of failures that took distributed systems down, "the majority of cata
 - **Something left open** when the code stops early because a later call failed. ([collmbo#1313](https://github.com/iwamot/collmbo/pull/1313))
 - **One failure taken for another**: a dropped connection was taken to mean that a credential was revoked, and the credential was deleted. ([collmbo#1315](https://github.com/iwamot/collmbo/pull/1315), [collmbo#1320](https://github.com/iwamot/collmbo/pull/1320))
 - **A failure reported as an answer**: "nothing found", when every search had failed. ([collmbo#1316](https://github.com/iwamot/collmbo/pull/1316)) A command that could not read its files exited with the code for "found something". ([uv-override-prune#515](https://github.com/iwamot/uv-override-prune/pull/515))
+- **Something else done where a retry was due**: when closing a message with a failure note timed out, the note was posted anew rather than the close tried again, so it could be there twice. ([cobito#76](https://github.com/iwamot/cobito/pull/76))
 - **Something left half done**: a write that stopped partway, as on a full disk, left a file cut short. ([uv-override-prune#496](https://github.com/iwamot/uv-override-prune/pull/496))
 - **A failure that escapes** from a clean-up step, after the work itself went through.
 
