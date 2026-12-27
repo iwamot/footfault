@@ -67,7 +67,7 @@ The run with nothing failing called none of the patched functions that have `fai
 
 | Cause | What to do |
 |---|---|
-| The code took the function before the test, and keeps it in a list, a dict, a default argument, or a `functools.partial` | Make that in [a function given as `args`](reference.md#what-the-target-is-called-with), or patch a call made further in |
+| The code took the function before the test, and keeps it in a list, a dict, a default argument, or a `functools.partial` | Make that in [a function given as `args` or `kwargs`](reference.md#what-the-target-is-called-with), or patch a call made further in |
 | The code copies or pickles the client | Patch the method of its class |
 | The library makes a class for each client, as boto3 does | Patch the method of the client the code uses, or `botocore.client.BaseClient._make_api_call` |
 | The call is made in another process | Patch the call that starts the process |
