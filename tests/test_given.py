@@ -177,7 +177,7 @@ def test_a_function_that_gives_a_coroutine_or_a_stream_fails_as_an_async_one(
             for result in run(
                 lambda: use(service.api),
                 patches,
-                before=service.reached.clear,
+                reset=[service.reached.clear],
             )
         ]
 
@@ -280,7 +280,7 @@ def test_a_request_fails_unsent_however_the_code_waits_for_it(
     patch = Patch(api.get, failures=[make()])
     runs = [
         (result.return_value, list(log))
-        for result in run(target, [patch], before=log.clear)
+        for result in run(target, [patch], reset=[log.clear])
     ]
 
     assert runs == [("real", done), (gives, [])]
@@ -381,7 +381,7 @@ def test_each_step_of_a_generator_fails_on_its_own(held: str):
     patch = Patch(lines.api.lines, failures=[refused()])
     runs = [
         (result.return_value, [step_of(call) for call in result.calls()], lines.log[-1])
-        for result in run(one_by_one, [patch], before=lines.log.clear)
+        for result in run(one_by_one, [patch], reset=[lines.log.clear])
     ]
 
     assert runs == [
@@ -623,7 +623,7 @@ def test_what_is_entered_later_fails_as_it_is_entered(how: str, name: str):
     patch = Patch(getattr(connecting.api, name), failures=[failure])
     runs = [
         (result.return_value, list(log))
-        for result in run(target, [patch], before=log.clear)
+        for result in run(target, [patch], reset=[log.clear])
     ]
 
     real = ["opened", "closed"]
@@ -671,7 +671,7 @@ def test_a_request_fails_where_it_is_awaited():
     patch = Patch(api.get, failures=[refused()])
     runs = [
         (result.return_value, len(log))
-        for result in run(target, [patch], before=log.clear)
+        for result in run(target, [patch], reset=[log.clear])
     ]
 
     assert runs == [

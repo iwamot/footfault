@@ -110,7 +110,7 @@ def test_the_test_in_the_guide_passes_and_fails_once_the_code_is_broken(
 
 
 def test_the_log_of_the_failing_run_follows_the_last_mark(pytester: pytest.Pytester):
-    (prepare,) = [
+    (mark,) = [
         block
         for block in blocks(DOCS["writing-tests.md"], "python")
         if "next run" in block
@@ -125,7 +125,7 @@ from footfault import Failure, Patch, run
 bucket = SimpleNamespace(objects=[], put=lambda name: None)
 
 
-{prepare}
+{mark}
 
 def upload():
     for name in ("a", "b", "c"):
@@ -137,7 +137,7 @@ def upload():
 
 def test_upload():
     put = Patch(bucket.put, failures=[Failure(OSError)])
-    for result in run(upload, [put], before=prepare):
+    for result in run(upload, [put], reset=[mark]):
         assert not any(call.args == ("b",) for call in result.failed_calls())
 """
     )

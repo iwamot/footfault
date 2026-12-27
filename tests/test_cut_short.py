@@ -28,7 +28,7 @@ def test_a_stream_ends_where_it_is_cut_short():
         return got
 
     ends = Failure(StopAsyncIteration)
-    runs = run(target, [Patch(api.lines, failures=[ends])], before=closed.clear)
+    runs = run(target, [Patch(api.lines, failures=[ends])], reset=[closed.clear])
 
     assert [result.return_value for result in runs] == EACH_END
 

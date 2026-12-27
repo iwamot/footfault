@@ -141,12 +141,12 @@ def test_before_runs_ahead_of_every_run():
         except Refused:
             pass
 
-    list(run(target, [read], before=lambda: seen.append("before")))
+    list(run(target, [read], reset=[lambda: seen.append("before")]))
 
     assert seen == ["before", "target", "before", "target"]
 
 
-def test_before_calls_the_real_ones():
+def test_a_function_of_reset_calls_the_real_ones():
     outside = module(read=lambda: "real")
     seen: list[object] = []
     read = Patch(outside.read, fake=lambda: "ok", failures=[Failure(Refused)])
@@ -157,7 +157,7 @@ def test_before_calls_the_real_ones():
         except Refused:
             seen.append("refused")
 
-    runs = list(run(target, [read], before=lambda: seen.append(outside.read())))
+    runs = list(run(target, [read], reset=[lambda: seen.append(outside.read())]))
 
     assert seen == ["real", "ok", "real", "refused"]
     assert [len(result.calls()) for result in runs] == [1, 1]
@@ -406,7 +406,7 @@ def test_a_static_or_class_method_is_called_and_put_back_as_one():
 
 ADVICE = (
     " Each run must make the same calls in the same order up to the call it"
-    " fails: forget in `before` what an earlier run left behind, and run work"
+    " fails: put back with `reset` what an earlier run left behind, and run work"
     " handed to threads one at a time."
 )
 
@@ -610,10 +610,10 @@ def test_what_before_raises_names_the_run_it_was_to_start():
             made[0] += 1
 
         with pytest.raises(OSError) as caught:
-            list(run(target, [patch], before=before))
+            list(run(target, [patch], reset=[before]))
 
         assert caught.value.__notes__ == [
-            f"footfault: in `before`, ahead of the run with {result}"
+            f"footfault: in `reset`, ahead of the run with {result}"
         ]
 
 
@@ -671,7 +671,7 @@ def test_a_run_that_makes_another_call_where_it_was_to_fail_one_fails_neither():
         except Refused:
             return "refused"
 
-    runs = run(target, [read, write], before=lambda: runs_made.append(1))
+    runs = run(target, [read, write], reset=[lambda: runs_made.append(1)])
 
     with pytest.raises(InconsistentCallsError):
         list(runs)
@@ -697,7 +697,7 @@ def test_a_failing_step_of_a_stream_takes_its_item_from_the_answer_first():
             return "refused"
 
     made_by_run = []
-    for _ in run(target, [patch], before=made.clear):
+    for _ in run(target, [patch], reset=[made.clear]):
         made_by_run.append(list(made))
 
     assert made_by_run == [
@@ -789,7 +789,7 @@ def test_a_run_started_while_another_is_going_on_is_refused():
             run(
                 lambda: outside.read(),
                 [inner],
-                before=lambda: started.append("inner"),
+                reset=[lambda: started.append("inner")],
             )
         )
         return outside.read()
@@ -827,7 +827,7 @@ def test_a_failure_made_directly_fails_one_call_and_is_not_answered_first():
 
     answered_by_run = []
     results = []
-    for result in run(target, [patch], before=answered.clear):
+    for result in run(target, [patch], reset=[answered.clear]):
         answered_by_run.append(list(answered))
         results.append(result.return_value)
 
@@ -1171,8 +1171,8 @@ def test_an_async_before_stops_the_runs_before_the_target_runs():
         ran.append("target")
         return outside.read()
 
-    with pytest.raises(TypeError, match="`before` gave a coroutine"):
-        next(run(target, [Patch(outside.read)], before=lambda: preparing))
+    with pytest.raises(TypeError, match="A function of `reset` gave a coroutine"):
+        next(run(target, [Patch(outside.read)], reset=[lambda: preparing]))
 
     assert ran == []
     assert inspect.getcoroutinestate(preparing) == inspect.CORO_CLOSED
@@ -1189,7 +1189,7 @@ def test_two_patches_for_one_call_stop_the_runs_before_they_start():
             run(
                 lambda: started.append("target"),
                 [first, second],
-                before=lambda: started.append("before"),
+                reset=[lambda: started.append("before")],
             )
         )
 

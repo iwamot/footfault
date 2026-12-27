@@ -213,7 +213,7 @@ class TestBackUp(unittest.TestCase):
                 assert not (folder / "shop.dump").exists()
 
             check(
-                run(target, [RUN, WRITE, REPLACE], before=prepare),
+                run(target, [RUN, WRITE, REPLACE], reset=[prepare]),
                 exit_code_0_means_uploaded_and_noted_and_no_other_does,
                 the_note_names_a_backup_that_was_uploaded,
                 no_dump_is_left_in_the_folder,

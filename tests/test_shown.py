@@ -41,7 +41,7 @@ def publish():
 
 def runs():
     failures = [Failure(OSError), Failure(TimeoutError)]
-    return run(publish, [Patch(store.put, failures=failures)], before=done.clear)
+    return run(publish, [Patch(store.put, failures=failures)], reset=[done.clear])
 
 
 def whole(result):

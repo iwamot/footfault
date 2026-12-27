@@ -1125,7 +1125,7 @@ def test_what_a_fake_calls_itself_is_neither_recorded_nor_failed(fake: str):
             [call.args for call in result.calls(to=written)],
             [*files.files],
         )
-        for result in run(target, [running, written], before=files.files.clear)
+        for result in run(target, [running, written], reset=[files.files.clear])
         if fake != "failure" or result.failed_calls()
     ]
 
@@ -1178,7 +1178,7 @@ def test_a_method_that_no_one_can_change_is_replaced_where_others_hold_it():
     api = SimpleNamespace(log=log.append)
     patch = Patch(api.log, failures=[Failure(Refused)])
 
-    runs = run(lambda: refusing(lambda: api.log("a")), [patch], before=log.clear)
+    runs = run(lambda: refusing(lambda: api.log("a")), [patch], reset=[log.clear])
 
     assert [(result.return_value, [*log]) for result in runs] == [
         (None, ["a"]),

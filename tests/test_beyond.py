@@ -224,10 +224,10 @@ def test_only_what_the_run_itself_does_is_listed():
     def before() -> None:
         Path("before").touch()
 
-    runs = run(api.send, [], before=before)
+    runs = run(api.send, [], reset=[before])
     with pytest.raises(NoCallToFailError) as raised:
         next(runs)
-    runs = run(lambda: api.send(), [SEND], before=before)
+    runs = run(lambda: api.send(), [SEND], reset=[before])
     happy = next(runs)
     Path("after").touch()
 

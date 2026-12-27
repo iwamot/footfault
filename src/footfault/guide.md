@@ -24,7 +24,7 @@ Some questions the code cannot answer, such as whether a message may arrive twic
 `Patch(function)` replaces a function or a method during each run, however the code imports it: `Patch(subprocess.run)`, `Patch(client.send)` for a client the test passes in, `Patch(Client.send)` for the clients the code makes.
 
 - A call that only returns something gets `fake=`, a function that takes the call's arguments.
-- A service that remembers things gets a fake that remembers them too. Patch its methods, which then answer themselves, and `reset=[fake]` puts it back ahead of each run.
+- A service that remembers things gets a fake that remembers them too. Patch its methods, which then answer themselves, and `reset=[fake]` puts it back ahead of each run. For a cache or a file, add a function that resets it: `reset=[fake, lookup.cache_clear]`.
 
 ## 3. Choose the failures
 

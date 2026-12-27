@@ -32,7 +32,7 @@ for result in run(lambda: reply(slack), patches, reset=[slack]):
     assert not slack.reactions
 ```
 
-`reset` puts the fake back as it was ahead of each run, so that no run sees what another left in it. List all the fakes: `reset=[slack, bucket]`. A cache that the code keeps, or a file, is for `before`, [a function of your own](reference.md#what-each-run-starts-from).
+`reset` puts the fake back ahead of each run, so that no run sees what another left in it. For a cache or a file, add a function that resets it: `reset=[slack, lookup.cache_clear]`. [More on `reset`.](reference.md#what-each-run-starts-from)
 
 Keep as much of the real client as you can, so that its own code runs too: subclass it, or give it a fake transport, as in the [HTTP example](examples.md#an-http-client-that-retries). With a method of the fake for each thing the service does, the output says which of them failed. A real thing that can run in the test, such as a file in a temporary directory or a local HTTP server, needs no fake: name the call that reaches it, and leave out `fake`.
 
@@ -131,7 +131,7 @@ If none comes to mind, list the ways the runs end, and judge each one:
 
 ```python
 endings = {}
-for result in run(target, patches, before=prepare):
+for result in run(target, patches, reset=[bucket]):
     ending = f"{result.return_value}, left {sorted(bucket.objects)}"
     endings.setdefault(ending, []).append(str(result))
 for ending, runs in endings.items():
@@ -161,7 +161,7 @@ Some habits help:
 - **Compare with the run in which nothing fails.** It comes first, so it can say what a whole result is:
 
   ```python
-  results = run(target, patches, before=prepare)
+  results = run(target, patches, reset=[bucket])
   whole = next(results).return_value
 
   def a_result_is_whole_or_says_what_failed(result):
@@ -193,7 +193,7 @@ def test_the_backup_when_a_call_fails():
             assert not dumps()
 
     check(
-        run(main, patches, before=prepare),
+        run(main, patches, reset=[prepare]),
         the_exit_code_is_true,
         a_failed_backup_leaves_no_dump,
     )
@@ -319,7 +319,7 @@ There is nothing to ask for. Give those calls patches with failures, as any othe
 
 **Calls that have nothing to do with each other** fail together when they are to one patched function, such as searches of several stores in turn. One more run fails all of them, and shows what is said when every search failed. If the code stops when the first fails, that one succeeds and those after it fail. So an assertion about the first failure alone can break there: look at all of `result.failures()`.
 
-**Calls to different functions do not fail together** unless one was made because the other failed. To test what happens when both services are down, have one of them fail in `target` itself. [What else can be missed.](reference.md#runtarget-patches--reset-before)
+**Calls to different functions do not fail together** unless one was made because the other failed. To test what happens when both services are down, have one of them fail in `target` itself. [What else is not tried.](reference.md#which-calls-fail)
 
 **Code that never gives up** gets through after 100 tries, so the run ends. For code that gives up later than that, lower its number of tries in the test: `pytest -v` tells which calls were let through.
 
@@ -358,12 +358,11 @@ What the code logs is captured from every run of the test, so pytest can show fa
 `check` shows the log of the run it tells, so this is for a loop over the runs. To read the log of the failing run there, mark where each run starts:
 
 ```python
-def prepare():
-    bucket.objects.clear()
+def mark():
     logging.warning("---- next run")
 ```
 
-Given as `before=prepare`, it leaves the failing run's log after the last mark, since a failed `assert` ends the test. Under `check` the runs go on, so the last mark is the last run's.
+Given as `reset=[bucket, mark]`, it leaves the failing run's log after the last mark, since a failed `assert` ends the test. Under `check` the runs go on, so the last mark is the last run's.
 
 ## Find the failures no test reaches
 

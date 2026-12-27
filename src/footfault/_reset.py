@@ -1,23 +1,19 @@
-"""Fakes put back as they were, so that each run starts from the same state."""
+"""What makes each run start from the same state: fakes put back as they were, and
+functions called."""
 
 from __future__ import annotations
 
 import asyncio
 import collections
 import functools
+import inspect
 import queue
 import sys
 import threading
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
-from types import (
-    BuiltinFunctionType,
-    FunctionType,
-    MemberDescriptorType,
-    MethodType,
-    ModuleType,
-    SimpleNamespace,
-)
+from types import MemberDescriptorType, ModuleType, SimpleNamespace
+from typing import TypeGuard
 
 # Those of Python's own classes whose instances hold what they were given, and
 # nothing of the process.
@@ -37,17 +33,47 @@ _CONTAINERS = (dict, list, set, deque, bytearray)
 # These cannot change, but what is in them can.
 _FIXED = (tuple, frozenset)
 # These have attributes, but those are not what a run changes.
-_NOT_FAKES = (
-    type,
-    ModuleType,
-    FunctionType,
-    MethodType,
-    BuiltinFunctionType,
-    functools._lru_cache_wrapper,
-)
+_NOT_FAKES = (type, ModuleType, functools._lru_cache_wrapper)
 
 
-def putting_back(
+def resetting(
+    given: Sequence[object], is_code: Callable[[str], bool]
+) -> list[Callable[[], object]]:
+    """
+    What to call ahead of a run, in order: the functions given, and what puts the
+    other things given back as they are now. `is_code` tells of a file whether it is
+    of the code and its tests.
+    """
+    if not isinstance(given, Sequence) or isinstance(given, str | bytes):
+        raise TypeError(
+            "`reset` takes a list of what to put back, as `reset=[bucket]` does, and"
+            f" not {given!r}."
+        )
+    steps: list[Callable[[], object]] = []
+    # Things next to each other are put back at once.
+    things: list[object] = []
+    for each in given:
+        if not _is_function(each):
+            things.append(each)
+            continue
+        if things:
+            steps.append(_putting_back(things, is_code))
+            things = []
+        steps.append(each)
+    if things:
+        steps.append(_putting_back(things, is_code))
+    return steps
+
+
+def _is_function(each: object) -> TypeGuard[Callable[[], object]]:
+    """Whether it is called rather than put back. A fake that can be called is put
+    back. A function with a cache is neither: to call it would clear nothing."""
+    return (
+        inspect.isroutine(each) or isinstance(each, functools.partial)
+    ) and not isinstance(each, functools._lru_cache_wrapper)
+
+
+def _putting_back(
     given: Sequence[object], is_code: Callable[[str], bool]
 ) -> Callable[[], None]:
     """
@@ -58,14 +84,8 @@ def putting_back(
     for what those hold in turn, except for objects of a library's classes and
     of most of Python's own, such as a client or a logger: they stay as they
     are, unless given themselves. Every object stays the one it is, so whatever
-    else refers to it sees it put back too. `is_code` tells of a file whether it
-    is of the code and its tests.
+    else refers to it sees it put back too.
     """
-    if not isinstance(given, Sequence) or isinstance(given, str | bytes):
-        raise TypeError(
-            "`reset` takes a list of what to put back, as `reset=[bucket]` does, and"
-            f" not {given!r}."
-        )
     code: dict[type, bool] = {}
     for each in given:
         if isinstance(each, _NOT_FAKES) or not (
@@ -75,7 +95,8 @@ def putting_back(
             raise TypeError(
                 f"{what} holds nothing that can be put back. Give the fake, list,"
                 " dict or set that a run changes. For anything else, such as a"
-                " cache to clear, write a function for `before`."
+                " cache, give a function that clears it, as"
+                " `lookup.cache_clear`."
             )
     # Attributes are put back first: a set or dict finds its place for an object
     # by what the object holds.

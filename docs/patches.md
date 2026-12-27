@@ -74,7 +74,7 @@ In the run with nothing failing, none of the patched functions that have `failur
 
 footfault fails a call by its place in the order: the third call of the first run. Every run must therefore make the same calls up to there, and when one does not, `run` says which call differs rather than fail another. What usually makes them differ:
 
-- **Something is left over from an earlier run**, such as a cache or a file. Reset it in `before`.
+- **Something is left over from an earlier run**, such as a cache or a file. Put it back with `reset`.
 - **Threads take turns as they like.** Calls from threads are replaced, counted, and failed like any other, but the threads must make them in the same order in every run, as when one is waited for before the next. For async code, hand the work to `asyncio.to_thread` and let `run` run the coroutine. For a `ThreadPoolExecutor`, have the test give the code one with `max_workers=1`.
 - **The number of calls depends on timing**, such as how many reads it takes to receive a response. Name a call further out, or have a local server break off the response.
 - **The order is random**, as with `random.shuffle`, or work sorted by a new ID.

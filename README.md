@@ -124,7 +124,7 @@ def test_every_failing_call_is_reported_not_raised():
 
 For a call that does part of its work, such as a file written halfway, [write a failure of your own](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#write-a-failure-of-your-own).
 
-**`run(target, patches, reset=, before=)`** calls `target` once per run and yields a `Result` after each, the one with nothing failing first. `reset` lists what a run changes, such as a fake: each is put back as it was ahead of every run. `before` is a function called ahead of each run, for anything else, such as a cache to clear. If `target` returns a coroutine, `run` runs it, so the test itself is a plain function.
+**`run(target, patches, reset=)`** calls `target` once per run and yields a `Result` after each, the one with nothing failing first. `reset` lists what to put back ahead of every run: a fake, or a function that does it, as in `reset=[bucket, lookup.cache_clear]`. If `target` returns a coroutine, `run` runs it, so the test itself is a plain function.
 
 **What must hold** is what you assert in the loop, on `result.return_value` (what `target` returned) and on what the run left behind. An exception that `target` lets out ends the test, naming the run. Where raising is right, catch it in `target` and return it:
 

@@ -342,7 +342,7 @@ def test_code_sees_a_replaced_call_as_the_real_one_until_it_fails():
         patches = [
             Patch(world.call_of(name), failures=[Failure(Refused)]) for name in owners
         ]
-        runs = run(world.target(program), patches, before=world.reset)
+        runs = run(world.target(program), patches, reset=[world.reset])
         if not happy[1]:
             with pytest.raises(NoCallToFailError):
                 next(runs)
@@ -673,7 +673,7 @@ def test_every_run_is_the_run_with_its_failures_put_in_by_hand():
                     for call in result.calls()
                 ],
             )
-            for result in run(target, patches, before=log.clear)
+            for result in run(target, patches, reset=[log.clear])
         ]
 
         shown = f"program {number}: {program}, {failures}"

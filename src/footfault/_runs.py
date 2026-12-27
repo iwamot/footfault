@@ -83,7 +83,7 @@ from footfault._ours import OURS, THEIRS, WORKING, ours
 from footfault._outside import Made, Outside, called, unwatch, watch
 from footfault._paths import Path as _Path
 from footfault._paths import Paths, in_library
-from footfault._reset import putting_back
+from footfault._reset import resetting
 
 _Wait = Literal["await", "enter", "enter async", "either"]
 # A file, a line of it, and the function the line is in.
@@ -527,7 +527,6 @@ def run[R](
     patches: Sequence[Patch],
     *,
     reset: Sequence[object] = ...,
-    before: Callable[[], object] = ...,
 ) -> Iterator[Result[R]]: ...
 
 
@@ -537,7 +536,6 @@ def run[R](
     patches: Sequence[Patch],
     *,
     reset: Sequence[object] = ...,
-    before: Callable[[], object] = ...,
 ) -> Iterator[Result[R]]: ...
 
 
@@ -546,7 +544,6 @@ def run(
     patches: Sequence[Patch],
     *,
     reset: Sequence[object] = (),
-    before: Callable[[], object] = lambda: None,
 ) -> Iterator[Result[object]]:
     """
     Run `target` with no call failing, then once per call and failure.
@@ -601,11 +598,10 @@ def run(
         patches (Sequence[Patch]): The calls to answer and fail.
         reset (Sequence[object]): What a run changes and the next is to find as
             it is now, such as a fake: each is put back ahead of every run, with
-            what it holds. Every object stays the one it is.
-        before (Callable[[], object]): Runs ahead of every run, once `reset` is
-            put back, to forget what else an earlier run left behind, such as a
-            cache. Its calls go to the real ones: they are not the run's, and none
-            fails.
+            what it holds. Every object stays the one it is. A function is called
+            instead, for anything else a run leaves behind, such as a cache. Its
+            calls go to the real ones: they are not the run's, and none fails.
+            All of this is done in the order given.
 
     Returns:
         Iterator[Result]: One for each run, that with no call failing first.
@@ -617,11 +613,11 @@ def run(
             patched functions, or none of those that list failures.
         ValueError: Two patches are of the same call, or one is of
             `object.__new__`, before anything runs.
-        TypeError: `before` gave a coroutine, before the target runs, or a
+        TypeError: A function of `reset` gave a coroutine, before the target runs, or a
             fake does not take the arguments of a call, whether or not the
             code under test caught what that raised. Or, before anything runs,
-            one of `reset` holds nothing that can be put back, such as a string, a
-            class or a function, or holds an iterator or an open file, which cannot
+            one of `reset` holds nothing that can be put back, such as a string or a
+            class, or holds an iterator or an open file, which cannot
             go back to where it was.
         RuntimeError: A run starts while another is going on in the
             process, before it replaces any call, or other tools have taken
@@ -634,14 +630,9 @@ def run(
             nothing ran, as when a test calls `run` without looping over
             what it gives.
     """
-    put_back = putting_back(reset, _is_code)
-
-    def prepare() -> object:
-        put_back()
-        return before()
-
+    resets = resetting(reset, _is_code)
     started: list[bool] = []
-    runs = _followed(_each_run(target, patches, prepare, started))
+    runs = _followed(_each_run(target, patches, resets, started))
     weakref.finalize(runs, _warn_unless, started, *_called_from()).atexit = False
     return runs
 
@@ -673,7 +664,7 @@ def _warn_unless(started: list[bool], filename: str, line: int) -> None:
 def _each_run(
     target: Callable[[], object],
     patches: Sequence[Patch],
-    before: Callable[[], object],
+    resets: Sequence[Callable[[], object]],
     started: list[bool],
 ) -> Generator[Result[object]]:
     __tracebackhide__ = True
@@ -707,7 +698,7 @@ def _each_run(
                 " one at a time."
             )
         try:
-            return _run(target, patches, before, result, plan, places)
+            return _run(target, patches, resets, result, plan, places)
         finally:
             _RUNNING.release()
 
@@ -1399,7 +1390,7 @@ def _more_of[K: Hashable](expected: Sequence[K], after: Sequence[K]) -> list[int
 def _run(
     target: Callable[[], object],
     patches: Sequence[Patch],
-    before: Callable[[], object],
+    resets: Sequence[Callable[[], object]],
     result: Result[object],
     plan: _Plan | None,
     places: list[_Known],
@@ -1415,19 +1406,21 @@ def _run(
         }
         result._planned_waits = plan.from_run._waits
     try:
-        prepared = before()
+        for reset in resets:
+            given = reset()
+            if inspect.iscoroutine(given):
+                given.close()
+                raise TypeError(
+                    "A function of `reset` gave a coroutine, which nothing runs. Make"
+                    " it a function that is not async, or do its work at the start of"
+                    " the target."
+                )
     except BaseException as error:
         # The run has made no calls yet: it is named by those it is to fail.
         if plan is not None:
             result._calls = list(plan.from_run._calls)
-        error.add_note(f"footfault: in `before`, ahead of the run with {result}")
+        error.add_note(f"footfault: in `reset`, ahead of the run with {result}")
         raise
-    if inspect.iscoroutine(prepared):
-        prepared.close()
-        raise TypeError(
-            "`before` gave a coroutine, which nothing runs. Make it a function"
-            " that is not async, or do its work at the start of the target."
-        )
     replaced = False
     paths = Paths((*_python(), "<"))
     try:
@@ -1558,7 +1551,7 @@ class _Plan:
                 f"Call #{at} was to {_named_call(call)} in the run with"
                 f" {_named_run(self.from_run)},"
                 f" but {said}. Each run must make the same calls in the same"
-                " order up to the call it fails: forget in `before` what an"
+                " order up to the call it fails: put back with `reset` what an"
                 " earlier run left behind, and run work handed to threads one"
                 " at a time."
             )

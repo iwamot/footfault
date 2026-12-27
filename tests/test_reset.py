@@ -20,13 +20,18 @@ from types import SimpleNamespace
 import pytest
 
 from footfault import Failure, Patch, run
-from footfault._reset import putting_back
+from footfault._reset import resetting
 from footfault._runs import _is_code
 
 
 def remembered(*things: object) -> Callable[[], None]:
     """What `run` calls ahead of each run for its `reset`."""
-    return putting_back(things, _is_code)
+    [put_back] = resetting(things, _is_code)
+
+    def back() -> None:
+        put_back()
+
+    return back
 
 
 class Fake:
@@ -258,9 +263,6 @@ def cached() -> int:
         (Fake, "Fake"),
         (logging, "logging"),
         (cached, "cached"),
-        (got, "got"),
-        (Fake().__init__, "__init__"),
-        ([].clear, "clear"),
     ],
 )
 def test_what_holds_nothing_to_put_back_is_refused(thing: object, named: str):
@@ -343,14 +345,55 @@ def test_what_is_reset_is_as_it_was_when_the_runs_were_asked_for():
             api.send()
 
     results = run(
-        target, asked, reset=[fake], before=lambda: seen.append(copy.copy(fake.held))
+        target, asked, reset=[fake, lambda: seen.append(copy.copy(fake.held))]
     )
     fake.held = ["changed since"]
     for _ in results:
         fake.held = ["left by a run"]
 
-    # `before` runs once they are put back.
     assert seen == [["given"]] * 2
+
+
+class Called(Fake):
+    """A fake of a function, which holds what it was called with."""
+
+    def __call__(self) -> None:
+        self.held = "called"
+
+
+def test_a_function_is_called_and_the_rest_put_back_in_the_order_given():
+    log: list[str] = []
+    fake = Fake("given")
+    called = Called("given")
+    api = SimpleNamespace(send=lambda: None)
+
+    def note(text: str = "function") -> None:
+        log.append(f"{text}: {fake.held}, {called.held}")
+
+    def change() -> None:
+        fake.held = called.held = "changed"
+
+    results = run(
+        lambda: api.send(),
+        [Patch(api.send)],
+        reset=[
+            note,
+            fake,
+            called,
+            functools.partial(note, "partial"),
+            change,
+            fake,
+            note,
+        ],
+    )
+    fake.held = called.held = "left"
+    list(results)
+
+    assert log == [
+        "function: left, left",
+        "partial: given, given",
+        "function: given, changed",
+    ]
 
 
 def untyped(made: Callable[..., object]) -> Callable[..., object]:

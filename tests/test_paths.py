@@ -100,7 +100,7 @@ def test_a_clean_up_whose_first_failure_opens_a_path_is_failed_in_every_way():
             (str(call).partition(".")[2].partition("(")[0], call.failure is ways[1])
             for call in result.failed_calls()
         ]
-        for result in run(target, patches, before=held.clear)
+        for result in run(target, patches, reset=[held.clear])
         if result.failures()
     ]
 
