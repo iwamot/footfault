@@ -785,9 +785,9 @@ def test_what_ends_the_program_or_a_task_names_the_run_it_escaped_from(
     next(runs)
 
     with pytest.raises(escaping) as escaped:
-        next(runs)
+        list(runs)
 
-    said, made, _ = escaped.value.__notes__
+    said, made, *_ = escaped.value.__notes__
     assert said == f"footfault: call #0 to Base.method() failing with {escaping()!r}"
     assert made.startswith("footfault: call #0 was made at ")
 

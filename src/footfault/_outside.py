@@ -66,8 +66,8 @@ class Outside:
     """The outside calls of one run, those made alike kept once: by the lines
     that led to each, the nearest first."""
 
-    # The code of the run: what called that is not of the run.
-    run: CodeType
+    # The code that runs the target: what called that is not of the run.
+    run: frozenset[CodeType]
     calls: dict[tuple[Step, ...], Made] = field(default_factory=dict)
     # Those made from a thread, which nothing says is the run's own.
     apart: set[tuple[Step, ...]] = field(default_factory=set)
@@ -117,7 +117,7 @@ def made(event: str, args: tuple[object, ...]) -> Made:
 
 def _add(outside: Outside, call: Made, frame: FrameType | None) -> None:
     steps: list[Step] = []
-    while frame is not None and frame.f_code is not outside.run:
+    while frame is not None and frame.f_code not in outside.run:
         code = frame.f_code
         module = frame.f_globals.get("__name__")
         steps.append(Step(code.co_filename, frame.f_lineno, code, str(module)))

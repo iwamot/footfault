@@ -17,7 +17,7 @@ pip install footfault
 
 It needs Python 3.12 or later, and works with pytest, unittest, or any other test runner.
 
-`publish` puts two objects in a bucket. It promises that both are there when it returns `True`, and neither when it returns `False`. The test says which outside call can fail with `Patch`, and `run` calls the target, your code, once for each failure:
+`publish` puts two objects in a bucket. It promises that both are there when it returns `True`, and neither when it returns `False`. The test says which outside call can fail with `Patch`, and `run` calls the target, the function under test, once for each failure:
 
 ```python
 from footfault import Failure, Patch, run
@@ -46,8 +46,9 @@ def publish(bucket):
 def test_publish_leaves_all_or_nothing():
     bucket = Bucket()
     for result in run(
-        lambda: publish(bucket),
-        [Patch(bucket.put, failures=[Failure(OSError)])],
+        publish,
+        args=[bucket],
+        patches=[Patch(bucket.put, failures=[Failure(OSError)])],
         reset=[bucket],
     ):
         assert bucket.objects == ({"a", "b"} if result.return_value else set())
@@ -60,7 +61,6 @@ E           AssertionError: assert {'a'} == set()
 ...
 E           footfault: call #1 to Bucket.put('b') failing with OSError()
 E           footfault: call #1 was made at test_publish.py:18 in publish
-E           footfault:     from test_publish.py:27 in <lambda>
 E           footfault: after that: no more calls
 E           footfault: the target returned False
 ```
@@ -111,7 +111,7 @@ A `Failure` takes what happens instead:
 
 ### Say what must hold
 
-`run` yields a `Result` after each run. Look at `result.return_value`, which is what the target returned, and at what the run left behind.
+`run` yields a `Result` after each run. Look at `result.return_value`, which is what the target returned, at `result.raised`, which is what it raised, and at what the run left behind.
 
 To check several promises, write each as a function and give them to `check`. These are the two of `publish`:
 
@@ -132,8 +132,9 @@ def test_publish_keeps_its_promises():
 
     check(
         run(
-            lambda: publish(bucket),
-            [Patch(bucket.put, failures=[Failure(OSError)])],
+            publish,
+            args=[bucket],
+            patches=[Patch(bucket.put, failures=[Failure(OSError)])],
             reset=[bucket],
         ),
         true_means_both_are_there,
@@ -143,9 +144,10 @@ def test_publish_keeps_its_promises():
 
 A failing test [names the promises that broke](https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md#check-the-assertions).
 
+- **`args` and `kwargs`** are what to call the target with. [Where a run uses them up](https://github.com/iwamot/footfault/blob/main/docs/reference.md#what-the-target-is-called-with), give a function that makes them.
 - **`reset`** lists what to put back ahead of each run: a fake, or a function that does it, such as `lookup.cache_clear`.
 - **When what must hold depends on what failed**, ask the result: `if not result.failed_calls(to=bucket.delete):`.
-- **Where raising is right**, catch the exception in the target and return it. One that gets out ends the test.
+- **Where raising is right**, say so: `assert isinstance(result.raised, OSError)`. An exception that the test does not look at ends it.
 - **Async code works too.** Give an `async def` as the target, and write the test as a plain function.
 
 ### What gets failed

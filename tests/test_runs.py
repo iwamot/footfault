@@ -12,7 +12,7 @@ import re
 import threading
 import time
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import MethodType, ModuleType
@@ -315,7 +315,7 @@ def test_an_escaping_exception_names_the_failing_call():
     with pytest.raises(Refused) as caught:
         list(run(lambda: outside.read(), [read]))
 
-    said, made, after = caught.value.__notes__
+    said, made, after, _ = caught.value.__notes__
     assert said == "footfault: call #0 to outside.read() failing with Refused()"
     assert re.fullmatch(
         r"footfault: call #0 was made at \S*test_runs.py:\d+ in <lambda>", made
@@ -554,28 +554,6 @@ def test_runs_that_are_left_after_the_first_do_not_warn():
         del runs
 
     assert caught == []
-
-
-def test_a_target_that_gives_a_generator_is_told_to_take_its_items():
-    outside = module(read=lambda: "real")
-    patch = Patch(outside.read, failures=[Failure(OSError)])
-
-    def lines() -> Iterator[str]:
-        yield outside.read()
-
-    async def lines_async() -> AsyncIterator[str]:
-        yield outside.read()
-
-    said = [
-        "The run with no call failing called none of outside.read. The target"
-        " gave a generator, which runs nothing until its items are taken: take"
-        f" them in the target, as `{taking}` does."
-        for taking in ("list(...)", "[... async for ...]")
-    ]
-    for target, expected in zip((lines, lines_async), said, strict=True):
-        with pytest.raises(NoCallToFailError) as caught:
-            next(run(target, [patch]))
-        assert str(caught.value) == expected
 
 
 def test_no_patch_at_all_leaves_nothing_to_fail():

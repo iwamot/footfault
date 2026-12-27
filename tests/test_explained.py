@@ -140,7 +140,7 @@ def test_saying_what_an_argument_is_does_not_count_as_a_call_of_the_run():
     runs = run(lambda: api.send(Asks()), patches)
     happy = next(runs)
     with pytest.raises(Refused) as escaped:
-        next(runs)
+        list(runs)
 
     assert happy.calls(to=api.send) == happy.calls()
     assert escaped.value.__notes__[0] == (

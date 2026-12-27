@@ -69,13 +69,6 @@ client = httpx.Client(
 )
 
 
-def target():
-    try:
-        return read_all(client)
-    except ListFailed as error:
-        return error
-
-
 REFUSED = Failure(httpx.Response(400), label="400")
 OUTAGES = [
     Failure(httpx.ConnectError("refused")),
@@ -88,24 +81,24 @@ def test_the_list_is_whole_or_said_to_have_failed():
     listing = Patch(shop.list_items, failures=[*OUTAGES, REFUSED])
 
     def a_list_is_whole(result):
-        if not isinstance(result.return_value, ListFailed):
+        if result.raised is None:
             assert result.return_value == ["tea", "milk", "rice"]
 
     def an_outage_that_passes_does_no_harm(result):
         if len(result.failures()) == 1 and result.failures()[0] in OUTAGES:
-            assert not isinstance(result.return_value, ListFailed)
+            assert result.raised is None
 
     def an_outage_that_stays_is_told(result):
         if len(result.failures()) > 1:
-            assert isinstance(result.return_value, ListFailed)
+            assert isinstance(result.raised, ListFailed)
 
     def a_refusal_is_told_and_not_tried_again(result):
         if REFUSED in result.failures():
-            assert isinstance(result.return_value, ListFailed)
+            assert isinstance(result.raised, ListFailed)
             assert result.failures() == [REFUSED]
 
     check(
-        run(target, [listing]),
+        run(read_all, args=[client], patches=[listing]),
         a_list_is_whole,
         an_outage_that_passes_does_no_harm,
         an_outage_that_stays_is_told,
@@ -196,9 +189,6 @@ class TestBackUp(unittest.TestCase):
                 uploaded.clear()
                 latest.write_text('{"dump": "older"}')
 
-            def target():
-                return back_up(folder)
-
             def noted():
                 return json.loads(latest.read_text())["dump"]
 
@@ -213,7 +203,12 @@ class TestBackUp(unittest.TestCase):
                 assert not (folder / "shop.dump").exists()
 
             check(
-                run(target, [RUN, WRITE, REPLACE], reset=[prepare]),
+                run(
+                    back_up,
+                    args=[folder],
+                    patches=[RUN, WRITE, REPLACE],
+                    reset=[prepare],
+                ),
                 exit_code_0_means_uploaded_and_noted_and_no_other_does,
                 the_note_names_a_backup_that_was_uploaded,
                 no_dump_is_left_in_the_folder,
