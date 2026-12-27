@@ -93,7 +93,7 @@ def test_a_report_is_stored_whole_or_not_at_all():
 
 - A promise is a function that takes `case` and asserts, named after what it promises. `check` calls each after every run. A failing test names the promises that broke, and tells the first run that broke each.
 - Assert on `case.result`, which is what the target returned, and on what the run left behind.
-- Leave out the runs a promise says nothing about with `if`, and only those: a promise that gets to an `assert` in no run is reported as not checked. So use `assert`, not `pytest.fail` under an `if`. One that some parameters of the test cannot reach is given to `check` for the others only.
+- Leave out the runs a promise says nothing about with `if`, and only those: a promise is reported as not checked when no run gets to one of its `assert`s. So use `assert`, not `pytest.fail` under an `if`. One that some parameters of the test cannot reach is given to `check` for the others only.
 - An exception the target lets out ends the test. Where raising is right, catch it in the target and return it.
 - `case.failed("delete")` is the calls to `delete` that failed, and `len(case.calls_to("put"))` counts the calls to `put`, failed or not.
 - `check` returns how many runs there were, to compare with how many the test is to make.

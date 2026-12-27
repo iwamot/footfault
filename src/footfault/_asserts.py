@@ -36,7 +36,9 @@ class Asserts:
     def __init__(self) -> None:
         # By the `id` of the code, as two that are alike are equal. The code is
         # kept with it, so that no other gets the `id`.
-        self._known: dict[int, tuple[CodeType, frozenset[int] | None]] = {}
+        self._known: dict[int, tuple[CodeType, dict[int, _Place] | None]] = {}
+        # The `assert`s that promises got to, of all the calls.
+        self._got_to: set[tuple[str, _Place]] = set()
         self._own: set[int] = set()
         self._watched: dict[int, CodeType] = {}
         self._in_own = False
@@ -79,6 +81,15 @@ class Asserts:
         """Whether the last promise followed got to an assertion."""
         return self._in_own
 
+    def left(self, promise: Callable[..., object]) -> list[int]:
+        """The lines of the promise's own `assert`s that no call of it got to."""
+        places = {
+            (code.co_filename, place)
+            for code in _codes(promise)
+            for place in (self._asserted(code) or {}).values()
+        }
+        return sorted({line for _, (line, _) in places - self._got_to})
+
     def _start(self, code: CodeType, at: int) -> None:
         if code.co_name.startswith("assert") or code.co_filename.endswith(_PYTEST):
             # This is called from the function that starts, and that from the
@@ -97,15 +108,18 @@ class Asserts:
             _MONITORING.set_local_events(self._tool, code, _EVENTS.INSTRUCTION)
 
     def _instruction(self, code: CodeType, at: int) -> None:
-        if at in (self._asserted(code) or ()):
-            if id(code) in self._own:
-                self._in_own = True
-            else:
-                self._in_others = True
+        place = (self._asserted(code) or {}).get(at)
+        if place is None:
+            return
+        if id(code) in self._own:
+            self._in_own = True
+            self._got_to.add((code.co_filename, place))
+        else:
+            self._in_others = True
 
-    def _asserted(self, code: CodeType) -> frozenset[int] | None:
-        """The instructions of a code that are of an `assert`, unless its source
-        cannot be read."""
+    def _asserted(self, code: CodeType) -> dict[int, _Place] | None:
+        """The instructions of a code that are of an `assert`, each with where that
+        starts, unless its source cannot be read."""
         known = self._known.get(id(code))
         if known is None:
             known = self._known[id(code)] = (code, _asserted(code))
@@ -125,25 +139,22 @@ def _codes(promise: Callable[..., object]) -> list[CodeType]:
     return codes
 
 
-def _asserted(code: CodeType) -> frozenset[int] | None:
+def _asserted(code: CodeType) -> dict[int, _Place] | None:
     try:
         source = Path(code.co_filename).read_bytes()
         asserts = _asserts(source)
     except (OSError, SyntaxError, ValueError):
         return None
-    return frozenset(
+    return {
         # Each instruction takes two bytes.
-        2 * nth
+        2 * nth: start
         for nth, (line, end_line, column, end_column) in enumerate(code.co_positions())
-        if line is not None
-        and end_line is not None
+        if line is not None and end_line is not None
+        for start, end in asserts
         # Python can be told to keep the lines alone.
-        and any(
-            start <= (line, start[1] if column is None else column)
-            and (end_line, end[1] if end_column is None else end_column) <= end
-            for start, end in asserts
-        )
-    )
+        if start <= (line, start[1] if column is None else column)
+        and (end_line, end[1] if end_column is None else end_column) <= end
+    }
 
 
 @functools.lru_cache(maxsize=16)

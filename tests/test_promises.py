@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 import re
 import runpy
@@ -674,6 +675,67 @@ def test_a_promise_can_assert_in_part_through_a_function_named_after_that():
             assert_whole(case.result)
 
     assert checked_on(promise) == 3
+
+
+def not_checked(promise: Callable[[Case[str]], None]) -> str:
+    """What `check` tells of a promise it finds not checked, with the lines of
+    its assertions counted from the first of the promise."""
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(Store()), promise)
+    first = inspect.getsourcelines(promise)[1]
+    lines = str(told.value).splitlines()
+    assert lines[0] == "1 not checked, of 1 promises: promise"
+    return re.sub(r"\d+", lambda line: str(int(line[0]) - first), lines[1])
+
+
+def test_an_assertion_no_run_got_to_is_told_by_its_line():
+    def promise(case: Case[str]) -> None:
+        assert case.calls
+        if case.result == "lost":
+            assert case.failed_calls
+
+    assert not_checked(promise) == (
+        "not checked: promise, as no run got to the `assert` at line 3"
+    )
+
+
+def test_several_assertions_no_run_got_to_are_told_by_their_lines():
+    def promise(case: Case[str]) -> None:
+        def look() -> None:
+            assert case.calls
+
+        if case.result == "lost":
+            assert case.failed_calls
+            assert case.calls
+            look()
+        assert case.result
+
+    assert not_checked(promise) == (
+        "not checked: promise, as no run got to the `assert` at line 2, 5, or 6"
+    )
+
+
+def test_assertions_that_different_runs_got_to_are_all_checked():
+    def promise(case: Case[str]) -> None:
+        if case.result == "saved":
+            assert not case.failed_calls
+        else:
+            assert case.failed_calls
+        # Nothing of what is in here is run where there is nothing to look at.
+        assert all(call.args for call in case.calls[2:])
+
+    assert checked_on(promise) == 3
+
+
+def test_a_broken_promise_is_not_told_of_the_assertions_after_it():
+    def promise(case: Case[str]) -> None:
+        assert case.result == "lost"
+        assert case.calls
+
+    with pytest.raises(AssertionError) as told:
+        check(runs_of(Store()), promise)
+
+    assert "not checked" not in str(told.value)
 
 
 def test_a_promise_that_loops_over_nothing_is_not_checked():

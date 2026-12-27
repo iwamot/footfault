@@ -76,11 +76,19 @@ These are assertions:
 
 `pytest.fail` breaks a promise, but a run in which it is not called does not count.
 
+**Every `assert` written in the promise must be got to** in some run. One that is not is told by its line, even when the promise got to others:
+
+```text
+not checked: a press that shows no error signs the person in, as no run got to the `assert` at line 268
+```
+
+Those in the functions it calls are not looked at one by one.
+
 **It raises:**
 
 | | |
 |---|---|
-| `AssertionError` | A promise broke, or was checked on no run. It lists every promise: `kept`, `broken`, or `not checked`, with the number of runs. For a broken one it adds the text of `case.explain()` for the first run that broke it, what that run logged, the line of the `assert`, and its message. A promise is named by its function, with spaces for the underscores. |
+| `AssertionError` | A promise broke, or was not checked: no run got to an assertion in it, or to one of its own `assert`s. It lists every promise: `kept`, `broken`, or `not checked`, with the number of runs. For a broken one it adds the text of `case.explain()` for the first run that broke it, what that run logged, the line of the `assert`, and its message. A promise is named by its function, with spaces for the underscores. |
 | `TypeError` | No promise is given, one is not a function, or one returned something, as `return a == b` does in place of `assert a == b`. |
 | what a promise raises | when that comes from anything but an `assert`, `pytest.fail`, or a `pytest.raises` in which nothing was raised, each of which breaks the promise. The runs end there. |
 

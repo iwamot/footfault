@@ -232,7 +232,7 @@ E       assert not ['shop.dump']
 
 - **What that run logged is shown with it**, its last 20 lines, and for a logged exception its last line. The log pytest captures is of every run.
 - **Leave out the runs a promise says nothing about** with `if`, [and no others](#shapes-of-promises). A run counts for a promise when it got to an `assert` in it.
-- **A promise that got to none in any run is reported**, as `not checked`. It passed without looking at anything: the failure it is about is not among those listed, its condition is wrong, or it loops over nothing.
+- **A promise that got to none in any run is reported**, as `not checked`. It passed without looking at anything: the failure it is about is not among those listed, its condition is wrong, or it loops over nothing. So is one with an `assert` that no run got to, by the line of that.
 - **Say what must hold with `assert`**, rather than with a `pytest.fail` under an `if`. A run in which that is not called does not count. [What else counts.](reference.md#checkruns-promises)
 - **To compare with the run in which nothing fails**, take it first: `runs = cases(...)`, `whole = next(runs).result`, then `check(runs, ...)`.
 - **To be sure how many runs were made**, compare what `check` returns, the number of runs it was given: `assert check(runs, ...) == 2 * len(FAILURES)`.
@@ -253,7 +253,9 @@ def test_the_reply_when_a_call_fails(files):
     check(runs, *promises)
 ```
 
-Given this way, it is still reported if it stops being reached where there is a file.
+Given this way, it is still reported if it stops being reached where there is a file. The same goes for a promise with an `if` and an `else` of which a parameter reaches one: make it two promises.
+
+**What should never happen** is said by an `assert` that every run gets to, as `assert ending(case) != "claimed"`. An `else: assert False` that no run gets to is reported.
 
 **Promises that depend on how the run ended** share one function that names the ending. Each promise is then about one ending, where a loop would have a chain of `if`, `elif`, and `continue`:
 
