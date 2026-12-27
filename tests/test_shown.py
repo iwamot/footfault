@@ -357,7 +357,7 @@ def a_failed_publish_says_so(case):
 
 
 def a_second_put_that_timed_out_says_so(case):
-    if case.failed_at == 1 and "TimeoutError" in str(case.failure):
+    if case.calls[0].failure is None and "TimeoutError" in str(case.failure):
         assert case.result is False
 
 

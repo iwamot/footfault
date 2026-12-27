@@ -115,7 +115,7 @@ def test_each_call_fails_alone_in_every_way_and_then_with_those_like_it():
     # The call failed is the one the run with none failing made there.
     assert [
         r.failed_call and replace(r.failed_call, failure=None) for r in runs[1:]
-    ] == [runs[0].calls[r.failed_at or 0] for r in runs[1:]]
+    ] == [runs[0].calls[failed_at(r)[0]] for r in runs[1:]]
     assert runs[0].failed_call is None
     # Every run leaves the real functions in place.
     assert outside.read("x") == "real"
@@ -700,16 +700,15 @@ def test_calls_that_have_nothing_to_do_with_each_other_fail_alone_and_then_all()
 
     # Searching "b" is not brought about by "a" failing: it is searched anyway.
     # No two fail in ways of their own.
-    assert [(r.failed_at, r.failure, r.result) for r in runs] == [
-        (None, None, ["a", "b"]),
-        (0, failures[0], ["b"]),
-        (0, failures[1], ["b"]),
-        (1, failures[0], ["a"]),
-        (1, failures[1], ["a"]),
-        (0, failures[0], "all failed"),
-        (0, failures[1], "all failed"),
+    assert [(failed_at(r), r.failure, r.result) for r in runs] == [
+        ([], None, ["a", "b"]),
+        ([0], failures[0], ["b"]),
+        ([0], failures[1], ["b"]),
+        ([1], failures[0], ["a"]),
+        ([1], failures[1], ["a"]),
+        ([0, 1], failures[0], "all failed"),
+        ([0, 1], failures[1], "all failed"),
     ]
-    assert [len(r.failed_calls) for r in runs] == [0, 1, 1, 1, 1, 2, 2]
 
 
 def test_a_call_holds_the_arguments_themselves_as_the_code_leaves_them():
@@ -744,7 +743,7 @@ def test_changing_a_case_leaves_the_runs_still_to_come_as_planned():
     for case in cases(target, [read, note]):
         planned.append(failed_at(case))
         case.calls.clear()
-        case.failed_at = None
+        case.failure = None
 
     assert planned == [[], [0], [0, 1]]
 

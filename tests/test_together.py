@@ -362,7 +362,8 @@ def test_the_run_in_which_all_fail_says_so():
         "call #0 to SimpleNamespace.search('a') and every one after it failing with"
         " Refused()"
     )
-    assert (last.failed_at, last.failure) == (0, REFUSED)
+    assert last.failed_call is last.calls[0]
+    assert last.failure is REFUSED
 
 
 def test_what_escapes_only_when_all_fail_ends_the_runs_with_that_run_named():
