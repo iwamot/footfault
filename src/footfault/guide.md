@@ -1,8 +1,8 @@
 # How to write a test with footfault
 
-footfault runs your code once with nothing failing, then once for each outside call it made and each way that call can fail. After every run, your test checks a promise: something the code must keep whatever fails.
+footfault runs your code once with nothing failing, then once for each outside call it made and each way that call can fail. After every run, your test checks what the code promises: something it must keep whatever fails.
 
-Such a test finds a bug when a run goes down the path the bug is on, and a promise breaks there. Most tests that miss a bug have a promise that is too weak, so start with the promises. Take the steps in order.
+Such a test finds a bug when a run goes down the path the bug is on, and an assertion breaks there. Most tests that miss a bug assert too little, so start with what the code promises. Take the steps in order.
 
 ## 1. Write down the promises
 
@@ -21,21 +21,21 @@ Some questions the code cannot answer, such as whether a message may arrive twic
 
 ## 2. Name the outside calls
 
-`Boundary(call)` replaces a function or a method during each run, however the code imports it: `Boundary(subprocess.run)`, `Boundary(client.send)` for a client the test passes in, `Boundary(Client.send)` for the clients the code makes.
+`Patch(function)` replaces a function or a method during each run, however the code imports it: `Patch(subprocess.run)`, `Patch(client.send)` for a client the test passes in, `Patch(Client.send)` for the clients the code makes.
 
-- A call that only returns something gets `answer=`, a function that takes the call's arguments.
-- A service that remembers things gets a fake that remembers them too. Its methods are the boundaries, with no `answer`, and `before=restores(fake)` puts it back ahead of each run.
+- A call that only returns something gets `fake=`, a function that takes the call's arguments.
+- A service that remembers things gets a fake that remembers them too. Patch its methods, which then answer themselves, and `reset=[fake]` puts it back ahead of each run. For a cache or a file, add a function that resets it: `reset=[fake, lookup.cache_clear]`.
 
 ## 3. Choose the failures
 
-List what the library really raises and what the service really answers with: `raises(TimeoutError)`, `raises(lambda: httpx.ReadTimeout("timed out"))`, `returns("exit 1", lambda: subprocess.CompletedProcess([], 1, "", "boom"))`.
+List what the library really raises and what the service really answers with: `Failure(TimeoutError)`, `Failure(httpx.ReadTimeout("timed out"))`, `Failure(subprocess.CompletedProcess([], 1, "", "boom"), label="exit 1")`.
 
-Add `when=` to a failure that cannot happen as things stand, such as a bank declining a charge it has already taken: `raises(Declined, when=lambda guest, amount, key: key not in bank.charges)`. It is called with the arguments of each call, as the call is made, so it can look at the fake.
+Add `when=` to a failure that cannot happen as things stand, such as a bank declining a charge it has already taken: `Failure(Declined, when=lambda guest, amount, key: key not in bank.charges)`. It is called with the arguments of each call, as the call is made, so it can look at the fake.
 
-## 4. Write each promise as a function, and check them all
+## 4. Write each promise as an assertion, and check them all
 
 ```python
-from footfault import Boundary, cases, check, raises, restores
+from footfault import Failure, Patch, check, run
 
 
 class Store:
@@ -67,44 +67,44 @@ def save_report(store):
 
 def test_a_report_is_stored_whole_or_not_at_all():
     store = Store()
-    boundaries = [Boundary(store.put, failures=[raises(TimeoutError)])]
+    patches = [Patch(store.put, failures=[Failure(TimeoutError)])]
 
-    def true_means_both_are_stored(case):
-        if case.result:
+    def true_means_both_are_stored(result):
+        if result.return_value:
             assert sorted(store.objects) == ["index", "report"]
 
-    def false_means_neither_is_stored(case):
-        if not case.result:
+    def false_means_neither_is_stored(result):
+        if not result.return_value:
             assert store.objects == {}
 
     check(
-        cases(lambda: save_report(store), boundaries, before=restores(store)),
+        run(lambda: save_report(store), patches, reset=[store]),
         true_means_both_are_stored,
         false_means_neither_is_stored,
     )
 ```
 
-- A promise is a function that takes `case` and asserts, named after what it promises. `check` calls each after every run. A failing test names the promises that broke, and tells the first run that broke each.
-- Assert on `case.result`, which is what the target returned, and on what the run left behind.
-- Leave out the runs a promise says nothing about with `if`, and only those: a promise is reported as not checked when no run gets to one of its `assert`s. So use `assert`, not `pytest.fail` under an `if`. One that some parameters of the test cannot reach is given to `check` for the others only.
+- An assertion is a function that takes `result` and asserts, named after what must hold. `check` calls each after every run. A failing test names the assertions that broke, and tells the first run that broke each.
+- Assert on `result.return_value`, which is what the target returned, and on what the run left behind.
+- Leave out the runs an assertion says nothing about with `if`, and only those: an assertion is reported as not checked when no run gets to one of its `assert`s. So use `assert`, not `pytest.fail` under an `if`. One that some parameters of the test cannot reach is given to `check` for the others only.
 - An exception the target lets out ends the test. Where raising is right, catch it in the target and return it.
-- `case.failed("delete")` is the calls to `delete` that failed, and `len(case.calls_to("put"))` counts the calls to `put`, failed or not.
+- `result.failed_calls(to=store.delete)` is the calls to `delete` that failed, and `len(result.calls(to=store.put))` counts the calls to `put`, failed or not.
 - `check` returns how many runs there were, to compare with how many the test is to make.
-- For a single promise, a loop does as well: `for case in cases(...): assert ..., case`.
+- For a single assertion, a loop does as well: `for result in run(...): assert ..., result`.
 
-The calls the code makes only after a failure, such as retries, clean-ups, and error reports, are failed too. A call the code tries again fails once in one run, and until the code gives up in another: `len(case.failed("put")) > 1` tells the second. Where the code makes several calls to one boundary and goes on after one fails, one more run fails all of them. Look at every call in `case.failed_calls`, not at `case.failure` alone. Make the wait between tries short in the test.
+The calls the code makes only after a failure, such as retries, clean-ups, and error reports, are failed too. A call the code tries again fails once in one run, and until the code gives up in another: `len(result.failed_calls(to=store.put)) > 1` tells the second. Where the code makes several calls to one patched function and goes on after one fails, one more run fails all of them. Look at all of `result.failures()`, not at the first alone. Make the wait between tries short in the test.
 
 ## 5. Check that the test can fail
 
 A test that passes may have reached nothing. Do all three:
 
-- Run `pytest -v`. It ends with how many runs each test made and what they failed. A boundary with `x0` was never failed. With `-vv`, each promise follows with the runs it was checked on: one meant for most runs that is checked on few leaves too many out.
-- Run `print(next(cases(target, boundaries)).explain())`. It lists the calls that get failed, and the files, programs, and connections the code used that no boundary names. Add those whose failure matters to a promise.
-- Break the code on purpose, one place at a time: take out a clean-up, catch the wrong exception, report success after the last retry. If the test still passes, it needs another promise or another failure. Put the code back.
+- Run `pytest -v`. It ends with how many runs each test made and what they failed. A patch with `x0` was never failed. With `-vv`, each assertion follows with the runs it was checked on: one meant for most runs that is checked on few leaves too many out.
+- Run `print(next(run(target, patches)).explain())`. It lists the calls that get failed, and the files, programs, and connections the code used that no patch names. Add those whose failure matters to an assertion.
+- Break the code on purpose, one place at a time: take out a clean-up, catch the wrong exception, report success after the last retry. If the test still passes, it needs another assertion or another failure. Put the code back.
 
 ## More
 
 - Whole tests to start from: https://github.com/iwamot/footfault/blob/main/docs/examples.md
-- Choosing failures and promises, async code, reading a failing test: https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md
-- Streams, threads, `NoBoundaryCalled`, `RunsDiffer`: https://github.com/iwamot/footfault/blob/main/docs/boundaries.md
+- Choosing failures and assertions, async code, reading a failing test: https://github.com/iwamot/footfault/blob/main/docs/writing-tests.md
+- Streams, threads, `NoCallToFailError`, `InconsistentCallsError`: https://github.com/iwamot/footfault/blob/main/docs/patches.md
 - Every argument and attribute: https://github.com/iwamot/footfault/blob/main/docs/reference.md

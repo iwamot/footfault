@@ -18,7 +18,7 @@ from types import FunctionType, MethodType, SimpleNamespace
 
 import pytest
 
-from footfault import Boundary, NoBoundaryCalled, cases, raises, returns
+from footfault import Failure, NoCallToFailError, Patch, run
 
 READ = "read"
 
@@ -244,13 +244,13 @@ owner("a class with its own", lambda: type("Holder", (), {"read": staticmethod(r
 @pytest.mark.parametrize("name", OWNERS)
 def test_an_owner_is_left_as_it_was_however_the_runs_end(name: str, missing: str):
     held, state = OWNERS[name]()
-    boundary = Boundary(getattr(held, READ), failures=[raises(Refused)])
+    patch = Patch(getattr(held, READ), failures=[Failure(Refused)])
     before = state()
-    refusing = Boundary(Frozen().read)
-    boundaries = {
-        "": [boundary],
-        "before": [refusing, boundary],
-        "after": [boundary, refusing],
+    refusing = Patch(Frozen().read)
+    patches = {
+        "": [patch],
+        "before": [refusing, patch],
+        "after": [patch, refusing],
     }[missing]
     given: list[object] = []
 
@@ -262,7 +262,7 @@ def test_an_owner_is_left_as_it_was_however_the_runs_end(name: str, missing: str
             given.append("refused")
 
     try:
-        list(cases(target, boundaries))
+        list(run(target, patches))
     except (AttributeError, Refused) as error:
         assert given == []
         assert missing or "then raises" in name
@@ -371,8 +371,12 @@ PRICKLY: dict[str, Callable[[], tuple[object, object]]] = {
 @pytest.mark.parametrize("name", PRICKLY)
 def test_code_that_calling_does_not_run_does_not_get_in_the_way(name: str):
     held, reached = PRICKLY[name]()
-    boundary = Boundary(
-        getattr(held, READ), failures=[raises(Refused), returns("odd", real)]
+    patch = Patch(
+        getattr(held, READ),
+        failures=[
+            Failure(Refused),
+            Failure(real, label="odd"),
+        ],
     )
 
     async def target() -> object:
@@ -383,10 +387,10 @@ def test_code_that_calling_does_not_run_does_not_get_in_the_way(name: str):
         except Refused:
             return "refused"
 
-    runs = list(cases(target, [boundary]))
+    runs = list(run(target, [patch]))
 
-    assert [case.result for case in runs] == ["real", "refused", "real"]
-    assert all(str(case) for case in runs)
+    assert [result.return_value for result in runs] == ["real", "refused", "real"]
+    assert all(str(result) for result in runs)
 
 
 class Made:
@@ -414,9 +418,9 @@ def test_a_call_is_made_when_the_code_reads_it_where_the_class_is_the_owner():
             notes.append("refused")
         return list(notes)
 
-    boundary = Boundary(Made.read, failures=[raises(Refused)])
+    patch = Patch(Made.read, failures=[Failure(Refused)])
 
-    assert [case.result for case in cases(target, [boundary])] == [
+    assert [result.return_value for result in run(target, [patch])] == [
         ["started", "made"],
         ["started", "made", "refused"],
         ["started", "made", "refused"],
@@ -436,10 +440,10 @@ def test_a_method_written_in_c_that_an_instance_holds_is_still_bound_to_it():
             table.get == get,
         )
 
-    (run,) = cases(target, [Boundary(table.get)])
+    (result,) = run(target, [Patch(table.get)])
 
-    assert run.result == target()
-    assert run.calls[0].args == ("a",)
+    assert result.return_value == target()
+    assert result.calls()[0].args == ("a",)
 
 
 def test_a_call_with_no_annotations_does_not_show_those_of_its_stand_in():
@@ -449,7 +453,9 @@ def test_a_call_with_no_annotations_does_not_show_those_of_its_stand_in():
         outside.read()
         return inspect.get_annotations(outside.read)
 
-    assert [case.result for case in cases(target, [Boundary(outside.read)])] == [{}]
+    assert [result.return_value for result in run(target, [Patch(outside.read)])] == [
+        {}
+    ]
 
 
 class Documented:
@@ -466,9 +472,9 @@ def test_a_call_that_is_an_object_shows_its_documentation():
         outside.read()
         return inspect.getdoc(outside.read)
 
-    (run,) = cases(target, [Boundary(outside.read)])
+    (result,) = run(target, [Patch(outside.read)])
 
-    assert run.result == "Reads it."
+    assert result.return_value == "Reads it."
 
 
 def test_a_class_whose_stand_in_the_code_deleted_is_left_without_it():
@@ -481,9 +487,9 @@ def test_a_class_whose_stand_in_the_code_deleted_is_left_without_it():
         delattr(holder, name)
         return list(given)
 
-    (run,) = cases(target, [Boundary(getattr(holder, name))])
+    (result,) = run(target, [Patch(getattr(holder, name))])
 
-    assert run.result == [("a", 1)]
+    assert result.return_value == [("a", 1)]
     assert name not in vars(holder)
 
 
@@ -510,9 +516,9 @@ def test_a_property_of_an_instance_is_read_once_before_the_code_runs():
         counted.read()
         return reads
 
-    (run,) = cases(target, [Boundary(counted.read)])
+    (result,) = run(target, [Patch(counted.read)])
 
-    assert run.result == 1
+    assert result.return_value == 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -525,7 +531,7 @@ def test_an_instance_that_refuses_the_stand_in_says_to_name_its_class():
     frozen = Frozen()
 
     with pytest.raises(dataclasses.FrozenInstanceError) as refused:
-        next(cases(frozen.read, [Boundary(frozen.read)]))
+        next(run(frozen.read, [Patch(frozen.read)]))
 
     assert refused.value.__notes__ == [
         (
@@ -533,8 +539,8 @@ def test_an_instance_that_refuses_the_stand_in_says_to_name_its_class():
             " `Frozen.read` instead."
         )
     ]
-    by_class = cases(lambda: frozen.read(), [Boundary(Frozen.read)])
-    assert [case.result for case in by_class] == ["real"]
+    by_class = run(lambda: frozen.read(), [Patch(Frozen.read)])
+    assert [result.return_value for result in by_class] == ["real"]
 
 
 class Connection(sqlite3.Connection):
@@ -543,10 +549,10 @@ class Connection(sqlite3.Connection):
 
 def test_a_type_no_one_can_change_says_to_use_a_subclass():
     connection = sqlite3.connect(":memory:")
-    boundary = Boundary(connection.execute)
+    patch = Patch(connection.execute)
 
     with pytest.raises((AttributeError, TypeError)) as refused:
-        next(cases(lambda: connection.execute("select 1"), [boundary]))
+        next(run(lambda: connection.execute("select 1"), [patch]))
     connection.close()
 
     assert refused.value.__notes__ == [
@@ -561,16 +567,16 @@ def test_a_type_no_one_can_change_says_to_use_a_subclass():
 
 def test_a_method_of_a_type_no_one_can_change_says_that_its_subclasses_have_it():
     connection = sqlite3.connect(":memory:")
-    boundary = Boundary(sqlite3.Connection.execute)
+    patch = Patch(sqlite3.Connection.execute)
 
-    with pytest.raises(NoBoundaryCalled, match="is replaced on its subclasses alone"):
-        next(cases(lambda: connection.execute("select 1"), [boundary]))
+    with pytest.raises(NoCallToFailError, match="is replaced on its subclasses alone"):
+        next(run(lambda: connection.execute("select 1"), [patch]))
     connection.close()
 
 
 def test_a_subclass_of_a_type_no_one_can_change_can_be_the_owner():
     connection = sqlite3.connect(":memory:", factory=Connection)
-    failure = raises(sqlite3.OperationalError)
+    failure = Failure(sqlite3.OperationalError)
 
     def target() -> object:
         try:
@@ -578,9 +584,9 @@ def test_a_subclass_of_a_type_no_one_can_change_can_be_the_owner():
         except sqlite3.OperationalError:
             return "failed"
 
-    runs = cases(target, [Boundary(Connection.execute, failures=[failure])])
+    runs = run(target, [Patch(Connection.execute, failures=[failure])])
 
-    assert [case.result for case in runs] == [(1,), "failed"]
+    assert [result.return_value for result in runs] == [(1,), "failed"]
     assert "execute" not in vars(Connection)
     connection.close()
 
@@ -598,7 +604,7 @@ def test_a_coroutine_from_a_target_run_in_an_event_loop_is_refused():
 
     async def test() -> None:
         with pytest.raises(RuntimeError, match="test that is not async"):
-            next(cases(target, [Boundary(outside.read)]))
+            next(run(target, [Patch(outside.read)]))
 
     asyncio.run(test())
 
@@ -618,6 +624,6 @@ class Fixed(metaclass=RefusesAll):
 
 def test_a_class_that_refuses_the_stand_in_is_not_told_to_name_itself():
     with pytest.raises(AttributeError, match="read is fixed") as refused:
-        next(cases(lambda: Fixed().read(), [Boundary(Fixed.read)]))
+        next(run(lambda: Fixed().read(), [Patch(Fixed.read)]))
 
     assert not hasattr(refused.value, "__notes__")

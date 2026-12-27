@@ -1,4 +1,4 @@
-"""What pytest shows of a test that fails while it looks at a case."""
+"""What pytest shows of a test that fails while it looks at a run."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from footfault import Boundary, Case, cases, raises
-from footfault._cases import _place, _whose
+from footfault import Failure, Patch, Result, run
+from footfault._runs import _place, _whose
 
 pytest_plugins = ["pytester"]
 
@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 done = []
 store = SimpleNamespace(put=done.append)
@@ -40,8 +40,8 @@ def publish():
 
 
 def runs():
-    failures = [raises(OSError), raises(TimeoutError)]
-    return cases(publish, [Boundary(store.put, failures=failures)], before=done.clear)
+    failures = [Failure(OSError), Failure(TimeoutError)]
+    return run(publish, [Patch(store.put, failures=failures)], reset=[done.clear])
 
 
 def whole(result):
@@ -61,24 +61,24 @@ SHOWN = {
     "in a loop": (
         """
 def test_it():
-    for case in runs():
-        assert whole(case.result)
+    for result in runs():
+        assert whole(result.return_value)
 """,
         [SECOND, *THEN],
     ),
-    "with the case as the message": (
+    "with the run as the message": (
         """
 def test_it():
-    for case in runs():
-        assert whole(case.result), case
+    for result in runs():
+        assert whole(result.return_value), result
 """,
         THEN,
     ),
-    "with the case first in the message": (
+    "with the run first in the message": (
         """
 def test_it():
-    for case in runs():
-        assert whole(case.result), (case, done)
+    for result in runs():
+        assert whole(result.return_value), (result, done)
 """,
         THEN,
     ),
@@ -87,23 +87,23 @@ def test_it():
 def test_it():
     taken = runs()
     happy = next(taken)
-    assert not whole(happy.result)
+    assert not whole(happy.return_value)
 """,
         ["footfault: no call failing", "footfault: the target returned True"],
     ),
     "another error": (
         """
 def test_it():
-    for case in runs():
-        {True: 1}[whole(case.result)]
+    for result in runs():
+        {True: 1}[whole(result.return_value)]
 """,
         [SECOND, *THEN],
     ),
     "after leaving the loop": (
         """
 def test_it():
-    for case in runs():
-        if not whole(case.result):
+    for result in runs():
+        if not whole(result.return_value):
             break
     assert done == []
 """,
@@ -112,9 +112,9 @@ def test_it():
     "subtests": (
         """
 def test_it(subtests):
-    for case in runs():
+    for result in runs():
         with subtests.test():
-            assert whole(case.result)
+            assert whole(result.return_value)
 """,
         [SECOND, *THEN, ALSO, *THEN],
     ),
@@ -122,8 +122,8 @@ def test_it(subtests):
         """
 class TestIt(unittest.TestCase):
     def test_it(self):
-        for case in runs():
-            self.assertTrue(whole(case.result))
+        for result in runs():
+            self.assertTrue(whole(result.return_value))
 """,
         [SECOND, *THEN],
     ),
@@ -135,8 +135,8 @@ class Broken(Exception):
 
 
 def test_it():
-    for case in runs():
-        if not whole(case.result):
+    for result in runs():
+        if not whole(result.return_value):
             raise Broken
 """,
         [SECOND, *THEN],
@@ -146,15 +146,15 @@ def test_it():
 def test_it(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     tmp_path.rmdir()
-    for case in runs():
-        assert whole(case.result)
+    for result in runs():
+        assert whole(result.return_value)
 """,
         [SECOND, *THEN],
     ),
-    "after every case": (
+    "after every run": (
         """
 def test_it():
-    for case in runs():
+    for result in runs():
         pass
     assert done == []
 """,
@@ -163,8 +163,8 @@ def test_it():
     "an error of a run, which names it itself": (
         """
 def test_it():
-    failures = [raises(KeyError)]
-    for case in cases(publish, [Boundary(store.put, failures=failures)]):
+    failures = [Failure(KeyError)]
+    for result in run(publish, [Patch(store.put, failures=failures)]):
         pass
 """,
         [
@@ -182,7 +182,7 @@ def test_it():
         except OSError:
             pytest.fail("refused")
 
-    for case in cases(refusing, [Boundary(store.put, failures=[raises(OSError)])]):
+    for result in run(refusing, [Patch(store.put, failures=[Failure(OSError)])]):
         pass
 """,
         [
@@ -196,8 +196,8 @@ def test_it():
 def test_it(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     tmp_path.rmdir()
-    failures = [raises(KeyError)]
-    for case in cases(publish, [Boundary(store.put, failures=failures)]):
+    failures = [Failure(KeyError)]
+    for result in run(publish, [Patch(store.put, failures=failures)]):
         pass
 """,
         [
@@ -224,9 +224,7 @@ def test_it():
 
 
 @pytest.mark.parametrize("kind", SHOWN)
-def test_a_failing_test_shows_the_case_it_looks_at(
-    kind: str, pytester: pytest.Pytester
-):
+def test_a_failing_test_shows_the_run_it_looks_at(kind: str, pytester: pytest.Pytester):
     test, notes = SHOWN[kind]
     pytester.makepyfile(test_it=SETTING + test)
 
@@ -252,9 +250,9 @@ def test_what_passing_tests_tried_is_listed_when_pytest_is_verbose(
 
 def undone(*names):
     return [
-        Boundary(store.put, failures=[raises(OSError), raises(TimeoutError)]),
-        Boundary(store.undo, failures=[raises(OSError)]),
-        Boundary(store.log),
+        Patch(store.put, failures=[Failure(OSError), Failure(TimeoutError)]),
+        Patch(store.undo, failures=[Failure(OSError)]),
+        Patch(store.log),
     ]
 
 
@@ -272,27 +270,27 @@ def target():
 
 
 def test_nothing_looked_at():
-    assert not cases.__doc__.startswith("x")
+    assert not run.__doc__.startswith("x")
 
 
 def test_tried():
-    for case in cases(target, undone()):
+    for result in run(target, undone()):
         pass
 
 
 def test_twice():
     for _ in range(2):
-        for case in cases(target, undone()):
+        for result in run(target, undone()):
             pass
 
 
 def test_only_answered():
-    list(cases(target, [Boundary(store.put)]))
+    list(run(target, [Patch(store.put)]))
 
 
 def test_failing():
-    for case in runs():
-        assert whole(case.result)
+    for result in runs():
+        assert whole(result.return_value)
 """
     )
 
@@ -326,7 +324,7 @@ def test_tried(tries):
             except OSError:
                 pass
 
-    list(cases(target, [Boundary(store.put, failures=[raises(OSError)])]))
+    list(run(target, [Patch(store.put, failures=[Failure(OSError)])]))
 """
     )
 
@@ -343,7 +341,7 @@ def test_tried(tries):
     )
 
 
-def test_the_promises_a_passing_test_checked_are_listed_when_pytest_is_more_verbose(
+def test_the_assertions_a_passing_test_checked_are_listed_when_pytest_is_more_verbose(
     pytester: pytest.Pytester,
 ):
     pytester.makepyfile(
@@ -352,17 +350,17 @@ def test_the_promises_a_passing_test_checked_are_listed_when_pytest_is_more_verb
 from footfault import check
 
 
-def a_failed_publish_says_so(case):
-    assert case.result is False
+def a_failed_publish_says_so(result):
+    assert result.return_value is False
 
 
-def a_second_put_that_timed_out_says_so(case):
-    if case.calls[0].failure is None and "TimeoutError" in str(case.failure):
-        assert case.result is False
+def a_second_put_that_timed_out_says_so(result):
+    if result.calls()[0].failure is None and any("TimeoutError" in str(each) for each in result.failures()):
+        assert result.return_value is False
 
 
-def every_publish_ends(case):
-    assert case.result in (True, False)
+def every_publish_ends(result):
+    assert result.return_value in (True, False)
 
 
 def test_checked():
@@ -373,7 +371,7 @@ def test_checked():
 
 
 def test_looped():
-    for case in runs():
+    for result in runs():
         pass
 """
     )
@@ -406,7 +404,7 @@ import os
 import signal
 from types import SimpleNamespace
 
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 store = SimpleNamespace(put=lambda: None)
 
@@ -427,7 +425,7 @@ def hanging():
 def test_it():
     # A shell that runs the tests in the background has Ctrl-C ignored.
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    for case in cases(hanging, [Boundary(store.put, failures=[raises(OSError)])]):
+    for result in run(hanging, [Patch(store.put, failures=[Failure(OSError)])]):
         pass
 """
     )
@@ -461,14 +459,14 @@ def test_it():
     assert pytester.runpytest_subprocess().ret == pytest.ExitCode.OK
 
 
-def failing(target: Callable[[SimpleNamespace], object]) -> Case[object]:
+def failing(target: Callable[[SimpleNamespace], object]) -> Result[object]:
     api = SimpleNamespace(get=lambda: "real", get_async=got)
-    boundaries = [
-        Boundary(getattr(api, name), failures=[raises(OSError)])
+    patches = [
+        Patch(getattr(api, name), failures=[Failure(OSError)])
         for name in ("get", "get_async")
     ]
-    _, run = cases(lambda: target(api), boundaries)
-    return run
+    _, result = run(lambda: target(api), patches)
+    return result
 
 
 async def got() -> str:
@@ -520,8 +518,9 @@ def test_what_finding_a_place_takes_can_itself_be_failed(owner: object, name: st
             return "failed"
         return "whole"
 
-    _, *failed = cases(
-        target, [Boundary(getattr(owner, name), failures=[raises(OSError)])]
+    _, *failed = run(
+        target,
+        [Patch(getattr(owner, name), failures=[Failure(OSError)])],
     )
 
     assert failed

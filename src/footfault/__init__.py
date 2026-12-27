@@ -1,23 +1,20 @@
 """Run code once for each way one of its outside calls can fail.
 
-`python -m footfault` prints how to write a test with it, step by step.
+`python -m footfault guide` prints how to write a test with it, step by step.
 """
 
 from __future__ import annotations
 
-from footfault._cases import (
-    Boundary,
+from footfault._check import check
+from footfault._runs import (
     Call,
-    Case,
     Failure,
-    NoBoundaryCalled,
-    RunsDiffer,
-    cases,
-    raises,
-    returns,
+    InconsistentCallsError,
+    NoCallToFailError,
+    Patch,
+    Result,
+    run,
 )
-from footfault._promises import check
-from footfault._restores import restores
 
 try:
     from footfault._version import __version__
@@ -25,16 +22,13 @@ except ImportError:
     __version__ = "0.0.0+unknown"
 
 __all__ = [
-    "Boundary",
     "Call",
-    "Case",
     "Failure",
-    "NoBoundaryCalled",
-    "RunsDiffer",
+    "InconsistentCallsError",
+    "NoCallToFailError",
+    "Patch",
+    "Result",
     "__version__",
-    "cases",
     "check",
-    "raises",
-    "restores",
-    "returns",
+    "run",
 ]

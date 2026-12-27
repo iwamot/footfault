@@ -21,7 +21,13 @@ from typing import Self
 
 import pytest
 
-from footfault import Boundary, Failure, cases, raises, returns
+from footfault import Call, Failure, Patch, run
+
+
+def step_of(call: Call) -> int | None:
+    """Which step of a stream a call is, as its text says."""
+    said = re.search(r" step (\d+)$", str(call))
+    return None if said is None else int(said[1])
 
 
 class Refused(Exception):
@@ -130,11 +136,11 @@ async def every(api: SimpleNamespace) -> object:
 
 
 def bad() -> Failure:
-    return returns("bad", lambda: "bad")
+    return Failure("bad", label="bad")
 
 
 def refused() -> Failure:
-    return raises(Refused)
+    return Failure(Refused)
 
 
 def unnamed(shown: object) -> str:
@@ -154,24 +160,24 @@ def test_a_function_that_gives_a_coroutine_or_a_stream_fails_as_an_async_one(
     def runs(wrap: Callable[[Callable[..., object]], object]) -> list[object]:
         service = Service(wrap)
         failure = make()
-        boundaries = [
-            Boundary(getattr(service.api, name), failures=[failure])
+        patches = [
+            Patch(getattr(service.api, name), failures=[failure])
             for name in ("send", "read", "note")
         ]
         return [
             (
-                unnamed(case),
-                case.result,
+                unnamed(result),
+                result.return_value,
                 [
                     (unnamed(call), call.args, call.failure is None)
-                    for call in case.calls
+                    for call in result.calls()
                 ],
                 list(service.reached),
             )
-            for case in cases(
+            for result in run(
                 lambda: use(service.api),
-                boundaries,
-                before=service.reached.clear,
+                patches,
+                reset=[service.reached.clear],
             )
         ]
 
@@ -195,12 +201,12 @@ def test_a_function_that_makes_calls_before_it_gives_a_stream_fails_at_each_step
         except Refused:
             return "refused"
 
-    boundaries = [
-        Boundary(getattr(api, name), failures=[raises(Refused)])
+    patches = [
+        Patch(getattr(api, name), failures=[Failure(Refused)])
         for name in ("read_signed", "sign")
     ]
 
-    runs = [(str(case), case.result) for case in cases(target, boundaries)]
+    runs = [(str(result), result.return_value) for result in run(target, patches)]
 
     # What `read_signed` calls itself is not of the code.
     named = "to SimpleNamespace.read_signed() step {0} failing with Refused()"
@@ -271,9 +277,10 @@ def test_a_request_fails_unsent_however_the_code_waits_for_it(
         except Refused:
             return "refused"
 
-    boundary = Boundary(api.get, failures=[make()])
+    patch = Patch(api.get, failures=[make()])
     runs = [
-        (case.result, list(log)) for case in cases(target, [boundary], before=log.clear)
+        (result.return_value, list(log))
+        for result in run(target, [patch], reset=[log.clear])
     ]
 
     assert runs == [("real", done), (gives, [])]
@@ -302,9 +309,9 @@ def test_a_request_that_hangs_can_be_cancelled():
         await asyncio.Event().wait()
 
     runs: list[object] = []
-    boundary = Boundary(api.get, failures=[Failure("hangs", hang)])
-    for case in cases(cancelling, [boundary]):
-        runs.append(case.result)
+    patch = Patch(api.get, failures=[Failure(hang, label="hangs")])
+    for result in run(cancelling, [patch]):
+        runs.append(result.return_value)
 
     assert runs == ["real", asyncio.CancelledError]
     assert log == ["sent"]
@@ -371,10 +378,10 @@ def test_each_step_of_a_generator_fails_on_its_own(held: str):
             except Refused:
                 return [*read, "refused"]
 
-    boundary = Boundary(lines.api.lines, failures=[refused()])
+    patch = Patch(lines.api.lines, failures=[refused()])
     runs = [
-        (case.result, [call.step for call in case.calls], lines.log[-1])
-        for case in cases(one_by_one, [boundary], before=lines.log.clear)
+        (result.return_value, [step_of(call) for call in result.calls()], lines.log[-1])
+        for result in run(one_by_one, [patch], reset=[lines.log.clear])
     ]
 
     assert runs == [
@@ -384,18 +391,18 @@ def test_each_step_of_a_generator_fails_on_its_own(held: str):
         (["a", "b", "refused"], [0, 1, 2], "closed"),
     ]
     assert "refused as it is called" not in [
-        case.result for case in cases(target, [boundary])
+        result.return_value for result in run(target, [patch])
     ]
 
 
 def test_a_generator_gives_what_a_failure_returns():
     lines = Lines("decorated")
-    boundary = Boundary(lines.api.lines, failures=[bad()])
+    patch = Patch(lines.api.lines, failures=[bad()])
 
     def target() -> object:
         return [list(lines.api.lines()) for _ in range(2)]
 
-    runs = [case.result for case in cases(target, [boundary])]
+    runs = [result.return_value for result in run(target, [patch])]
 
     later = ["a", "b"]
     assert runs[:4] == [
@@ -414,9 +421,9 @@ def test_a_generator_gets_what_the_code_sends_it(held: str):
         given = lines.api.lines()
         return [next(given), given.send("sent"), next(given, "ended")]
 
-    (run,) = cases(target, [Boundary(lines.api.lines)])
+    (result,) = run(target, [Patch(lines.api.lines)])
 
-    assert run.result == ["a", "b", "ended"]
+    assert result.return_value == ["a", "b", "ended"]
     assert lines.log == ["sent", None, "closed"]
 
 
@@ -448,9 +455,9 @@ def test_an_answer_that_takes_nothing_sent_goes_on():
         given = api.read()
         return [await anext(given), await given.asend("sent")]
 
-    (run,) = cases(target, [Boundary(lines.api.lines, answer=lambda: "ab")])
-    (later,) = cases(reading, [Boundary(api.read, answer=Plain)])
-    assert run.result == later.result == ["a", "b"]
+    (result,) = run(target, [Patch(lines.api.lines, fake=lambda: "ab")])
+    (later,) = run(reading, [Patch(api.read, fake=Plain)])
+    assert result.return_value == later.return_value == ["a", "b"]
 
 
 def test_a_generator_that_is_kept_elsewhere_is_closed_and_keeps_its_arguments():
@@ -472,11 +479,11 @@ def test_a_generator_that_is_kept_elsewhere_is_closed_and_keeps_its_arguments():
         given.close()
         return first
 
-    (run,) = cases(target, [Boundary(api.count)])
+    (result,) = run(target, [Patch(api.count)])
 
-    assert (run.result, next(kept[0], "ended")) == ("a", "ended")
-    (call,) = run.calls
-    assert (call.args, call.kwargs, call.step) == (("a",), {"end": "b"}, 0)
+    assert (result.return_value, next(kept[0], "ended")) == ("a", "ended")
+    (call,) = result.calls()
+    assert (call.args, call.kwargs, step_of(call)) == (("a",), {"end": "b"}, 0)
 
 
 def test_a_coroutine_written_as_a_generator_fails_where_it_is_awaited():
@@ -490,9 +497,12 @@ def test_a_coroutine_written_as_a_generator_fails_where_it_is_awaited():
     async def target() -> object:
         return await api.old()
 
-    (run,) = cases(target, [Boundary(api.old)])
+    (result,) = run(target, [Patch(api.old)])
 
-    assert (run.result, [call.step for call in run.calls]) == ("real", [None])
+    assert (result.return_value, [step_of(call) for call in result.calls()]) == (
+        "real",
+        [None],
+    )
 
 
 def test_an_async_generator_gets_what_the_code_sends_it():
@@ -508,9 +518,9 @@ def test_an_async_generator_gets_what_the_code_sends_it():
         given = api.read()
         return [await anext(given), await given.asend("sent")]
 
-    (run,) = cases(target, [Boundary(api.read)])
+    (result,) = run(target, [Patch(api.read)])
 
-    assert (run.result, log) == (["a", "b"], ["sent"])
+    assert (result.return_value, log) == (["a", "b"], ["sent"])
 
 
 @pytest.mark.parametrize("held", HELD)
@@ -523,9 +533,9 @@ def test_a_generator_left_early_closes_its_answer(held: str):
         given.close()
         return first, list(lines.log)
 
-    (run,) = cases(target, [Boundary(lines.api.lines)])
+    (result,) = run(target, [Patch(lines.api.lines)])
 
-    assert run.result == ("a", ["closed"])
+    assert result.return_value == ("a", ["closed"])
 
 
 def test_an_answer_for_a_generator_is_any_iterable():
@@ -534,10 +544,10 @@ def test_an_answer_for_a_generator_is_any_iterable():
     def target() -> list[str]:
         return list(lines.api.lines())
 
-    (run,) = cases(target, [Boundary(lines.api.lines, answer=lambda: ["c"])])
-    assert run.result == ["c"]
-    with pytest.raises(TypeError, match="the generator Lines._lines is not"):
-        next(cases(target, [Boundary(lines.api.lines, answer=lambda: None)]))
+    (result,) = run(target, [Patch(lines.api.lines, fake=lambda: ["c"])])
+    assert result.return_value == ["c"]
+    with pytest.raises(TypeError, match="the generator Lines._lines gave is not"):
+        next(run(target, [Patch(lines.api.lines, fake=lambda: None)]))
 
 
 class Connecting:
@@ -587,7 +597,7 @@ def test_what_is_entered_later_fails_as_it_is_entered(how: str, name: str):
     failure = {
         "raises": refused,
         "returns": bad,
-        "returns one to enter": lambda: returns("lent", lambda: lend(log)),
+        "returns one to enter": lambda: Failure(lambda: lend(log), label="lent"),
     }[how]()
     fails, leaves = {
         "raises": ("refused", []),
@@ -610,9 +620,10 @@ def test_what_is_entered_later_fails_as_it_is_entered(how: str, name: str):
                 got.append("refused")
         return got
 
-    boundary = Boundary(getattr(connecting.api, name), failures=[failure])
+    patch = Patch(getattr(connecting.api, name), failures=[failure])
     runs = [
-        (case.result, list(log)) for case in cases(target, [boundary], before=log.clear)
+        (result.return_value, list(log))
+        for result in run(target, [patch], reset=[log.clear])
     ]
 
     real = ["opened", "closed"]
@@ -626,14 +637,14 @@ def test_what_is_entered_later_fails_as_it_is_entered(how: str, name: str):
 
 def test_what_is_entered_in_place_of_an_answer_can_keep_an_exception_in():
     connecting = Connecting()
-    instead = returns("quiet", lambda: contextlib.suppress(KeyError))
+    instead = Failure(contextlib.suppress(KeyError), label="quiet")
 
     def target() -> str:
         with connecting.api.connect():
             raise KeyError
         return "went on"
 
-    runs = cases(target, [Boundary(connecting.api.connect, failures=[instead])])
+    runs = run(target, [Patch(connecting.api.connect, failures=[instead])])
 
     with pytest.raises(KeyError):
         next(runs)
@@ -644,8 +655,8 @@ def test_what_is_entered_in_place_of_an_answer_can_keep_an_exception_in():
         except KeyError:
             return "raised"
 
-    runs = cases(keeping, [Boundary(connecting.api.connect, failures=[instead])])
-    assert [case.result for case in runs] == ["raised", "went on"]
+    runs = run(keeping, [Patch(connecting.api.connect, failures=[instead])])
+    assert [result.return_value for result in runs] == ["raised", "went on"]
 
 
 @pytest.mark.filterwarnings("error")
@@ -657,9 +668,10 @@ def test_a_request_fails_where_it_is_awaited():
         got = await asyncio.gather(api.get(), api.get(), return_exceptions=True)
         return [repr(each) for each in got]
 
-    boundary = Boundary(api.get, failures=[refused()])
+    patch = Patch(api.get, failures=[refused()])
     runs = [
-        (case.result, len(log)) for case in cases(target, [boundary], before=log.clear)
+        (result.return_value, len(log))
+        for result in run(target, [patch], reset=[log.clear])
     ]
 
     assert runs == [
@@ -688,9 +700,9 @@ def test_a_call_that_gives_a_future_fails_as_it_is_called():
         return future
 
     api = SimpleNamespace(start=start)
-    boundary = Boundary(api.start, failures=[refused()])
+    patch = Patch(api.start, failures=[refused()])
 
-    assert [case.result for case in cases(target, [boundary])] == [
+    assert [result.return_value for result in run(target, [patch])] == [
         ("'real'", [True]),
         # The work of a future starts with the call.
         "refused as it is called",
@@ -712,6 +724,6 @@ def test_a_copy_of_an_instance_makes_its_own_calls_where_its_class_is_named(
 ):
     counter = Counter()
 
-    (run,) = cases(lambda: copied(counter).add().count, [Boundary(Counter.add)])
+    (result,) = run(lambda: copied(counter).add().count, [Patch(Counter.add)])
 
-    assert (run.result, len(run.calls), counter.count) == (1, 1, 0)
+    assert (result.return_value, len(result.calls()), counter.count) == (1, 1, 0)

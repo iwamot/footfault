@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Generator
 from types import SimpleNamespace
 
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 EACH_END = [["a", "b"], [], ["a"], ["a", "b"]]
 
@@ -27,10 +27,10 @@ def test_a_stream_ends_where_it_is_cut_short():
         assert closed == ["lines"]
         return got
 
-    ends = raises(StopAsyncIteration)
-    runs = cases(target, [Boundary(api.lines, failures=[ends])], before=closed.clear)
+    ends = Failure(StopAsyncIteration)
+    runs = run(target, [Patch(api.lines, failures=[ends])], reset=[closed.clear])
 
-    assert [case.result for case in runs] == EACH_END
+    assert [result.return_value for result in runs] == EACH_END
 
 
 def test_a_generator_ends_where_it_is_cut_short_with_the_value_it_is_given():
@@ -54,13 +54,13 @@ def test_a_generator_ends_where_it_is_cut_short_with_the_value_it_is_given():
             except StopIteration as end:
                 return got, end.value
 
-    ends = raises(lambda: StopIteration("cut"))
-    runs = cases(target, [Boundary(api.lines, failures=[ends])])
+    ends = Failure(StopIteration("cut"))
+    runs = run(target, [Patch(api.lines, failures=[ends])])
 
-    assert [case.result for case in runs] == [
+    assert [result.return_value for result in runs] == [
         (got, "cut" if at else "whole") for at, got in enumerate(EACH_END)
     ]
 
 
 def test_a_failure_is_shown_as_its_label():
-    assert str(raises(StopAsyncIteration)) == "StopAsyncIteration()"
+    assert str(Failure(StopAsyncIteration)) == "StopAsyncIteration()"

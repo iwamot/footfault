@@ -1,25 +1,19 @@
-"""Fakes put back as they were, so that each run starts from the same state."""
+"""What makes each run start from the same state: fakes put back as they were, and
+functions called."""
 
 from __future__ import annotations
 
 import asyncio
 import collections
 import functools
+import inspect
 import queue
 import sys
 import threading
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Iterator
-from types import (
-    BuiltinFunctionType,
-    FunctionType,
-    MemberDescriptorType,
-    MethodType,
-    ModuleType,
-    SimpleNamespace,
-)
-
-from footfault._cases import _whose
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from types import MemberDescriptorType, ModuleType, SimpleNamespace
+from typing import TypeGuard
 
 # Those of Python's own classes whose instances hold what they were given, and
 # nothing of the process.
@@ -39,19 +33,51 @@ _CONTAINERS = (dict, list, set, deque, bytearray)
 # These cannot change, but what is in them can.
 _FIXED = (tuple, frozenset)
 # These have attributes, but those are not what a run changes.
-_NOT_FAKES = (
-    type,
-    ModuleType,
-    FunctionType,
-    MethodType,
-    BuiltinFunctionType,
-    functools._lru_cache_wrapper,
-)
+_NOT_FAKES = (type, ModuleType, functools._lru_cache_wrapper)
 
 
-def restores(thing: object, *more: object) -> Callable[[], None]:
+def resetting(
+    given: Sequence[object], is_code: Callable[[str], bool]
+) -> list[Callable[[], object]]:
     """
-    Make a `before` for `cases` that puts fakes back as they are now.
+    What to call ahead of a run, in order: the functions given, and what puts the
+    other things given back as they are now. `is_code` tells of a file whether it is
+    of the code and its tests.
+    """
+    if not isinstance(given, Sequence) or isinstance(given, str | bytes):
+        raise TypeError(
+            "`reset` takes a list of what to put back, as `reset=[bucket]` does, and"
+            f" not {given!r}."
+        )
+    steps: list[Callable[[], object]] = []
+    # Things next to each other are put back at once.
+    things: list[object] = []
+    for each in given:
+        if not _is_function(each):
+            things.append(each)
+            continue
+        if things:
+            steps.append(_putting_back(things, is_code))
+            things = []
+        steps.append(each)
+    if things:
+        steps.append(_putting_back(things, is_code))
+    return steps
+
+
+def _is_function(each: object) -> TypeGuard[Callable[[], object]]:
+    """Whether it is called rather than put back. A fake that can be called is put
+    back. A function with a cache is neither: to call it would clear nothing."""
+    return (
+        inspect.isroutine(each) or isinstance(each, functools.partial)
+    ) and not isinstance(each, functools._lru_cache_wrapper)
+
+
+def _putting_back(
+    given: Sequence[object], is_code: Callable[[str], bool]
+) -> Callable[[], None]:
+    """
+    What puts the things given back as they are now, each time it is called.
 
     What is put back is what each thing holds: the items of a list, dict, set,
     deque or bytearray, and the attributes of any other object. The same goes
@@ -59,21 +85,8 @@ def restores(thing: object, *more: object) -> Callable[[], None]:
     of most of Python's own, such as a client or a logger: they stay as they
     are, unless given themselves. Every object stays the one it is, so whatever
     else refers to it sees it put back too.
-
-    Args:
-        thing (object): A fake, or a list, dict or set that a run changes.
-        *more (object): Others.
-
-    Returns:
-        Callable[[], None]: Puts them back each time it is called.
-
-    Raises:
-        TypeError: One of them holds nothing that can be put back, such as a
-            string, a class or a function, or one holds an iterator or an open
-            file, which cannot go back to where it was.
     """
     code: dict[type, bool] = {}
-    given = (thing, *more)
     for each in given:
         if isinstance(each, _NOT_FAKES) or not (
             isinstance(each, _CONTAINERS) or _has_attributes(each)
@@ -82,7 +95,8 @@ def restores(thing: object, *more: object) -> Callable[[], None]:
             raise TypeError(
                 f"{what} holds nothing that can be put back. Give the fake, list,"
                 " dict or set that a run changes. For anything else, such as a"
-                " cache to clear, write a function for `before`."
+                " cache, give a function that clears it, as"
+                " `lookup.cache_clear`."
             )
     # Attributes are put back first: a set or dict finds its place for an object
     # by what the object holds.
@@ -96,7 +110,7 @@ def restores(thing: object, *more: object) -> Callable[[], None]:
         if id(each) in seen:
             continue
         container = isinstance(each, (*_CONTAINERS, *_FIXED))
-        holds = container or _is_a_holder(each, code)
+        holds = container or _is_a_holder(each, code, is_code)
         if not holds and isinstance(each, Iterator | AsyncIterator):
             raise TypeError(
                 f"{path} is a {type(each).__name__}, which cannot go back to where"
@@ -121,7 +135,9 @@ def restores(thing: object, *more: object) -> Callable[[], None]:
     return put_back
 
 
-def _is_a_holder(each: object, code: dict[type, bool]) -> bool:
+def _is_a_holder(
+    each: object, code: dict[type, bool], is_code: Callable[[str], bool]
+) -> bool:
     """Whether what an object holds is looked into where it is held itself."""
     if isinstance(each, type):
         return False
@@ -132,7 +148,7 @@ def _is_a_holder(each: object, code: dict[type, bool]) -> bool:
         code[kind] = (
             kind.__module__ not in sys.builtin_module_names
             if file is None
-            else _whose(file) == "code"
+            else is_code(file)
         )
     return code[kind] or isinstance(each, _HOLDERS)
 

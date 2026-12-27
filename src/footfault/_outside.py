@@ -47,7 +47,7 @@ class Step:
 
     @property
     def named(self) -> str:
-        """The function, as a boundary of it is named."""
+        """The function, as a patch of it is named."""
         name = self.code.co_qualname.removesuffix(".__init__")
         return name if "." in name else f"{self.module.partition('.')[0]}.{name}"
 

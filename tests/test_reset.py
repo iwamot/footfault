@@ -1,9 +1,10 @@
-"""`restores` puts back what a run changed, in the same objects, and says so when
+"""`reset` puts back what a run changed, in the same objects, and says so when
 it is given what it cannot put back."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import functools
 import io
@@ -18,7 +19,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from footfault import Boundary, cases, raises, restores
+from footfault import Failure, Patch, run
+from footfault._reset import resetting
+from footfault._runs import _is_code
+
+
+def remembered(*things: object) -> Callable[[], None]:
+    """What `run` calls ahead of each run for its `reset`."""
+    [put_back] = resetting(things, _is_code)
+
+    def back() -> None:
+        put_back()
+
+    return back
 
 
 class Fake:
@@ -135,7 +148,7 @@ def test_what_a_run_changes_is_put_back_each_time(
         ({"in": (0, [Fake(made := make())])}, made),
     ):
         first = copy.deepcopy(look(inner))
-        put_back = restores(thing)
+        put_back = remembered(thing)
         for _ in range(3):
             change(inner)
             assert look(inner) != first
@@ -147,7 +160,7 @@ def test_every_object_stays_the_one_it_is():
     inner = Fake([1])
     fake = Fake({"a": inner})
     held, listed = fake.held, inner.held
-    put_back = restores(fake)
+    put_back = remembered(fake)
 
     fake.held = {"a": Fake([2])}
     inner.held = None
@@ -163,7 +176,7 @@ def test_what_refers_to_itself_is_put_back():
     fake = Fake([])
     assert isinstance(fake.held, list)
     fake.held.append(fake)
-    put_back = restores(fake)
+    put_back = remembered(fake)
 
     fake.held.clear()
     put_back()
@@ -182,7 +195,7 @@ def test_an_object_that_others_are_found_by_is_put_back(
 ):
     key = Key("a")
     keys = made_of([key])
-    put_back = restores(keys)
+    put_back = remembered(keys)
 
     key.name = "b"
     put_back()
@@ -197,7 +210,7 @@ def test_a_class_that_a_fake_holds_is_left_as_it_is():
     class Model(metaclass=Kind):
         used = 0
 
-    put_back = restores(Fake(Model))
+    put_back = remembered(Fake(Model))
 
     Model.used = 1
     put_back()
@@ -207,7 +220,7 @@ def test_a_class_that_a_fake_holds_is_left_as_it_is():
 
 def test_a_fake_typed_in_at_a_prompt_is_put_back():
     typed = type("Typed", (), {"__module__": "of_no_file"})()
-    put_back = restores(Fake(typed))
+    put_back = remembered(Fake(typed))
 
     vars(typed)["added"] = 1
     put_back()
@@ -223,8 +236,8 @@ def test_what_a_library_or_python_keeps_is_left_alone_unless_given(
     # pytest's own class is one of a library.
     outcome = pytest.CallInfo.from_call(lambda: 1, "call")
 
-    of_the_fake = restores(Fake([logger, outcome]))
-    itself = restores(logger, outcome)
+    of_the_fake = remembered(Fake([logger, outcome]))
+    itself = remembered(logger, outcome)
     logger.level = logging.ERROR
     outcome.duration = -1
 
@@ -250,14 +263,11 @@ def cached() -> int:
         (Fake, "Fake"),
         (logging, "logging"),
         (cached, "cached"),
-        (got, "got"),
-        (Fake().__init__, "__init__"),
-        ([].clear, "clear"),
     ],
 )
 def test_what_holds_nothing_to_put_back_is_refused(thing: object, named: str):
     with pytest.raises(TypeError) as raised:
-        restores([], thing)
+        run(lambda: None, [], reset=[[], thing])
 
     assert str(raised.value).startswith(f"{named} holds nothing that can be put back.")
 
@@ -281,7 +291,7 @@ def test_what_cannot_go_back_is_refused_by_where_it_is(gone: object):
     fake = Fake({"next": [gone]})
 
     with pytest.raises(TypeError) as raised:
-        restores([], fake)
+        run(lambda: None, [], reset=[[], fake])
 
     assert str(raised.value).startswith(
         f"Fake.held is a {type(gone).__name__}, which cannot go back to where it was."
@@ -308,10 +318,10 @@ def test_each_run_starts_from_the_same_state():
 
     left = [
         copy.copy(shop.held)
-        for _ in cases(
+        for _ in run(
             order,
-            [Boundary(shop.create, failures=[raises(OSError)])],
-            before=restores(shop),
+            [Patch(shop.create, failures=[Failure(OSError)])],
+            reset=[shop],
         )
     ]
 
@@ -322,3 +332,76 @@ def test_each_run_starts_from_the_same_state():
         ["gave up"],
         ["gave up"],
     ]
+
+
+def test_what_is_reset_is_as_it_was_when_the_runs_were_asked_for():
+    api = SimpleNamespace(send=lambda: None)
+    fake = Fake(["given"])
+    asked = [Patch(api.send, failures=[Failure(OSError)])]
+    seen: list[object] = []
+
+    def target() -> None:
+        with contextlib.suppress(OSError):
+            api.send()
+
+    results = run(
+        target, asked, reset=[fake, lambda: seen.append(copy.copy(fake.held))]
+    )
+    fake.held = ["changed since"]
+    for _ in results:
+        fake.held = ["left by a run"]
+
+    assert seen == [["given"]] * 2
+
+
+class Called(Fake):
+    """A fake of a function, which holds what it was called with."""
+
+    def __call__(self) -> None:
+        self.held = "called"
+
+
+def test_a_function_is_called_and_the_rest_put_back_in_the_order_given():
+    log: list[str] = []
+    fake = Fake("given")
+    called = Called("given")
+    api = SimpleNamespace(send=lambda: None)
+
+    def note(text: str = "function") -> None:
+        log.append(f"{text}: {fake.held}, {called.held}")
+
+    def change() -> None:
+        fake.held = called.held = "changed"
+
+    results = run(
+        lambda: api.send(),
+        [Patch(api.send)],
+        reset=[
+            note,
+            fake,
+            called,
+            functools.partial(note, "partial"),
+            change,
+            fake,
+            note,
+        ],
+    )
+    fake.held = called.held = "left"
+    list(results)
+
+    assert log == [
+        "function: left, left",
+        "partial: given, given",
+        "function: given, changed",
+    ]
+
+
+def untyped(made: Callable[..., object]) -> Callable[..., object]:
+    """As code that is not type-checked can call it."""
+    return made
+
+
+@pytest.mark.parametrize("given", [Fake(), {"a": 1}, "ab", None])
+def test_what_to_reset_is_told_to_be_given_in_a_list(given: object):
+    with pytest.raises(TypeError, match=r"as `reset=\[bucket\]` does, and not "):
+        untyped(run)(lambda: None, [], reset=given)

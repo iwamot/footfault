@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from footfault import Boundary, cases, raises
+from footfault import Failure, Patch, run
 
 
 class Refused(Exception):
@@ -19,16 +19,12 @@ class Needy(Exception):
         super().__init__(message, code)
 
 
-def test_an_exception_that_takes_arguments_is_told_how_to_be_given():
+@pytest.mark.parametrize("label", [None, "needy"])
+def test_an_exception_that_takes_arguments_is_told_how_to_be_given(label: str | None):
     with pytest.raises(TypeError) as caught:
-        untyped(raises)(Needy)
+        Failure(Needy, label=label)
 
-    assert "raises(lambda: Needy(...))" in caught.value.__notes__[0]
-
-
-def test_an_exception_in_place_of_what_makes_it_is_told_how_to_be_given():
-    with pytest.raises(TypeError, match=r"raises\(lambda: Refused\('x'\)\)"):
-        untyped(raises)(Refused("x"))
+    assert "`Failure(Needy(...))`" in caught.value.__notes__[0]
 
 
 def untyped(made: Callable[..., object]) -> Callable[..., object]:
@@ -36,15 +32,15 @@ def untyped(made: Callable[..., object]) -> Callable[..., object]:
     return made
 
 
-@pytest.mark.parametrize("given", [[OSError], raises(OSError), [Refused("x")]])
+@pytest.mark.parametrize("given", [[OSError], Failure(OSError), [Refused("x")]])
 def test_failures_that_are_not_ones_are_told_how_to_be_given(given: object):
-    with pytest.raises(TypeError, match=r"as `failures=\[raises\(OSError\)\]` does"):
-        untyped(Boundary)(print, failures=given)
+    with pytest.raises(TypeError, match=r"failures=\[Failure\(OSError\)\]` does"):
+        untyped(Patch)(print, failures=given)
 
 
 def test_a_call_that_nothing_holds_is_told_to_be_given_as_the_code_calls_it():
     with pytest.raises(ValueError, match="finds nothing that holds <function"):
-        next(cases(lambda: None, [Boundary(lambda: None)]))
+        next(run(lambda: None, [Patch(lambda: None)]))
 
 
 def test_one_function_under_two_names_is_told_to_be_one_call():
@@ -52,12 +48,14 @@ def test_one_function_under_two_names_is_told_to_be_one_call():
     api.fetch = api.get
 
     with pytest.raises(ValueError, match="more than once"):
-        next(cases(api.get, [Boundary(api.get), Boundary(api.fetch)]))
+        next(run(api.get, [Patch(api.get), Patch(api.fetch)]))
 
 
-def test_asking_for_a_boundary_by_what_is_shown_is_told_its_name():
+def test_asking_for_a_patch_by_its_name_is_told_what_to_give():
     api = SimpleNamespace(get=lambda: None)
-    case = next(cases(lambda: api.get(), [Boundary(api.get)]))
+    result = next(run(lambda: api.get(), [Patch(api.get)]))
 
-    with pytest.raises(ValueError, match="have the names 'get'"):
-        case.failed("SimpleNamespace.get")
+    with pytest.raises(
+        ValueError, match="is 'get'. Those given are SimpleNamespace.get: "
+    ):
+        untyped(result.failed_calls)(to="get")

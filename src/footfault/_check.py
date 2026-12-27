@@ -1,4 +1,4 @@
-"""Promises checked on every run, each told apart by its name."""
+"""Assertions checked on every run, each told apart by its name."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from footfault._asserts import Asserts
-from footfault._cases import _RESULT, Case, _brief, _here, _story, count_promise
+from footfault._runs import _RESULT, Result, _brief, _here, _story, count_assertion
 
 # How many lines of a run's log the report shows; the last ones, which are
-# the nearest to what the promise saw.
+# the nearest to what the assertion saw.
 _LOG_LINES = 20
 
 
@@ -41,23 +41,23 @@ class _Logged(logging.Handler):
         return lines
 
 
-def _next_run[R](runs: Iterator[Case[R]]) -> tuple[Case[R] | None, list[str]]:
+def _next_run[R](results: Iterator[Result[R]]) -> tuple[Result[R] | None, list[str]]:
     """Make the next run, and give it with what was logged meanwhile."""
     logged = _Logged()
     root = logging.getLogger()
     root.addHandler(logged)
     try:
-        case = next(runs, None)
+        result = next(results, None)
     finally:
         root.removeHandler(logged)
-    return case, logged.lines()
+    return result, logged.lines()
 
 
 @dataclass
 class _Checked:
-    """What became of one promise over the runs."""
+    """What became of one assertion over the runs."""
 
-    promise: Callable[..., object]
+    assertion: Callable[..., object]
     runs: int = 0
     broken: int = 0
     # The lines of its `assert`s that no run got to, though some got to others.
@@ -67,94 +67,96 @@ class _Checked:
 
     @property
     def name(self) -> str:
-        named = getattr(self.promise, "__name__", "")
+        named = getattr(self.assertion, "__name__", "")
         if not named or named == "<lambda>":
-            return _brief(self.promise)
+            return _brief(self.assertion)
         return named.replace("_", " ").strip()
 
 
-def check[R](runs: Iterable[Case[R]], *promises: Callable[[Case[R]], None]) -> int:
+def check[R](
+    results: Iterable[Result[R]], *assertions: Callable[[Result[R]], None]
+) -> int:
     """
-    Check every promise on every run, and tell which were broken, by name.
+    Check every assertion on every run, and tell which were broken, by name.
 
-    A promise is a function that takes a case and asserts what the code must
-    keep whatever fails, named after that: `no_request_is_answered_twice`.
+    An assertion is a function that takes a result and asserts what must hold
+    whatever fails, named after that: `no_request_is_answered_twice`.
     Each is called right after each run, in the order given, so it can look
-    at what the run left behind. One that is broken does not keep the others
+    at what the run left behind. One that is broken does not stop the others
     from being checked, nor the later runs from being made.
 
-    A promise about some of the runs only leaves the others out with `if`. A
+    An assertion about some of the runs only leaves the others out with `if`. A
     run counts for it when it got to an `assert`, or to a function that
     asserts, such as `pytest.raises`. One that got there in no run passed
     without looking at anything, and is reported like a broken one. So is one
     with an `assert` of its own that no run got to, by the line of that.
 
     Args:
-        runs (Iterable[Case]): The cases, as `cases` gives them. To check the
+        results (Iterable[Result]): One for each run, as `run` gives them. To check the
             run with nothing failing in some other way, take it first with
             `next`.
-        *promises (Callable[[Case], None]): The promises.
+        *assertions (Callable[[Result], None]): The assertions.
 
     Returns:
-        int: How many runs there were, whichever of them each promise was
+        int: How many runs there were, whichever of them each assertion was
             checked on, to compare with how many the test is to make.
 
     Raises:
-        AssertionError: A promise was broken, or was not checked. It
-            names each promise and, for a broken one, tells what happened in
-            the first run that broke it, with what that run logged. A promise is broken by an `assert`
+        AssertionError: An assertion was broken, or was not checked. It
+            names each assertion and, for a broken one, tells what happened in
+            the first run that broke it, with what that run logged. An assertion is broken by an `assert`
             that fails, by `pytest.fail`, and by a `pytest.raises` in which
             nothing was raised.
-        TypeError: No promise is given, one is not a function, or one
+        TypeError: No assertion is given, one is not a function, or one
             returned something, as when it gives a condition in place of
             asserting it.
-        BaseException: What a promise raises other than to say that it is
-            broken, and what `cases` raises. It carries a note of the promises
+        BaseException: What an assertion raises other than to say that it is
+            broken, and what `run` raises. It carries a note of the assertions
             broken in the runs before it.
     """
     __tracebackhide__ = True
-    if not promises:
+    if not assertions:
         raise TypeError(
-            "`check` takes the cases and then the promises to check on them, as"
-            " `check(cases(target, boundaries), nothing_is_left_open)` does."
+            "`check` takes the results and then the assertions to check on them, as"
+            " `check(run(target, patches), nothing_is_left_open)` does."
         )
-    for promise in promises:
-        if not callable(promise):
+    for assertion in assertions:
+        if not callable(assertion):
             raise TypeError(
-                f"A promise is a function that takes a case, and not {promise!r}."
+                f"An assertion is a function that takes a result, and not {assertion!r}."
             )
-    checked = [_Checked(promise) for promise in promises]
+    checked = [_Checked(assertion) for assertion in assertions]
     asserts = Asserts()
     made = 0
     try:
-        each_run = iter(runs)
+        each_run = iter(results)
         while True:
-            case, logged = _next_run(each_run)
-            if case is None:
+            result, logged = _next_run(each_run)
+            if result is None:
                 break
             made += 1
             for each in checked:
                 try:
-                    with asserts.followed(each.promise):
-                        said = each.promise(case)
+                    with asserts.followed(each.assertion):
+                        said = each.assertion(result)
                 except _breaking() as error:
                     each.broken += 1
                     if not each.first:
-                        each.first = _told(case, error, logged)
+                        each.first = _told(result, error, logged)
                 else:
                     if said is not None:
                         if inspect.iscoroutine(said):
                             said.close()
                         raise TypeError(
-                            f"The promise `{each.name}` returned {_brief(said)}. A"
-                            " promise asserts what must hold, and returns nothing."
+                            f"The assertion `{each.name}` returned {_brief(said)}. It"
+                            " asserts what must hold, and returns nothing."
                         )
                     if not asserts.reached:
                         continue
                 each.runs += 1
     except BaseException as error:
-        # What ends the runs early is often what a broken promise leads to in
-        # a later run, so the promise is the thing to tell.
+        # What ends the runs early is often what a broken assertion leads to in
+        # a later run, so the assertion is the thing to tell.
         broken = [each for each in checked if each.broken]
         if broken:
             names = ", ".join(each.name for each in broken)
@@ -165,16 +167,16 @@ def check[R](runs: Iterable[Case[R]], *promises: Callable[[Case[R]], None]) -> i
         raise
     for each in checked:
         if each.runs and not each.broken:
-            each.left = asserts.left(each.promise)
+            each.left = asserts.left(each.assertion)
     if any(each.broken or each.left or not each.runs for each in checked):
         raise AssertionError(_report(checked, made))
     for each in checked:
-        count_promise(each.name, each.runs)
+        count_assertion(each.name, each.runs)
     return made
 
 
 def _breaking() -> tuple[type[BaseException], ...]:
-    """What a promise raises to say that it is broken."""
+    """What an assertion raises to say that it is broken."""
     if "pytest" not in sys.modules:
         return (AssertionError,)
     import pytest
@@ -183,13 +185,13 @@ def _breaking() -> tuple[type[BaseException], ...]:
     return (AssertionError, pytest.fail.Exception)
 
 
-def _told[R](case: Case[R], error: BaseException, logged: list[str]) -> list[str]:
-    """What happened in a run that broke a promise, and where it broke."""
+def _told[R](result: Result[R], error: BaseException, logged: list[str]) -> list[str]:
+    """What happened in a run that broke an assertion, and where it broke."""
     here = _here()
     lines = [
-        str(case),
-        *_story(case, here),
-        f"the target returned {_brief(case.result, _RESULT)}",
+        str(result),
+        *_story(result, here),
+        f"the target returned {_brief(result.return_value, _RESULT)}",
     ]
     if logged:
         left_out = len(logged) - _LOG_LINES
@@ -198,7 +200,7 @@ def _told[R](case: Case[R], error: BaseException, logged: list[str]) -> list[str
             lines.append(f"    ({left_out} lines before these)")
         lines += [f"    {line}" for line in logged[-_LOG_LINES:]]
     # Past the frame of `check` itself, and without the frames that ask to be
-    # left out, as those of `pytest.fail` do. A promise that is no Python
+    # left out, as those of `pytest.fail` do. An assertion that is no Python
     # function leaves none.
     raised = error.__traceback__
     made = traceback.StackSummary.extract(
@@ -213,7 +215,7 @@ def _told[R](case: Case[R], error: BaseException, logged: list[str]) -> list[str
             path = path.relative_to(here)
         source = f": {frame.line}" if frame.line else ""
         lines.append(f"broken at {path.as_posix()}:{frame.lineno}{source}")
-    return [*lines, *_without(str(case), str(error).splitlines())]
+    return [*lines, *_without(str(result), str(error).splitlines())]
 
 
 # How long pytest lets what it shows of a value be, before it cuts the middle
@@ -221,22 +223,22 @@ def _told[R](case: Case[R], error: BaseException, logged: list[str]) -> list[str
 _SHOWN = 240
 
 
-def _without(run: str, said: list[str]) -> list[str]:
-    """What an assertion said, with `case` where pytest showed the case.
+def _without(result: str, said: list[str]) -> list[str]:
+    """What an assertion said, with `result` where pytest showed the run.
 
-    pytest explains a failed `assert case.result ...` with what `case` is, as
-    `+  where 'failed' = <the case>.result`. That is the run, which the report
+    pytest explains a failed `assert result.return_value ...` with what `result` is, as
+    `+  where 'failed' = <the result>.return_value`. That is the run, which the report
     has told already, at the length of a line.
     """
-    shown = [run]
-    if len(run) > _SHOWN:
+    shown = [result]
+    if len(result) > _SHOWN:
         head = (_SHOWN - 3) // 2
-        shown.append(f"{run[:head]}...{run[len(run) - (_SHOWN - 3 - head) :]}")
+        shown.append(f"{result[:head]}...{result[len(result) - (_SHOWN - 3 - head) :]}")
     lines = []
     for line in said:
         if line.lstrip().startswith("+"):
             for each in shown:
-                line = line.replace(f"= {each}", "= case")
+                line = line.replace(f"= {each}", "= result")
         lines.append(line)
     return lines
 
@@ -250,7 +252,7 @@ def _report(checked: list[_Checked], made: int) -> str:
         if names
     ]
     names = ", ".join([*broken, *unchecked])
-    lines = [f"{' and '.join(counts)}, of {len(checked)} promises: {names}"]
+    lines = [f"{' and '.join(counts)}, of {len(checked)} assertions: {names}"]
     for each in checked:
         if not each.runs:
             why = "no run got to an `assert` in it" if made else "there was no run"
@@ -260,7 +262,7 @@ def _report(checked: list[_Checked], made: int) -> str:
             why = f"no run got to the `assert` at line {which}"
             lines.append(f"not checked: {each.name}, as {why}")
         elif not each.broken:
-            lines.append(f"kept: {each.name}, in {_runs(each)}")
+            lines.append(f"ok: {each.name}, in {_runs(each)}")
         else:
             lines += _broken(each)
     return "\n".join(lines)
@@ -278,7 +280,7 @@ def _runs(each: _Checked) -> str:
 
 
 def _broken(each: _Checked) -> list[str]:
-    """A broken promise, with what the first run that broke it tells."""
+    """A broken assertion, with what the first run that broke it tells."""
     return [
         f"broken: {each.name}, in {each.broken} of {_runs(each)}, the first:",
         *(f"    {line}" for line in each.first),

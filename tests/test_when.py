@@ -8,15 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from footfault import (
-    Boundary,
-    Failure,
-    NoBoundaryCalled,
-    RunsDiffer,
-    cases,
-    raises,
-    returns,
-)
+from footfault import Failure, InconsistentCallsError, NoCallToFailError, Patch, run
 
 
 class Refused(Exception):
@@ -27,16 +19,16 @@ def nothing(name: str) -> str:
     return f"did {name}"
 
 
-def once(run: Callable[[str], object]) -> object:
-    return [run("git"), run("rsync"), run("git")]
+def once(start: Callable[[str], object]) -> object:
+    return [start("git"), start("rsync"), start("git")]
 
 
-def retried(run: Callable[[str], object]) -> object:
+def retried(start: Callable[[str], object]) -> object:
     done: list[object] = []
     for name in ("git", "rsync", "rsync"):
         for _ in range(3):
             try:
-                done.append(run(name))
+                done.append(start(name))
             except Refused:
                 done.append(f"{name} refused")
             else:
@@ -44,12 +36,12 @@ def retried(run: Callable[[str], object]) -> object:
     return done
 
 
-def undone(run: Callable[[str], object]) -> object:
+def undone(start: Callable[[str], object]) -> object:
     try:
-        return [run("rsync"), run("git"), run("rsync")]
+        return [start("rsync"), start("git"), start("rsync")]
     except Refused:
         try:
-            return [run("git"), run("git"), run("rsync")]
+            return [start("git"), start("git"), start("rsync")]
         except Refused:
             return "not undone"
 
@@ -67,8 +59,8 @@ def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
 
         only = when if told else None
         return [
-            raises(Refused, when=only),
-            returns("bad", lambda: "bad", when=only),
+            Failure(Refused, when=only),
+            Failure("bad", label="bad", when=only),
         ]
 
     names = ("git", "rsync")
@@ -77,7 +69,7 @@ def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
         git=lambda name: f"did {name}", rsync=lambda name: f"did {name}"
     )
     of_one = [
-        Boundary(
+        Patch(
             one.run,
             failures=[
                 failure for name in names for failure in failures(name, told=True)
@@ -85,16 +77,14 @@ def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
         )
     ]
     of_each = [
-        Boundary(getattr(each, name), failures=failures(name, told=False))
+        Patch(getattr(each, name), failures=failures(name, told=False))
         for name in names
     ]
 
-    def runs(
-        run: Callable[[str], object], boundaries: Sequence[Boundary]
-    ) -> list[object]:
+    def runs(start: Callable[[str], object], patches: Sequence[Patch]) -> list[object]:
         def target() -> object:
             try:
-                return program(run)
+                return program(start)
             except Refused:
                 return "refused"
 
@@ -102,11 +92,11 @@ def test_programs_run_by_one_function_fail_as_functions_of_their_own_would(
             (
                 [
                     (call.args, call.failure and call.failure.label)
-                    for call in case.calls
+                    for call in result.calls()
                 ],
-                case.result,
+                result.return_value,
             )
-            for case in cases(target, boundaries)
+            for result in run(target, patches)
         ]
 
     split = runs(lambda name: getattr(each, name)(name), of_each)
@@ -126,20 +116,20 @@ def test_when_is_asked_as_the_call_is_made():
         batch.clear()
         return 1
 
-    runs = cases(target, [Boundary(api.send, failures=[raises(Refused, when=bool)])])
+    runs = run(target, [Patch(api.send, failures=[Failure(Refused, when=bool)])])
 
-    assert [case.result for case in runs] == [1, 0]
+    assert [result.return_value for result in runs] == [1, 0]
 
 
 def test_a_when_that_holds_for_no_call_is_told():
     api = SimpleNamespace(run=nothing)
-    never = raises(Refused, when=lambda name: name == "rsnyc")
+    never = Failure(Refused, when=lambda name: name == "rsnyc")
 
-    with pytest.raises(NoBoundaryCalled, match="the `when` of no failure held"):
+    with pytest.raises(NoCallToFailError, match="the `when` of no failure held"):
         list(
-            cases(
+            run(
                 lambda: once(lambda name: api.run(name)),
-                [Boundary(api.run, failures=[never])],
+                [Patch(api.run, failures=[never])],
             )
         )
 
@@ -153,10 +143,10 @@ def test_a_when_that_raises_ends_the_runs_even_if_the_code_catches_it():
         except TypeError:
             return
 
-    wrong = raises(Refused, when=lambda: True)
+    wrong = Failure(Refused, when=lambda: True)
 
     with pytest.raises(TypeError, match="takes 0 positional arguments") as caught:
-        list(cases(target, [Boundary(api.run, failures=[wrong])]))
+        list(run(target, [Patch(api.run, failures=[wrong])]))
 
     assert (
         "raised by the `when` of a failure of test_when.nothing"
@@ -167,7 +157,7 @@ def test_a_when_that_raises_ends_the_runs_even_if_the_code_catches_it():
 def test_a_call_whose_arguments_no_longer_fit_the_when_makes_the_runs_differ():
     api = SimpleNamespace(run=nothing)
     names = itertools.cycle(["rsync", "git"])
-    fails = raises(Refused, when=lambda name: name == "rsync")
+    fails = Failure(Refused, when=lambda name: name == "rsync")
 
-    with pytest.raises(RunsDiffer, match="its arguments were others"):
-        list(cases(lambda: api.run(next(names)), [Boundary(api.run, failures=[fails])]))
+    with pytest.raises(InconsistentCallsError, match="its arguments were others"):
+        list(run(lambda: api.run(next(names)), [Patch(api.run, failures=[fails])]))

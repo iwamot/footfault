@@ -19,6 +19,7 @@ import hashlib
 import inspect
 import itertools
 import os
+import re
 import sys
 import weakref
 from collections.abc import (
@@ -36,12 +37,18 @@ from typing import Literal, ParamSpec, TypeVar
 
 import pytest
 
-from footfault import Boundary, Case, Failure, NoBoundaryCalled, cases, raises, returns
+from footfault import Call, Failure, NoCallToFailError, Patch, Result, run
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 PROGRAMS = range(int(os.environ.get("FOOTFAULT_PROGRAMS", "400")))
+
+
+def step_of(call: Call) -> int | None:
+    """Which step of a stream a call is, as its text says."""
+    said = re.search(r" step (\d+)$", str(call))
+    return None if said is None else int(said[1])
 
 
 class Choices:
@@ -120,7 +127,7 @@ class World:
         self.made = 0
         self.fails_at: Collection[int] = ()
         self.real = self.body(style, "real", counts=True)
-        # What an instance is given in its place is a call to the boundary of
+        # What an instance is given in its place is a call to the patch of
         # its class only where the class decides what is kept.
         self.other = self.body(style, "other", counts=kind in DATA)
         self.owners = self.held_by_classes()
@@ -288,8 +295,8 @@ def told_apart(kind: str, owners: Sequence[str], step: tuple[str, str]) -> bool:
 
 
 def owners_of(kind: str) -> list[tuple[str, ...]]:
-    """Sets of owners with a boundary, in every order. The topmost class is in
-    each, so that every call that counts is one to a boundary. The others are
+    """Sets of owners with a patch, in every order. The topmost class is in
+    each, so that every call that counts is one to a patch. The others are
     those whose call is another than that of the topmost class."""
     others = {
         "function": INSTANCES,
@@ -315,7 +322,7 @@ def test_code_sees_a_replaced_call_as_the_real_one_until_it_fails():
         ]
         program = [step for step in steps if not told_apart(kind, owners, step)]
         world = World(kind, style)
-        shown = f"program {number}: {kind}, {style}, boundaries on {owners}, {program}"
+        shown = f"program {number}: {kind}, {style}, patches on {owners}, {program}"
 
         def by_hand(
             *fails_at: int,
@@ -332,17 +339,17 @@ def test_code_sees_a_replaced_call_as_the_real_one_until_it_fails():
         happy = by_hand()
         alone = [happy, *map(by_hand, range(happy[1]))]
         world.reset()
-        boundaries = [
-            Boundary(world.call_of(name), failures=[raises(Refused)]) for name in owners
+        patches = [
+            Patch(world.call_of(name), failures=[Failure(Refused)]) for name in owners
         ]
-        runs = cases(world.target(program), boundaries, before=world.reset)
+        runs = run(world.target(program), patches, reset=[world.reset])
         if not happy[1]:
-            with pytest.raises(NoBoundaryCalled):
+            with pytest.raises(NoCallToFailError):
                 next(runs)
             continue
 
         def compare(
-            case: Case[object],
+            result: Result[object],
             left: dict[str, list[object]],
             expected: tuple[object, int, dict[str, list[object]]],
             at_first: dict[str, list[object]] = at_first,
@@ -351,35 +358,35 @@ def test_code_sees_a_replaced_call_as_the_real_one_until_it_fails():
             owners: Sequence[str] = owners,
         ) -> None:
             gave, made, state = expected
-            assert case.result == gave, (shown, case)
-            assert len(case.calls) == made, (shown, case)
+            assert result.return_value == gave, (shown, result)
+            assert len(result.calls()) == made, (shown, result)
             # What code took from one and gave to another stays there.
             if all(does != "share" for does, _ in program):
-                # An instance with a boundary is as it was before the run.
+                # An instance with a patch is as it was before the run.
                 changed = state | {
                     name: at_first[name] for name in owners if name in INSTANCES
                 }
-                assert left == changed, (shown, case)
+                assert left == changed, (shown, result)
 
         for expected in alone:
-            case = next(runs)
-            compare(case, world.state(), expected)
-        # What is left are the runs that fail every call to a boundary.
-        for case in runs:
-            of = case.failed_calls[0]
+            result = next(runs)
+            compare(result, world.state(), expected)
+        # What is left are the runs that fail every call to a patch.
+        for result in runs:
+            of = result.failed_calls()[0]
             failed = [
-                at for at, call in enumerate(case.calls) if call.failure is not None
+                at for at, call in enumerate(result.calls()) if call.failure is not None
             ]
             assert failed == [
                 at
-                for at, call in enumerate(case.calls)
-                if (call.boundary, call.step) == (of.boundary, of.step)
-            ], (shown, case)
-            assert len(failed) > 1, (shown, case)
-            compare(case, world.state(), by_hand(*failed))
+                for at, call in enumerate(result.calls())
+                if (call.function, step_of(call)) == (of.function, step_of(of))
+            ], (shown, result)
+            assert len(failed) > 1, (shown, result)
+            compare(result, world.state(), by_hand(*failed))
 
 
-# What code does with calls of every style, and the ways they fail: each case
+# What code does with calls of every style, and the ways they fail: each run
 # is the run with those failures put in by hand.
 
 CALLS = {
@@ -395,7 +402,18 @@ CALLS = {
 CALLED = [name for name, style in CALLS.items() if style != "stream"]
 STREAMS = [name for name, style in CALLS.items() if style == "stream"]
 
-FAILURES = [raises(Refused), returns("bad", lambda: "bad")]
+
+def fails(failure: Failure) -> object:
+    """What comes of a call that fails so, written by hand."""
+    if failure.effect is Refused:
+        raise Refused
+    return failure.effect
+
+
+FAILURES = [
+    Failure(Refused),
+    Failure("bad", label="bad"),
+]
 
 
 def answers(log: list[str]) -> dict[str, Callable[..., object]]:
@@ -451,13 +469,13 @@ class ByHand:
         failure = self.meets(name)
         if failure is None:
             return self.answers[name]()
-        return failure.act()
+        return fails(failure)
 
     async def call_async(self, name: str) -> object:
         failure = self.meets(name)
         if failure is None:
             return await used(self.answers[name])
-        return failure.act()
+        return fails(failure)
 
     async def stream(self, name: str) -> AsyncGenerator[object, None]:
         answer = self.answers[name]()
@@ -467,7 +485,7 @@ class ByHand:
                 failure = self.meets(name, step)
                 item = await anext(answer, None)
                 if failure is not None:
-                    yield failure.act()
+                    yield fails(failure)
                 elif item is not None:
                     yield item
                 if item is None:
@@ -486,7 +504,7 @@ class ByHand:
 
 
 class AtOnce(ThreadPoolExecutor):
-    """Does what is handed to a thread at once, as `cases` does."""
+    """Does what is handed to a thread at once, as `run` does."""
 
     def submit(
         self, fn: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
@@ -600,10 +618,10 @@ class Service:
 
 setattr(Service, "break", lambda self: None)
 
-Run = tuple[list[str], list[Met]]
+Outcome = tuple[list[str], list[Met]]
 
 
-def by_hand(program: Sequence[Step], plan: Mapping[int, Failure]) -> Run:
+def by_hand(program: Sequence[Step], plan: Mapping[int, Failure]) -> Outcome:
     log: list[str] = []
     hand = ByHand(log, plan)
 
@@ -615,7 +633,7 @@ def by_hand(program: Sequence[Step], plan: Mapping[int, Failure]) -> Run:
     return log, hand.made
 
 
-def test_every_case_is_the_run_with_its_failures_put_in_by_hand():
+def test_every_run_is_the_run_with_its_failures_put_in_by_hand():
     failing_more = 0
     for number in PROGRAMS:
         choices = Choices(number)
@@ -630,10 +648,8 @@ def test_every_case_is_the_run_with_its_failures_put_in_by_hand():
         log: list[str] = []
         service = Service()
         answer = answers(log)
-        boundaries = [
-            Boundary(
-                getattr(service, name), answer=answer[name], failures=failures[name]
-            )
+        patches = [
+            Patch(getattr(service, name), fake=answer[name], failures=failures[name])
             for name in CALLS
         ]
 
@@ -646,8 +662,18 @@ def test_every_case_is_the_run_with_its_failures_put_in_by_hand():
             return list(log)
 
         runs = [
-            (case.result, [(c.boundary.name, c.step, c.failure) for c in case.calls])
-            for case in cases(target, boundaries, before=log.clear)
+            (
+                result.return_value,
+                [
+                    (
+                        str(call).partition(".")[2].partition("(")[0],
+                        step_of(call),
+                        call.failure,
+                    )
+                    for call in result.calls()
+                ],
+            )
+            for result in run(target, patches, reset=[log.clear])
         ]
 
         shown = f"program {number}: {program}, {failures}"
@@ -662,8 +688,8 @@ def test_every_case_is_the_run_with_its_failures_put_in_by_hand():
             {at: failure for at, (_, _, failure) in enumerate(made) if failure}
             for _, made in runs
         ]
-        for run, plan in zip(runs, plans, strict=True):
-            assert run == by_hand(program, plan), shown
+        for result, plan in zip(runs, plans, strict=True):
+            assert result == by_hand(program, plan), shown
         assert all(len(plan) > 1 for plan in plans[1 + len(alone) :]), shown
         assert len({tuple(plan.items()) for plan in plans}) == len(plans), shown
         failing_more += len(plans) - 1 - len(alone)
@@ -736,8 +762,8 @@ def test_what_code_does_about_a_failure_fails_somewhere():
         choices = Choices(number)
         program = attempts_of(choices)
         service = SimpleNamespace(**{name: lambda _=name: None for name in RECOVERED})
-        boundaries = [
-            Boundary(getattr(service, name), failures=[raises(Refused)])
+        patches = [
+            Patch(getattr(service, name), failures=[Failure(Refused)])
             for name in RECOVERED
         ]
 
@@ -748,13 +774,13 @@ def test_what_code_does_about_a_failure_fails_somewhere():
             attempted(program, functools.partial(noted, made, service))
             return made
 
-        runs = list(cases(target, boundaries))
+        runs = list(run(target, patches))
 
         shown = f"program {number}: {program}"
         made: set[How] = set()
         failed: set[How] = set()
-        for case in runs:
-            for (_, how), call in zip(case.result, case.calls, strict=True):
+        for result in runs:
+            for (_, how), call in zip(result.return_value, result.calls(), strict=True):
                 made.add(how)
                 if call.failure is not None:
                     failed.add(how)
@@ -763,10 +789,12 @@ def test_what_code_does_about_a_failure_fails_somewhere():
             tries = [
                 [
                     call.failure is not None
-                    for (at, how), call in zip(case.result, case.calls, strict=True)
+                    for (at, how), call in zip(
+                        result.return_value, result.calls(), strict=True
+                    )
                     if at == step and how != "recovering"
                 ]
-                for case in runs
+                for result in runs
             ]
             assert [True] * attempt.times in tries, (shown, step)
 
@@ -807,27 +835,28 @@ def test_what_the_task_that_met_a_failure_does_about_it_is_failed_too(
 ):
     """Whatever turns the tasks take, which a failure changes."""
     service = Jobs()
-    fails = raises(Refused)
+    fails = Failure(Refused)
     for second in JOBS:
 
         async def target(second: Sequence[tuple[int, bool]] = second) -> None:
             await asyncio.gather(job(service, 0, first), job(service, 1, second))
 
         failed = [
-            [call.args for call in case.failed_calls]
-            for case in cases(target, [Boundary(service.ask, failures=[fails])])
+            [call.args for call in result.failed_calls()]
+            for result in run(target, [Patch(service.ask, failures=[fails])])
             # One in which every call fails, whatever led to it.
-            if case.failed_call is None or len(case.failed_calls) < len(case.calls)
+            if not result.failed_calls()
+            or len(result.failed_calls()) < len(result.calls())
         ]
 
         # What another task does is never taken for what the failure led to.
-        assert all(len({args[:2] for args in run}) <= 1 for run in failed), second
+        assert all(len({args[:2] for args in result}) <= 1 for result in failed), second
         for number, steps in enumerate((first, second)):
             for step, (times, _) in enumerate(steps):
                 tries = [(number, step, how) for how in ("", "retrying")[:times]]
                 assert tries in failed, second
         tells = any(tells for _, tells in (*first, *second))
-        told = any(args[2] == "telling" for run in failed for args in run)
+        told = any(args[2] == "telling" for result in failed for args in result)
         assert told == tells, second
 
 
@@ -858,15 +887,16 @@ def test_what_other_tasks_do_about_a_failure_is_failed_too(sent: int):
 
         await asyncio.gather(fetching(), reporting())
 
-    boundaries = [
-        Boundary(getattr(service, name), failures=[raises(Refused)])
+    patches = [
+        Patch(getattr(service, name), failures=[Failure(Refused)])
         for name in ("fetch", "report")
     ]
 
     met = [
-        (case.failed_call is case.calls[0], case.failed_calls[1].args)
-        for case in cases(target, boundaries)
-        if {call.boundary.name for call in case.failed_calls} == {"fetch", "report"}
+        (result.failed_calls()[0] is result.calls()[0], result.failed_calls()[1].args)
+        for result in run(target, patches)
+        if result.failed_calls(to=service.fetch)
+        and result.failed_calls(to=service.report)
     ]
 
     assert [args for _, args in met] == [("failed",), ("retrying",)] * 2
@@ -902,8 +932,8 @@ ORDERS = [order for size in range(5) for order in itertools.product("ab", repeat
 @pytest.mark.parametrize("expected", ORDERS, ids="".join)
 def test_each_call_left_over_is_failed_too(expected: Sequence[str]):
     service = SimpleNamespace(first=lambda: None, a=lambda: None, b=lambda: None)
-    boundaries = [
-        Boundary(getattr(service, name), failures=[raises(Refused)])
+    patches = [
+        Patch(getattr(service, name), failures=[Failure(Refused)])
         for name in ("first", "a", "b")
     ]
     for after in ORDERS:
@@ -919,9 +949,9 @@ def test_each_call_left_over_is_failed_too(expected: Sequence[str]):
                     getattr(service, name)()
 
         failed = [
-            [at for at, call in enumerate(case.calls) if call.failure is not None]
-            for case in cases(target, boundaries)
-            if case.failed_call is case.calls[0]
+            [at for at, call in enumerate(result.calls()) if call.failure is not None]
+            for result in run(target, patches)
+            if result.failed_calls()[:1] == result.calls()[:1]
         ]
 
         assert failed == [
