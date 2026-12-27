@@ -728,6 +728,25 @@ def _refuse_no_list(args: object) -> Sequence[object]:
     )
 
 
+# The functions that were targets since the last `forget_latest`, by file and name.
+_TARGETS: dict[tuple[str, str], None] = {}
+
+
+def targets() -> list[tuple[str, str]]:
+    """The file and the name of each function the test gave to `run`."""
+    return list(_TARGETS)
+
+
+def _keep_target(target: object) -> None:
+    while isinstance(target, partial):
+        target = target.func
+    if isinstance(target, type):
+        target = inspect.getattr_static(target, "__init__")
+    code = getattr(inspect.unwrap(_call(_function_of(target))), "__code__", None)
+    if isinstance(code, CodeType):
+        _TARGETS[os.path.realpath(code.co_filename), code.co_qualname] = None
+
+
 def _called_from() -> tuple[str, int]:
     """The file and line `run` is called from. A frame kept by `run` itself
     would keep the runs from going as soon as they are dropped."""
@@ -760,6 +779,7 @@ def _each_run(
 ) -> Generator[Result[object]]:
     __tracebackhide__ = True
     started.append(True)
+    _keep_target(target.function)
     for patch in patches:
         if patch.function is object.__new__:
             # Python does not let a class go back to it once it is replaced.
@@ -1308,6 +1328,7 @@ def forget_latest() -> None:
     """Leave no run for a later test to be taken for looking at, or to count."""
     _LATEST.clear()
     _TALLY.clear()
+    _TARGETS.clear()
 
 
 def tally() -> str | None:

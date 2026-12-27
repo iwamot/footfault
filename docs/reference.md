@@ -189,3 +189,4 @@ The plugin that comes with footfault needs no setup.
 - **When a test fails while it looks at a run**, the error shows what happened in that run.
 - **`pytest -v`** ends with how many runs each test made, and which calls they failed.
 - **`pytest -vv`** adds each assertion given to `check`, with how many runs it was checked on.
+- **`pytest --footfault-untested src`** lists the functions that [no test runs](writing-tests.md#find-what-has-no-test). The setting `footfault_pure` names those to leave out.
