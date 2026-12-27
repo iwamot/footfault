@@ -617,6 +617,7 @@ def test_what_is_entered_later_fails_as_it_is_entered(
         (["real", "real"], real * 2),
         ([fails, "real"], failed + real),
         (["real", fails], real + failed),
+        ([fails, fails], failed * 2),
     ]
 
 
@@ -664,6 +665,7 @@ def test_a_request_fails_where_it_is_awaited(answered: bool):
         (["'real'", "'real'"], 2),
         (["Refused()", "'real'"], sent),
         (["'real'", "Refused()"], sent),
+        (["Refused()", "Refused()"], 2 if answered else 0),
     ]
 
 

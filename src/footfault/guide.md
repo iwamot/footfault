@@ -99,7 +99,7 @@ def test_a_report_is_stored_whole_or_not_at_all():
 - `check` returns how many runs there were, to compare with how many the test is to make.
 - For a single promise, a loop does as well: `for case in cases(...): assert ..., case`.
 
-The calls the code makes only after a failure, such as retries, clean-ups, and error reports, are failed too. A call the code tries again fails once in one run, and until the code gives up in another: `len(case.failed("put")) > 1` tells the second. Make the wait between tries short in the test.
+The calls the code makes only after a failure, such as retries, clean-ups, and error reports, are failed too. A call the code tries again fails once in one run, and until the code gives up in another: `len(case.failed("put")) > 1` tells the second. Where the code makes several calls to one boundary and goes on after one fails, one more run fails all of them. Look at every call in `case.failed_calls`, not at `case.failure` alone. Make the wait between tries short in the test.
 
 ## 5. Check that the test can fail
 

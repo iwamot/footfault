@@ -58,6 +58,8 @@ def test_the_same_clean_up_is_failed_in_every_way_once_and_then_in_the_first():
         *[[]] * 4,
         [((), ways[0])],
         [((), ways[1])],
+        # Every `save` fails.
+        [],
         # No new path led to these.
         [((), ways[0])],
         [((), ways[0])],

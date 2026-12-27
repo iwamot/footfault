@@ -315,5 +315,10 @@ def test_each_run_starts_from_the_same_state():
         )
     ]
 
-    assert started == [["first"]] * 3
-    assert left == [["first", "tea", "milk"], ["gave up", "milk"], ["gave up"]]
+    assert started == [["first"]] * 4
+    assert left == [
+        ["first", "tea", "milk"],
+        ["gave up", "milk"],
+        ["gave up"],
+        ["gave up"],
+    ]
