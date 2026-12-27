@@ -61,7 +61,8 @@ Save it as `test_publish.py` and run `pytest test_publish.py`. `publish` runs th
 E           AssertionError: assert {'a'} == set()
 ...
 E           footfault: call #1 to Bucket.put('b') failing with OSError()
-E           footfault: call #1 was made at test_publish.py:18 in publish, from test_publish.py:27 in <lambda>
+E           footfault: call #1 was made at test_publish.py:18 in publish
+E           footfault:     from test_publish.py:27 in <lambda>
 E           footfault: after that: no more calls
 E           footfault: the target returned False
 ```

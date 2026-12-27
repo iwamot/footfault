@@ -99,16 +99,17 @@ def test_a_broken_promise_is_told_by_name_with_the_first_run_that_broke_it():
     ]
     assert lines[3] == "    call #1 to Store.put('b') failing with OSError()"
     assert lines[4].startswith("    call #1 was made at tests/test_promises.py:")
-    assert lines[5:7] == [
+    assert lines[5].startswith("        from tests/test_promises.py:")
+    assert lines[6:8] == [
         "    after that: no more calls",
         "    the target returned 'failed'",
     ]
     assert re.fullmatch(
         r"    broken at tests/test_promises\.py:\d+:"
         r' assert case\.result == "saved" or not store\.objects, "left behind"',
-        lines[7],
+        lines[8],
     )
-    assert lines[8].startswith("    left behind")
+    assert lines[9].startswith("    left behind")
 
 
 def shown_of_the_case(told: pytest.ExceptionInfo[AssertionError]) -> list[str]:
@@ -635,7 +636,8 @@ def test_publish():
             "E * kept: all is there once published, in 1 run",
             "E * broken: nothing is there unless published, in 1 of 2 runs, the first:",
             "E *     call #1 to Bucket.put('b') failing with OSError()",
-            "E *     call #1 was made at test_*.py:15 in publish, from *",
+            "E *     call #1 was made at test_*.py:15 in publish",
+            "E *         from test_*.py:* in <lambda>",
             "E *     after that: no more calls",
             "E *     the target returned False",
             "E *     broken at test_*.py:30: assert bucket.objects == set()",

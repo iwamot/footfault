@@ -245,10 +245,14 @@ def test_a_return_value_that_cannot_be_built_stops_the_runs(
     with pytest.raises(KeyError, match="text") as caught:
         next(runs)
 
-    built, run, made, _ = caught.value.__notes__
+    # A comprehension is a place of its own before Python 3.12, so how many
+    # callers there are differs.
+    built, run, made, *callers, _ = caught.value.__notes__
     assert built.startswith("footfault: raised by the `make` of `returns` for 'lost")
     assert run.startswith("footfault: call #0 to SimpleNamespace.read")
     assert made.startswith("footfault: call #0 was made at ")
+    assert callers
+    assert all(caller.startswith("footfault:     from ") for caller in callers)
     assert list(runs) == []
 
 
