@@ -293,6 +293,8 @@ def test_a_property_is_told_by_what_decorates_it():
     decorators = {
         "@property": True,
         "@cached_property": True,
+        "@functools.cached_property": True,
+        "@property.kept": False,
         "@x.setter": False,
         "@kept": False,
     }
@@ -348,6 +350,33 @@ def test_the_classes_of_a_class_are_met_once_and_the_nearest_first():
         met = [name for _, name in _with_bases(definitions, ("shop", first))]
         assert met == list(order)
     assert list(_with_bases(definitions, ("other", "C"))) == []
+
+
+def test_a_class_is_found_however_its_base_is_written():
+    files = [source("lib/kept/store.py", "class Base: pass"), source("lib/other.py")]
+    base = ("lib.kept.store", "Base")
+    for text, found in {
+        "from kept.store import Base\nclass A(Base): pass": base,
+        "from kept.store import Base as B\nclass A(B): pass": base,
+        "from kept import store\nclass A(store.Base): pass": base,
+        "from lib.kept import store as s\nclass A(s.Base): pass": base,
+        "import kept.store\nclass A(kept.store.Base): pass": base,
+        "import kept.store as s\nclass A(s.Base[int]): pass": base,
+        "import httpx\nclass A(httpx.Client): pass": ("httpx", "Client"),
+        "import a.b\nclass A(a.b.C[int]): pass": ("a.b", "C"),
+        "import collections as c\nclass A(c.namedtuple('A', 'x')): pass": (
+            "collections",
+            "namedtuple",
+        ),
+        "class Base: pass\nclass A(Base): pass": ("shop", "Base"),
+        "class Base:\n class In: pass\nclass A(Base.In): pass": ("shop", "Base"),
+        "from kept.store import Base\nclass A(Base.In): pass": base,
+    }.items():
+        of = _code([source("shop.py", text), *files], ())
+        assert list(_bases(of.definitions, ("shop", "A"))) == [found], text
+    assert not list(
+        _bases(code("class A(made[0]().B): pass").definitions, ("shop", "A"))
+    )
 
 
 def test_a_member_is_that_of_the_nearest_class():
@@ -611,6 +640,15 @@ def test_a_name_is_as_new_as_all_it_was_given():
     assert not read._is_new_name("m", 1, frozenset())
     assert not read._is_new_name("a", 0, frozenset())
     assert not read._is_new_name("elsewhere", 0, frozenset())
+
+
+def test_a_name_that_is_given_what_it_holds_is_as_new_as_all_of_it():
+    steps = ["n = n[0]", "n = n.next", "n = n.setdefault(k, {})", "[n] = n"]
+    for start, new in {"[]": True, "[[1]]": True, "[a]": False, "a": False}.items():
+        for one, two in product(steps, repeat=2):
+            read = reading(f"def it(a, k):\n n = {start}\n {one}\n {two}")
+            for deep in range(3):
+                assert read._is_new_name("n", deep, frozenset()) == new
 
 
 def test_what_is_put_into_a_new_object_is_held_by_it():
