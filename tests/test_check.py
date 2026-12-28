@@ -14,8 +14,10 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+from _pytest._io.saferepr import saferepr
 
 from footfault import Failure, Patch, Result, check, run
+from footfault._check import _broken, _Checked, _either, _report, _runs, _without
 
 pytest_plugins = ["pytester"]
 
@@ -862,3 +864,94 @@ def test_publish():
         ]
     )
     assert "E   footfault:" not in shown.stdout.str()
+
+
+class Shown:
+    """What pytest shows by a repr of a given length."""
+
+    def __init__(self, length: int) -> None:
+        self.said = "<" + "".join(chr(97 + at % 26) for at in range(length - 2)) + ">"
+
+    def __repr__(self) -> str:
+        return self.said
+
+
+@pytest.mark.parametrize("length", [9, 239, 240, 241, 242, 500])
+def test_the_run_pytest_shows_is_told_as_result(length: int):
+    result = Shown(length)
+    lines = {
+        "assert 1 == 2": "assert 1 == 2",
+        f"found = {result!r}": f"found = {result!r}",
+        "": "",
+        f" +  where 1 = {saferepr(result)}.return_value": (
+            " +  where 1 = result.return_value"
+        ),
+        f" +    where 2 = {result!r}.calls()": " +    where 2 = result.calls()",
+        " +  where 3 = other.return_value": " +  where 3 = other.return_value",
+    }
+    for said in (list(lines), list(lines)[::-1], []):
+        assert _without(repr(result), said) == [lines[line] for line in said]
+
+
+def test_names_are_said_in_order_with_an_or_before_the_last():
+    names = ["one", "two", "three", "four", "five"]
+    for most in range(len(names) + 1):
+        said = _either(names[:most])
+
+        assert re.findall(r"\w+", said.replace(" or ", " ")) == names[:most]
+        assert said.count(" or ") == (most > 1)
+        assert said.count(",") == (most - 1 if most > 2 else 0)
+        assert said.endswith(names[most - 1] if most else "")
+
+
+def checked() -> list[_Checked]:
+    def it_is_sent() -> None: ...
+
+    def it_is_kept() -> None: ...
+
+    return [
+        _Checked(assertion, runs, broken, left, ["first", "  second"])
+        for assertion in (it_is_sent, it_is_kept)
+        for runs in range(3)
+        for broken in range(runs + 1)
+        for left in ([], [3], [3, 4, 9])
+    ]
+
+
+def test_runs_are_counted_in_words():
+    for each in checked():
+        number, word = _runs(each).split(" ")
+        assert int(number) == each.runs
+        assert word == ("run" if each.runs == 1 else "runs")
+
+
+def test_a_broken_assertion_is_told_with_all_of_its_first_run():
+    for each in checked():
+        head, *rest = _broken(each)
+        assert head.startswith(
+            f"broken: {each.name}, in {each.broken} of {_runs(each)}"
+        )
+        assert [line.removeprefix("    ") for line in rest] == each.first
+
+
+def test_a_report_counts_the_assertions_and_tells_of_each():
+    every = checked()
+    for one in every:
+        for other in every:
+            for made in (0, 2):
+                head, *lines = _report([one, other], made).splitlines()
+
+                told = [line for line in lines if not line.startswith("    ")]
+                assert len(told) == 2
+                for each, line in zip((one, other), told, strict=True):
+                    kind, _, rest = line.partition(": ")
+                    assert rest.startswith(each.name)
+                    if not each.runs or each.left:
+                        assert kind == "not checked"
+                        assert all(str(at) in rest for at in each.left if each.runs)
+                    else:
+                        assert kind == ("broken" if each.broken else "ok")
+                broken = [each.name for each in (one, other) if each.broken]
+                assert (f"{len(broken)} broken" in head) is bool(broken)
+                assert "of 2 assertions" in head
+                assert all(name in head.partition("assertions: ")[2] for name in broken)
