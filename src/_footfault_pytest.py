@@ -101,7 +101,8 @@ def _tell_untested(terminalreporter: pytest.TerminalReporter) -> None:
     sources = _sources(config)
     if not sources:
         return
-    from footfault._effects import files_in, functions, without_a_test
+    from footfault._effects_logic import without_a_test
+    from footfault._effects_service import files_in, functions_in
 
     tested = {
         (file, name)
@@ -116,7 +117,7 @@ def _tell_untested(terminalreporter: pytest.TerminalReporter) -> None:
     terminalreporter.section("functions with no footfault test")
     for source in sources:
         root = here if source.is_relative_to(here) else source.parent
-        found = functions(
+        found = functions_in(
             files_in(source), root=root, pure=config.getini("footfault_pure")
         )
         for line in without_a_test(found, tested, root):
