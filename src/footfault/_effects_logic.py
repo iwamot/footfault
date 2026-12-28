@@ -14,8 +14,8 @@ import datetime as dt
 import re
 import sys
 from collections import deque
-from collections.abc import Collection, Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePath
 
 # Modules of which every function only builds what it gives, but for those below.
@@ -282,6 +282,10 @@ _NEW_AROUND = frozenset(
 )
 
 _Def = ast.FunctionDef | ast.AsyncFunctionDef
+# The modules of Python, and everything it has without an import.
+_STANDARD = sys.stdlib_module_names
+_BUILTIN = frozenset(dir(builtins))
+
 # A function or a class: the module, and the name in it, as `Store.save`.
 _Key = tuple[str, str]
 # What a function does: in words, where it is an effect, or whom it calls.
@@ -298,7 +302,24 @@ class Function:
     effect: str | None
 
 
-@dataclass
+@dataclass(frozen=True)
+class Source:
+    """A file as it was read."""
+
+    path: Path
+    # Where it is below the root, as `("shop", "reply")` for `shop/reply.py`, and
+    # `("shop",)` for `shop/__init__.py`.
+    parts: tuple[str, ...]
+    # Of the folder each part is in, whether it is a package itself.
+    packages: tuple[bool, ...]
+    text: str
+
+    @property
+    def name(self) -> str:
+        return ".".join(self.parts)
+
+
+@dataclass(frozen=True)
 class _Module:
     """A file, and what is held under the names in it."""
 
@@ -306,8 +327,8 @@ class _Module:
     path: Path
     tree: ast.Module
     # The module each imported name is from, and its name there.
-    imported: dict[str, tuple[str, str | None]] = field(default_factory=dict)
-    held: dict[str, ast.expr] = field(default_factory=dict)
+    imported: Mapping[str, tuple[str, str | None]]
+    held: Mapping[str, ast.expr]
 
 
 @dataclass(frozen=True)
@@ -318,15 +339,15 @@ class _Definition:
     owner: str | None = None
 
 
-def functions(
-    paths: Iterable[Path], *, root: Path, pure: Collection[str] = ()
-) -> list[Function]:
+_Definitions = Mapping[_Key, _Definition]
+
+
+def functions(sources: Iterable[Source], pure: Collection[str] = ()) -> list[Function]:
     """
     Find every function of the files, with what it does besides building what it gives.
 
     Args:
-        paths (Iterable[Path]): The files, below `root`.
-        root (Path): The folder that imports can be named from, as can each below it.
+        sources (Iterable[Source]): The files.
         pure (Collection[str]): Modules and functions said to do nothing else, as
             `yarl` or `shop.price.total`.
 
@@ -334,7 +355,16 @@ def functions(
         list[Function]: The functions, by file and by line. Those within a function
             are part of it, and those with no body, as of a protocol, are left out.
     """
-    return _Code(paths, root, frozenset(pure)).functions()
+    code = _code(sources, frozenset(pure))
+    effects = _spread({key: list(_does(code, key)) for key in code.definitions})
+    found = [
+        Function(
+            definition.module.path, definition.node.lineno, key[1], effects.get(key)
+        )
+        for key, definition in code.definitions.items()
+        if isinstance(definition.node, _Def) and not _is_stub(definition.node)
+    ]
+    return sorted(found, key=lambda function: (function.path, function.line))
 
 
 def _nodes(node: ast.AST) -> Iterator[ast.AST]:
@@ -437,162 +467,223 @@ def _locals(node: _Def, nodes: Iterable[ast.AST]) -> set[str]:
     return found
 
 
-class _Code:
-    """The files, and what each function and class in them does."""
+def _importable(parts: Sequence[str], packages: Sequence[bool]) -> list[str]:
+    """What a file can be imported as: from the root, and from each folder on the way.
+    A folder that is itself a package is not one to import from."""
+    return [
+        ".".join(parts[at:])
+        for at, (part, package) in enumerate(zip(parts, packages, strict=True))
+        if not package and part not in _STANDARD
+    ]
 
-    def __init__(self, paths: Iterable[Path], root: Path, pure: Collection[str]):
-        self.pure = pure
-        self.modules: dict[str, _Module] = {}
-        # What each can be imported as.
-        self.known_as: dict[str, str] = {}
-        self.definitions: dict[_Key, _Definition] = {}
-        self.properties: dict[str, list[_Key]] = {}
-        self.methods: dict[str, list[_Key]] = {}
-        self._states: dict[_Key, set[str]] = {}
-        for path in sorted(paths):
-            self._read(path, root)
-        for module in self.modules.values():
-            self._define(module)
-        # The variables of modules that some function changes.
-        self.shared = set(self._changed_variables())
 
-    def _read(self, path: Path, root: Path) -> None:
-        parts = path.relative_to(root).with_suffix("").parts
-        if parts[-1] == "__init__":
-            parts = parts[:-1]
-        name = ".".join(parts)
-        self.modules[name] = _Module(
-            name, path, ast.parse(path.read_text(encoding="utf-8"), str(path))
-        )
-        folder = root
-        for at, part in enumerate(parts):
-            # A folder that is itself a package is not one to import from.
-            if not (folder / "__init__.py").exists() and (
-                part not in sys.stdlib_module_names
-            ):
-                self.known_as.setdefault(".".join(parts[at:]), name)
-            folder /= part
+def _known_as(sources: Iterable[Source]) -> dict[str, str]:
+    """The module each name imports. Of two files with one name, it is the first."""
+    known: dict[str, str] = {}
+    for source in sources:
+        for name in _importable(source.parts, source.packages):
+            known.setdefault(name, source.name)
+    return known
 
-    def _define(self, module: _Module) -> None:
-        package = module.name.split(".")
-        if module.path.name != "__init__.py":
-            package = package[:-1]
-        for node in ast.walk(module.tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top = alias.name.partition(".")[0]
-                    module.imported[alias.asname or top] = (
-                        alias.name if alias.asname else top,
-                        None,
-                    )
-            elif isinstance(node, ast.ImportFrom):
-                source = node.module or ""
-                if node.level:
-                    above = package[: len(package) - node.level + 1]
-                    source = ".".join([*above, *([source] if source else [])])
-                source = self.known_as.get(source, source)
-                for alias in node.names:
-                    module.imported[alias.asname or alias.name] = (source, alias.name)
-        for node in module.tree.body:
-            if isinstance(node, _Def | ast.ClassDef):
-                self.definitions[module.name, node.name] = _Definition(module, node)
-            if isinstance(node, ast.ClassDef):
-                for each in node.body:
-                    if isinstance(each, _Def):
-                        self._define_method(module, node, each)
-            elif isinstance(node, ast.Assign | ast.AnnAssign) and node.value:
-                targets = (
-                    node.targets if isinstance(node, ast.Assign) else [node.target]
-                )
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        module.held[target.id] = node.value
 
-    def _define_method(self, module: _Module, owner: ast.ClassDef, node: _Def) -> None:
-        key = (module.name, f"{owner.name}.{node.name}")
-        self.definitions[key] = _Definition(module, node, owner.name)
-        if _is_stub(node):
-            return
-        given = [_base(each) for each in node.decorator_list]
-        if "property" in given or "cached_property" in given:
-            self.properties.setdefault(node.name, []).append(key)
-        else:
-            self.methods.setdefault(node.name, []).append(key)
+def _imported(
+    tree: ast.Module, package: Sequence[str], known_as: Mapping[str, str]
+) -> dict[str, tuple[str, str | None]]:
+    """The module each name imported in a file is from, and its name there. The file
+    is in `package`, which is what a relative import starts from."""
+    found: dict[str, tuple[str, str | None]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.partition(".")[0]
+                found[alias.asname or top] = (alias.name if alias.asname else top, None)
+        elif isinstance(node, ast.ImportFrom):
+            source = node.module or ""
+            if node.level:
+                above = package[: len(package) - node.level + 1]
+                source = ".".join([*above, *([source] if source else [])])
+            source = known_as.get(source, source)
+            for alias in node.names:
+                found[alias.asname or alias.name] = (source, alias.name)
+    return found
 
-    def _changed_variables(self) -> Iterator[_Key]:
-        for module in self.modules.values():
-            for node in ast.walk(module.tree):
-                if not isinstance(node, _Def):
-                    continue
-                nodes = list(_nodes(node))
-                own = _arguments(nodes).keys() | _locals(node, nodes)
-                for each in nodes:
-                    if isinstance(each, ast.Global):
-                        yield from ((module.name, name) for name in each.names)
-                for changed in _changed(nodes):
-                    name = _base(changed)
-                    if name is None or name in own:
-                        continue
-                    source, there = module.imported.get(name, (module.name, name))
-                    if there is not None:
-                        yield source, there
 
-    def member(self, owner: _Key, name: str) -> _Key | None:
-        """The method or the property a class has, or gets from another here."""
-        for each in self._with_bases(owner):
-            key = (each[0], f"{each[1]}.{name}")
-            if key in self.definitions:
-                return key
-        return None
+def _held(tree: ast.Module) -> dict[str, ast.expr]:
+    """What each variable of a module was given, the last time."""
+    found: dict[str, ast.expr] = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign | ast.AnnAssign) and node.value:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    found[target.id] = node.value
+    return found
 
-    def bases(self, owner: _Key) -> Iterator[_Key]:
-        """The classes a class is made from, those of other libraries too."""
-        definition = self.definitions[owner]
-        if isinstance(definition.node, ast.ClassDef):
-            for base in definition.node.bases:
-                name = _base(base)
-                if name is not None:
-                    source, there = definition.module.imported.get(
-                        name, (owner[0], name)
-                    )
-                    yield source, there or name
 
-    def _with_bases(self, owner: _Key) -> Iterator[_Key]:
-        waiting, seen = deque([owner]), {owner}
-        while waiting:
-            each = waiting.popleft()
-            if each not in self.definitions:
-                continue
-            yield each
-            for base in self.bases(each):
-                if base not in seen:
-                    seen.add(base)
-                    waiting.append(base)
+def _module(source: Source, known_as: Mapping[str, str]) -> _Module:
+    tree = ast.parse(source.text, str(source.path))
+    parts = source.parts
+    package = parts if source.path.name == "__init__.py" else parts[:-1]
+    return _Module(
+        source.name,
+        source.path,
+        tree,
+        _imported(tree, package, known_as),
+        _held(tree),
+    )
 
-    def state(self, owner: _Key) -> set[str]:
-        """The attributes that methods change once the object is made."""
-        if owner not in self._states:
-            self._states[owner] = self._find_state(owner)
-        return self._states[owner]
 
-    def _find_state(self, owner: _Key) -> set[str]:
-        found: set[str] = set()
-        for module, name in self._with_bases(owner):
-            node = self.definitions[module, name].node
+def _defined(module: _Module) -> Iterator[tuple[_Key, _Definition]]:
+    """The functions, the classes and the methods of a module, as they are written: a
+    property that can be set is there twice."""
+    for node in module.tree.body:
+        if isinstance(node, _Def | ast.ClassDef):
+            yield (module.name, node.name), _Definition(module, node)
+        if isinstance(node, ast.ClassDef):
             for each in node.body:
-                if not isinstance(each, _Def) or each.name in _MAKING:
-                    continue
-                nodes = list(_nodes(each))
-                for one in nodes:
-                    if (
-                        isinstance(one, ast.Attribute)
-                        and isinstance(one.ctx, ast.Store | ast.Del)
-                        and _base(one.value) == "self"
-                    ):
-                        found.add(_attribute_of_self(one) or one.attr)
-                changed = (_attribute_of_self(one) for one in _changed(nodes))
-                found.update(name for name in changed if name is not None)
-        return found
+                if isinstance(each, _Def):
+                    key = (module.name, f"{node.name}.{each.name}")
+                    yield key, _Definition(module, each, node.name)
+
+
+def _is_property(node: _Def) -> bool:
+    given = [_base(each) for each in node.decorator_list]
+    return "property" in given or "cached_property" in given
+
+
+def _by_name(
+    defined: Iterable[tuple[_Key, _Definition]], *, properties: bool
+) -> dict[str, list[_Key]]:
+    """The methods that have a body, or else the properties, under their own names."""
+    found: dict[str, list[_Key]] = {}
+    for key, definition in defined:
+        node = definition.node
+        if (
+            definition.owner is not None
+            and isinstance(node, _Def)
+            and not _is_stub(node)
+            and _is_property(node) == properties
+        ):
+            found.setdefault(node.name, []).append(key)
+    return found
+
+
+def _changed_variables(module: _Module) -> Iterator[_Key]:
+    """The variables of modules that some function of this one changes."""
+    for node in ast.walk(module.tree):
+        if not isinstance(node, _Def):
+            continue
+        nodes = list(_nodes(node))
+        own = _arguments(nodes).keys() | _locals(node, nodes)
+        for each in nodes:
+            if isinstance(each, ast.Global):
+                yield from ((module.name, name) for name in each.names)
+        for changed in _changed(nodes):
+            name = _base(changed)
+            if name is None or name in own:
+                continue
+            source, there = module.imported.get(name, (module.name, name))
+            if there is not None:
+                yield source, there
+
+
+def _bases(definitions: _Definitions, owner: _Key) -> Iterator[_Key]:
+    """The classes a class is made from, those of other libraries too."""
+    definition = definitions[owner]
+    if isinstance(definition.node, ast.ClassDef):
+        for base in definition.node.bases:
+            name = _base(base)
+            if name is not None:
+                source, there = definition.module.imported.get(name, (owner[0], name))
+                yield source, there or name
+
+
+def _with_bases(definitions: _Definitions, owner: _Key) -> Iterator[_Key]:
+    """A class and those here that it is made from, the nearest first."""
+    waiting, seen = deque([owner]), {owner}
+    while waiting:
+        each = waiting.popleft()
+        if each not in definitions:
+            continue
+        yield each
+        for base in _bases(definitions, each):
+            if base not in seen:
+                seen.add(base)
+                waiting.append(base)
+
+
+def _member(definitions: _Definitions, owner: _Key, name: str) -> _Key | None:
+    """The method or the property a class has, or gets from another here."""
+    for each in _with_bases(definitions, owner):
+        key = (each[0], f"{each[1]}.{name}")
+        if key in definitions:
+            return key
+    return None
+
+
+def _state(definitions: _Definitions, owner: _Key) -> frozenset[str]:
+    """The attributes that methods change once the object is made."""
+    found: set[str] = set()
+    for each_owner in _with_bases(definitions, owner):
+        for each in definitions[each_owner].node.body:
+            if not isinstance(each, _Def) or each.name in _MAKING:
+                continue
+            nodes = list(_nodes(each))
+            for one in nodes:
+                if (
+                    isinstance(one, ast.Attribute)
+                    and isinstance(one.ctx, ast.Store | ast.Del)
+                    and _base(one.value) == "self"
+                ):
+                    found.add(_attribute_of_self(one) or one.attr)
+            changed = (_attribute_of_self(one) for one in _changed(nodes))
+            found.update(name for name in changed if name is not None)
+    return frozenset(found)
+
+
+def _code(sources: Iterable[Source], pure: Collection[str]) -> _Code:
+    sources = sorted(sources, key=lambda source: source.path)
+    known_as = _known_as(sources)
+    # Of two files with one name, it is the last.
+    modules = {source.name: _module(source, known_as) for source in sources}
+    defined = [each for module in modules.values() for each in _defined(module)]
+    definitions = dict(defined)
+    owners = {
+        (key[0], definition.owner)
+        for key, definition in defined
+        if definition.owner is not None
+    }
+    return _Code(
+        pure=pure,
+        modules=modules,
+        known_as=known_as,
+        definitions=definitions,
+        properties=_by_name(defined, properties=True),
+        methods=_by_name(defined, properties=False),
+        states={owner: _state(definitions, owner) for owner in owners},
+        shared=frozenset(
+            changed
+            for module in modules.values()
+            for changed in _changed_variables(module)
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class _Code:
+    """The files, and what is defined in them."""
+
+    pure: Collection[str]
+    modules: Mapping[str, _Module]
+    # The module each name imports.
+    known_as: Mapping[str, str]
+    definitions: _Definitions
+    properties: Mapping[str, Sequence[_Key]]
+    methods: Mapping[str, Sequence[_Key]]
+    # The attributes of each class that its methods change.
+    states: Mapping[_Key, Collection[str]]
+    # The variables of modules that some function changes.
+    shared: Collection[_Key]
 
     def is_said_pure(self, name: str) -> bool:
         parts = name.split(".")
@@ -633,108 +724,140 @@ class _Code:
             return None
         return f"uses {path}"
 
-    def functions(self) -> list[Function]:
-        effects: dict[_Key, str] = {}
-        callers: dict[_Key, list[_Key]] = {}
-        for key, definition in self.definitions.items():
-            if any(map(self.is_said_pure, self.names_of(key))):
-                continue
-            for does in self._does(key, definition):
-                if isinstance(does, str):
-                    effects[key] = does
-                    break
-                callers.setdefault(does, []).append(key)
-        # What calls one that does more does more itself.
-        waiting = deque(effects)
-        while waiting:
-            called = waiting.popleft()
-            for caller in callers.get(called, []):
-                if caller not in effects:
-                    effects[caller] = f"calls {called[1]}, which {effects[called]}"
-                    waiting.append(caller)
-        found = [
-            Function(
-                definition.module.path,
-                definition.node.lineno,
-                key[1],
-                effects.get(key),
-            )
-            for key, definition in self.definitions.items()
-            if isinstance(definition.node, _Def) and not _is_stub(definition.node)
-        ]
-        return sorted(found, key=lambda function: (function.path, function.line))
 
-    def _does(self, key: _Key, definition: _Definition) -> Iterator[_Does]:
-        if isinstance(definition.node, _Def):
-            yield from _Reading(self, definition).does()
-            return
-        for name in _MAKING:
-            made = (key[0], f"{key[1]}.{name}")
-            if made in self.definitions:
-                yield made
-        for base in self.bases(key):
-            if base in self.definitions:
-                yield base
-            elif base[1] not in _BUILTINS and (does := self.reach(base[0], [base[1]])):
-                yield does
+def _does(code: _Code, key: _Key) -> Iterator[_Does]:
+    """What a function or making an object of a class does. A function that is said to
+    do nothing else is not looked into."""
+    if any(map(code.is_said_pure, code.names_of(key))):
+        return
+    definition = code.definitions[key]
+    if isinstance(definition.node, _Def):
+        yield from _reading(code, definition).does()
+        return
+    for name in _MAKING:
+        made = (key[0], f"{key[1]}.{name}")
+        if made in code.definitions:
+            yield made
+    for base in _bases(code.definitions, key):
+        if base in code.definitions:
+            yield base
+        elif base[1] not in _BUILTINS and (does := code.reach(base[0], [base[1]])):
+            yield does
+
+
+def _spread(does: Mapping[_Key, Sequence[_Does]]) -> dict[_Key, str]:
+    """The effect of each function that has one, in words: the first of its own, or
+    that of one it calls."""
+    effects: dict[_Key, str] = {}
+    callers: dict[_Key, list[_Key]] = {}
+    for key, each in does.items():
+        own = next((one for one in each if isinstance(one, str)), None)
+        if own is not None:
+            effects[key] = own
+            continue
+        for called in each:
+            if not isinstance(called, str):
+                callers.setdefault(called, []).append(key)
+    waiting = deque(effects)
+    while waiting:
+        called = waiting.popleft()
+        for caller in callers.get(called, []):
+            if caller not in effects:
+                effects[caller] = f"calls {called[1]}, which {effects[called]}"
+                waiting.append(caller)
+    return effects
 
 
 _MAKING = ("__new__", "__init__", "__post_init__")
 
 
+def _bound(target: ast.expr, value: ast.expr) -> Iterator[tuple[str, ast.expr]]:
+    """The names that a value is given to, each with its part of it: an item of
+    something is a `Starred` of it."""
+    if isinstance(target, ast.Name):
+        yield target.id, value
+    elif isinstance(target, ast.Tuple | ast.List):
+        alike = isinstance(value, ast.Tuple) and len(value.elts) == len(target.elts)
+        for at, each in enumerate(target.elts):
+            part = (
+                value.elts[at]
+                if alike and isinstance(value, ast.Tuple)
+                else ast.Starred(value)
+            )
+            yield from _bound(
+                each.value if isinstance(each, ast.Starred) else each, part
+            )
+
+
+def _given(nodes: Iterable[ast.AST]) -> dict[str, list[ast.expr]]:
+    """What each local name was given, all the times it was."""
+    found: dict[str, list[ast.expr]] = {}
+    for node in nodes:
+        pairs: list[tuple[ast.expr, ast.expr]] = []
+        if isinstance(node, ast.Assign):
+            pairs = [(target, node.value) for target in node.targets]
+        elif isinstance(node, ast.AnnAssign | ast.NamedExpr) and node.value:
+            pairs = [(node.target, node.value)]
+        elif isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
+            pairs = [(node.target, ast.Starred(node.iter))]
+        elif isinstance(node, ast.With | ast.AsyncWith):
+            pairs = [
+                (item.optional_vars, item.context_expr)
+                for item in node.items
+                if item.optional_vars is not None
+            ]
+        for target, value in pairs:
+            for name, part in _bound(target, value):
+                found.setdefault(name, []).append(part)
+    return found
+
+
+def _reading(code: _Code, definition: _Definition) -> _Reading:
+    node, module = definition.node, definition.module
+    assert isinstance(node, _Def)
+    nodes = list(_nodes(node))
+    arguments, given = _arguments(nodes), _given(nodes)
+    builds_self = definition.owner is not None and node.name in _MAKING
+    # What is being made is new, and no argument, unless it is said to be of a type.
+    making = {
+        name
+        for name in ("self", "cls")
+        if builds_self and arguments.get(name, name) is None
+    }
+    return _Reading(
+        code=code,
+        module=module,
+        node=node,
+        nodes=nodes,
+        owner=None if definition.owner is None else (module.name, definition.owner),
+        builds_self=builds_self,
+        arguments={
+            name: annotation
+            for name, annotation in arguments.items()
+            if not (builds_self and name in ("self", "cls"))
+        },
+        own=_locals(node, nodes) | making,
+        parents={child: each for each in nodes for child in ast.iter_child_nodes(each)},
+        given=given
+        | {name: [ast.Constant(None), *given.get(name, [])] for name in making},
+    )
+
+
+@dataclass(frozen=True)
 class _Reading:
     """One function, read for what it does."""
 
-    def __init__(self, code: _Code, definition: _Definition) -> None:
-        assert isinstance(definition.node, _Def)
-        self.code = code
-        self.module = definition.module
-        self.node = definition.node
-        self.nodes = list(_nodes(self.node))
-        self.owner = (
-            None if definition.owner is None else (self.module.name, definition.owner)
-        )
-        self.arguments = _arguments(self.nodes)
-        self.own = _locals(self.node, self.nodes)
-        self.parents = {
-            child: node for node in self.nodes for child in ast.iter_child_nodes(node)
-        }
-        # What each local name was given, an item of something as a `Starred` of it.
-        self.given: dict[str, list[ast.expr]] = {}
-        self.builds_self = self.owner is not None and self.node.name in _MAKING
-        if self.builds_self:
-            for name in ("self", "cls"):
-                if self.arguments.pop(name, name) is None:
-                    self.own.add(name)
-                    self.given[name] = [ast.Constant(None)]
-        self._bind_all()
-
-    def _bind_all(self) -> None:
-        for node in self.nodes:
-            if isinstance(node, ast.Assign):
-                for target in node.targets:
-                    self._bind(target, node.value)
-            elif isinstance(node, ast.AnnAssign | ast.NamedExpr) and node.value:
-                self._bind(node.target, node.value)
-            elif isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
-                self._bind(node.target, ast.Starred(node.iter))
-            elif isinstance(node, ast.With | ast.AsyncWith):
-                for item in node.items:
-                    if item.optional_vars is not None:
-                        self._bind(item.optional_vars, item.context_expr)
-
-    def _bind(self, target: ast.expr, value: ast.expr) -> None:
-        if isinstance(target, ast.Name):
-            self.given.setdefault(target.id, []).append(value)
-        elif isinstance(target, ast.Tuple | ast.List):
-            alike = isinstance(value, ast.Tuple) and len(value.elts) == len(target.elts)
-            for at, each in enumerate(target.elts):
-                part = (
-                    value.elts[at]
-                    if alike and isinstance(value, ast.Tuple)
-                    else ast.Starred(value)
-                )
-                self._bind(each.value if isinstance(each, ast.Starred) else each, part)
+    code: _Code
+    module: _Module
+    node: _Def
+    nodes: Sequence[ast.AST]
+    owner: _Key | None
+    # Whether it is a method that makes the object.
+    builds_self: bool
+    arguments: Mapping[str, ast.expr | None]
+    own: Collection[str]
+    parents: Mapping[ast.AST, ast.AST]
+    given: Mapping[str, Sequence[ast.expr]]
 
     def _is_new(
         self,
@@ -934,11 +1057,7 @@ class _Reading:
             yield f"reads {name}, which can change"
         elif name in module.held:
             yield from self._made_with(name, module.held[name])
-        elif (
-            name not in _BUILTINS
-            and hasattr(builtins, name)
-            and not name.startswith("__")
-        ):
+        elif name not in _BUILTINS and name in _BUILTIN and not name.startswith("__"):
             yield f"calls {name}"
 
     def _made_with(self, name: str, value: ast.expr) -> Iterator[_Does]:
@@ -959,9 +1078,11 @@ class _Reading:
 
     def _reads(self, node: ast.Attribute) -> Iterator[_Does]:
         if self.owner and isinstance(node.value, ast.Name) and node.value.id == "self":
-            if not self.builds_self and node.attr in self.code.state(self.owner):
+            if not self.builds_self and node.attr in self.code.states[self.owner]:
                 yield f"reads self.{node.attr}, which can change"
-            if (member := self.code.member(self.owner, node.attr)) is not None:
+            if (
+                member := _member(self.code.definitions, self.owner, node.attr)
+            ) is not None:
                 yield member
         elif not (
             isinstance(node.value, ast.Name) and node.value.id in self.module.imported
@@ -1007,7 +1128,7 @@ class _Reading:
             and isinstance(called.value, ast.Name)
             and (called.value.id in ("self", "cls"))
         ):
-            member = self.code.member(self.owner, name)
+            member = _member(self.code.definitions, self.owner, name)
             if member is not None:
                 yield member
             elif name not in _READING:
@@ -1015,9 +1136,9 @@ class _Reading:
             return
         if isinstance(called.value, ast.Call) and _base(called.value) == "super":
             if self.owner and not name.startswith("__"):
-                bases = self.code.bases(self.owner)
+                bases = _bases(self.code.definitions, self.owner)
                 own = [each for each in bases if each in self.code.definitions]
-                found = [self.code.member(each, name) for each in own]
+                found = [_member(self.code.definitions, each, name) for each in own]
                 members = [each for each in found if each is not None]
                 yield from members[:1] or [f"calls super().{name}"]
             return
@@ -1038,28 +1159,6 @@ def _cannot_change(annotation: ast.expr | None) -> bool:
         if isinstance(node, ast.Name | ast.Constant)
     }
     return names <= _UNCHANGEABLE
-
-
-def files_in(source: Path) -> list[Path]:
-    """
-    Find the Python files of a folder, but for those in hidden ones, as `.venv`.
-
-    Args:
-        source (Path): The folder, or one file.
-
-    Returns:
-        list[Path]: The files.
-    """
-    if source.is_file():
-        return [source]
-    return sorted(
-        path
-        for path in source.rglob("*.py")
-        if not any(
-            part.startswith(".") or part in ("node_modules", "site-packages")
-            for part in path.relative_to(source).parts
-        )
-    )
 
 
 def without_a_test(
