@@ -12,6 +12,7 @@ from types import FunctionType, SimpleNamespace
 import pytest
 
 from footfault import Failure, Patch, run
+from footfault._paths import Paths, in_library
 
 
 class Refused(Exception):
@@ -257,3 +258,24 @@ def test_a_run_is_refused_when_other_tools_have_every_place():
             sys.monitoring.free_tool_id(each)
 
     assert api.save is real
+
+
+@pytest.mark.parametrize("folder", ["site-packages", "dist-packages"])
+def test_a_file_is_of_a_library_where_a_folder_above_it_is_for_those(folder: str):
+    for start in ("", "/venv/lib", "/a b/é"):
+        for end in ("a.py", "a/b/c.py"):
+            assert in_library(f"{start}/{folder}/{end}")
+            for other in (f"my-{folder}", f"{folder}-old", folder.upper(), "src"):
+                assert not in_library(f"{start}/{other}/{end}")
+        assert not in_library(f"{start}/{folder}")
+
+
+def test_paths_skip_the_files_of_the_given_places_and_of_libraries():
+    files = ["/a/x.py", "/a/b/x.py", "/ab/x.py", "/c/site-packages/x.py", "x/a/y.py"]
+    under = {"/a/": files[:2], "/a/b/": files[1:2], "/ab": files[2:3], "/d": []}
+    for one in under:
+        for other in under:
+            for places in ((), (one,), (one, other)):
+                skipped = {file for file in files if Paths(places)._skips(file)}
+                given = {file for place in places for file in under[place]}
+                assert skipped == given | {"/c/site-packages/x.py"}
