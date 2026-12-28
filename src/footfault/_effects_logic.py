@@ -281,6 +281,9 @@ _NEW_AROUND = frozenset(
     ]
 )
 
+# How many levels of what an object holds are looked into.
+_DEEPEST = 8
+
 _Def = ast.FunctionDef | ast.AsyncFunctionDef
 # The modules of Python, and everything it has without an import.
 _STANDARD = sys.stdlib_module_names
@@ -329,6 +332,8 @@ class _Module:
     # The module each imported name is from, and its name there.
     imported: Mapping[str, tuple[str, str | None]]
     held: Mapping[str, ast.expr]
+    # The module each name imports, which is the same for all the files.
+    known_as: Mapping[str, str]
 
 
 @dataclass(frozen=True)
@@ -530,6 +535,7 @@ def _module(source: Source, known_as: Mapping[str, str]) -> _Module:
         tree,
         _imported(tree, package, known_as),
         _held(tree),
+        known_as,
     )
 
 
@@ -547,8 +553,9 @@ def _defined(module: _Module) -> Iterator[tuple[_Key, _Definition]]:
 
 
 def _is_property(node: _Def) -> bool:
-    given = [_base(each) for each in node.decorator_list]
-    return "property" in given or "cached_property" in given
+    named = [_dotted(each) for each in node.decorator_list]
+    given = {[first, *rest][-1] for first, rest in filter(None, named)}
+    return not given.isdisjoint(["property", "cached_property"])
 
 
 def _by_name(
@@ -592,9 +599,24 @@ def _bases(definitions: _Definitions, owner: _Key) -> Iterator[_Key]:
     definition = definitions[owner]
     if isinstance(definition.node, ast.ClassDef):
         for base in definition.node.bases:
-            name = _base(base)
-            if name is not None:
-                source, there = definition.module.imported.get(name, (owner[0], name))
+            # `C` of `C[int]`, or what is called to make the class.
+            while isinstance(base, ast.Subscript | ast.Call):
+                base = base.value if isinstance(base, ast.Subscript) else base.func
+            named = _dotted(base)
+            if named is None:
+                continue
+            name, rest = named
+            source, there = definition.module.imported.get(name, (owner[0], name))
+            if (
+                name in definition.module.imported
+                and rest
+                and ((source, there) not in definitions)
+            ):
+                # `Client` of the module `httpx`, or of one within it.
+                inner = [source, *([there] if there else []), *rest[:-1]]
+                module = ".".join(inner)
+                yield definition.module.known_as.get(module, module), rest[-1]
+            else:
                 yield source, there or name
 
 
@@ -906,6 +928,9 @@ class _Reading:
     def _is_new_name(
         self, name: str, deep: int, seen: frozenset[tuple[str, int]]
     ) -> bool:
+        # A name that is given an item of itself, as `node = node.next` does, asks for
+        # one level more each time around.
+        deep = min(deep, _DEEPEST)
         if (name, deep) in seen:
             return True
         if name in self.arguments or name not in self.given:
