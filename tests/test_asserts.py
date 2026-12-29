@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import functools
 import inspect
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from footfault import Failure, Patch, run
-from footfault._asserts import _asserted, _asserts, _codes
+from footfault._asserts import Asserts, _asserted, _asserts, _codes
 
 
 def outer() -> object:
@@ -106,3 +107,36 @@ def test_the_instructions_of_the_asserts_are_told_unless_the_source_cannot_be_re
             assert result.return_value is not None
             found = {line for line, _ in result.return_value.values()}
             assert sorted(found) == starts
+
+
+class Report:
+    def is_whole(self) -> bool:
+        return True
+
+
+def test_what_follows_an_assertion_is_given_back_however_the_assertion_ends():
+    report = Report()
+    asserts = Asserts()
+
+    def whole() -> None:
+        assert report.is_whole()
+
+    def followed() -> None:
+        with asserts.followed(whole):
+            whole()
+
+    def followers() -> list[str | None]:
+        return [sys.monitoring.get_tool(each) for each in range(6)]
+
+    before = followers()
+    failures = [Failure(False, label="half"), Failure(KeyError("no report"))]
+    patches = [Patch(report.is_whole, failures=failures)]
+    for result in run(followed, patches, reset=[asserts]):
+        assert followers() == before
+        assert asserts.reached
+        if not result.failures():
+            assert result.raised is None
+        elif failures[0] in result.failures():
+            assert isinstance(result.raised, AssertionError)
+        else:
+            assert result.raised is failures[1].effect
