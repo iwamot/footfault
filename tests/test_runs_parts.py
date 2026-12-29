@@ -29,11 +29,7 @@ from footfault._plans_logic import (
     _Tries,
 )
 from footfault._runs import (
-    _ARGUMENT,
     _MISSING,
-    _RESULT,
-    _Brief,
-    _brief,
     _call,
     _Either,
     _function_of,
@@ -43,6 +39,12 @@ from footfault._runs import (
     _refuse_no_dict,
     _refuse_no_list,
     _shown,
+)
+from footfault._telling_logic import (
+    _ARGUMENT,
+    _RESULT,
+    _Brief,
+    _brief,
     ending,
 )
 

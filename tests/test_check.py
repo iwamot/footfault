@@ -24,9 +24,9 @@ from footfault._check import (
     _message,
     _next_run,
     _report,
-    _runs,
     _without,
 )
+from footfault._telling_logic import _number_of
 
 pytest_plugins = ["pytester"]
 
@@ -927,18 +927,11 @@ def checked() -> list[_Checked]:
     ]
 
 
-def test_runs_are_counted_in_words():
-    for each in checked():
-        number, word = _runs(each).split(" ")
-        assert int(number) == each.runs
-        assert word == ("run" if each.runs == 1 else "runs")
-
-
 def test_a_broken_assertion_is_told_with_all_of_its_first_run():
     for each in checked():
         head, *rest = _broken(each)
         assert head.startswith(
-            f"broken: {each.name}, in {each.broken} of {_runs(each)}"
+            f"broken: {each.name}, in {each.broken} of {_number_of(each.runs)}"
         )
         assert [line.removeprefix("    ") for line in rest] == each.first
 
