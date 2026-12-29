@@ -7,8 +7,6 @@ import builtins
 import inspect
 import itertools
 import os
-import re
-import reprlib
 import sys
 import sysconfig
 import threading
@@ -79,7 +77,7 @@ from footfault._held import (
 )
 from footfault._held import own as _own
 from footfault._ours import OURS, THEIRS, WORKING, ours
-from footfault._outside import Made, Outside, called, unwatch, watch
+from footfault._outside import Made, Outside, unwatch, watch
 from footfault._paths import Path as _Path
 from footfault._paths import Paths, in_library
 from footfault._plans_logic import (
@@ -93,6 +91,23 @@ from footfault._plans_logic import (
     _Start,
 )
 from footfault._reset import resetting
+from footfault._telling_logic import (
+    _brief,
+    _comes_along,
+    _fitting,
+    _is_made_for_python,
+    _listed,
+    _missed,
+    _named_beyond,
+    _no_when_held,
+    _none_called,
+    _number_of,
+    _places,
+    _story,
+    _tried,
+    _Whose,
+    ending,
+)
 
 _Wait = Literal["await", "enter", "enter async", "either"]
 
@@ -440,33 +455,16 @@ class Result[R]:
         Returns:
             str: The text.
         """
-        lines = [str(self), *_story(self, _here())]
+        here = _here()
+        lines = [str(self), *_told(self, here)]
         if self._failed_at is None:
-            here = _here()
-            for at, call in enumerate(self._calls):
-                place = _place(call._lines, here)
-                lines.append(
-                    f"call #{at} to {call}"
-                    + ("" if place is None else f" at {place}")
-                    + ("" if call._ways else " (has no failure)")
-                )
-            called = {call._patch for call in self._calls}
-            missed = [str(each) for each in self._patches if each not in called]
-            if missed:
-                lines.append(f"not called: {', '.join(missed)}")
-            lines += [f"not patched: {each}" for each in _beyond(self)]
+            places = [_place(call._lines, here) for call in self._calls]
+            lines += _listed(self, places, _beyond(self))
         return "\n".join([*lines, ending(self)])
 
     # pytest shows an assertion message that is not a string by its repr,
     # so a result passed as one is named only if its repr does.
     __repr__ = __str__
-
-
-def ending[R](result: Result[R]) -> str:
-    """How the target ended, in a line."""
-    if result._raised is not None:
-        return f"the target raised {_brief(result._raised, _RESULT)}"
-    return f"the target returned {_brief(result.return_value, _RESULT)}"
 
 
 def _shown_as_given(patch: object) -> str:
@@ -778,30 +776,16 @@ def _each_run(
     happy = Result[object]()
     happy._outside = Outside(_runners())
     happy = perform(happy)
-    # Patches that only answer are left out when some list failures.
-    failing = [patch for patch in patches if patch.failures]
-    looked_for = failing or list(patches)
-    called = {call._patch for call in happy._calls}
-    if called & set(failing) and not any(call._ways for call in happy._calls):
+    if _no_when_held(happy, patches):
         raise NoCallToFailError(
             "In the run with no call failing, the `when` of no failure held for any"
             " call. It is called with the arguments of the call, which start with"
             " the instance for a method of a class."
         )
-    if not called & set(looked_for):
-        beyond = [f"\n  {each}" for each in _beyond(happy)]
-        instead = "".join([" It called these:", *beyond]) if beyond else ""
-        if not patches:
-            raise NoCallToFailError(
-                "No patch is given, so there is no call to fail." + instead
-            )
-        missed = looked_for if happy._calls else patches
-        names = ", ".join(str(patch) for patch in missed)
-        raise NoCallToFailError(
-            f"The run with no call failing called none of {names}."
-            + _why_missed(target.function, missed)
-            + instead
-        )
+    missed = _missed(happy, patches)
+    if missed is not None:
+        why = _why_missed(target.function, missed)
+        raise NoCallToFailError(_none_called(missed, why, _beyond(happy)))
     yield _shown(happy)
     choosing = _choose(happy)
     plan = next(choosing)
@@ -897,7 +881,7 @@ def name_latest(error: BaseException, here: Path) -> None:
         said = isinstance(error, AssertionError) and str(error).lstrip("(")
         if not said or not said.startswith(str(result)):
             error.add_note(f"footfault: {result}")
-        for line in _story(result, here):
+        for line in _told(result, here):
             error.add_note(f"footfault: {line}")
         error.add_note(f"footfault: {ending(result)}")
 
@@ -905,7 +889,7 @@ def name_latest(error: BaseException, here: Path) -> None:
 def _tell(error: BaseException, result: Result[object]) -> None:
     """Note on what ended a run which run it was, and what happened in it. The
     calls it replaced are back by then."""
-    for line in (str(result), *_story(result, _here())):
+    for line in (str(result), *_told(result, _here())):
         error.add_note(f"footfault: {line}")
 
 
@@ -926,60 +910,41 @@ def _here() -> Path | None:
     return None
 
 
-def _story[R](result: Result[R], here: Path | None) -> Iterator[str]:
+def _told[R](result: Result[R], here: Path | None) -> list[str]:
     """Where the calls a run failed were made, and the calls it went on to."""
-    failed = [start.at for start in result._starts if start.at < len(result._calls)]
-    for at, until in itertools.pairwise([*failed, len(result._calls)]):
-        # A line each, the nearest first: together they outrun a terminal.
-        for nth, place in enumerate(_places(result._led_to.get(at, []), here)):
-            yield f"    from {place}" if nth else f"call #{at} was made at {place}"
-        later = [
-            f"{call} (failed)" if call.failure is not None else str(call)
-            for call in result._calls[at + 1 : until]
-        ]
-        if len(later) > 6:
-            # How it began and how it ended tell the most.
-            later[3:-2] = [f"{len(later) - 5} more"]
-        if later or until == len(result._calls):
-            yield f"after that: {', '.join(later) or 'no more calls'}"
+    places = {
+        at: _places(lines, _whose_each(file for file, _, _ in lines), here)
+        for at, lines in result._led_to.items()
+    }
+    return list(_story(result, places))
 
 
-class _Brief(reprlib.Repr):
-    """Short reprs that are the same in every run of a test."""
-
-    def __init__(self, most: int) -> None:
-        super().__init__()
-        self.maxlevel = 3
-        self.maxlist = self.maxtuple = self.maxdict = self.maxset = 6
-        self.maxstring = self.maxlong = self.most = most
-        # Cut further below, once the address in it, if any, is gone.
-        self.maxother = 5 * most
-
-    def repr_instance(self, x: object, level: int) -> str:
-        kind = type(x)
-        if kind.__repr__ is object.__repr__:
-            return f"<{kind.__name__}>"
-        if isinstance(x, bytes | bytearray):
-            # Its whole repr can be large.
-            x = x[: self.maxother]
-        said = re.sub(r" at 0x[0-9a-fA-F]+", "", super().repr_instance(x, level))
-        # Both ends tell more than the start alone, as of a path.
-        half = self.most // 2
-        return (
-            said
-            if len(said) <= self.most
-            else f"{said[: half - 2]}...{said[1 - half :]}"
-        )
+def _place(lines: Sequence[_Line], here: Path | None) -> str | None:
+    """The nearest line of those that `_places` gives."""
+    whose = _whose_each(file for file, _, _ in lines)
+    return next(iter(_places(lines, whose, here, most=1)), None)
 
 
-_ARGUMENT = _Brief(40)
-_RESULT = _Brief(120)
+def _beyond[R](result: Result[R], *, given: bool = True) -> list[str]:
+    """What a run called outside the process that is not among its patches, by
+    the nearest line of the code under test, or of a library where none of its
+    lines led to it."""
+    outside = result._outside or Outside(_runners())
+    # A copy, as a thread can go on past the run.
+    calls = {
+        steps: call
+        for steps, call in list(outside.calls.items())
+        if not (_is_made_for_python(steps) or _is_of_a_file_that_comes_along(call))
+    }
+    whose = _whose_each(step.file for steps in calls for step in steps)
+    return _named_beyond(calls, outside.apart, whose, _here(), given=given)
 
 
-def _brief(value: object, by: _Brief = _ARGUMENT) -> str:
-    said = by.repr(value)
-    most = 2 * by.most
-    return said if len(said) <= most else said[: most - 3] + "..."
+def _is_of_a_file_that_comes_along(call: Made) -> bool:
+    if not isinstance(call.given, str | bytes | os.PathLike):
+        return False
+    path = os.path.realpath(os.fsdecode(call.given))
+    return _comes_along(call.only_reads, path, _whose(path))
 
 
 def _shown_arguments(call: Call) -> str:
@@ -994,88 +959,7 @@ def _shown_arguments(call: Call) -> str:
             # What the call is bound to.
             given = given[1:]
     named = [f"{name}={_brief(value)}" for name, value in call.kwargs.items()]
-    shown: list[str] = []
-    room = 80
-    for said in [*map(_brief, given), *named]:
-        room -= len(said) + 2
-        if shown and room < 0:
-            return ", ".join([*shown, "..."])
-        shown.append(said)
-    return ", ".join(shown)
-
-
-def _place(lines: Sequence[_Line], here: Path | None) -> str | None:
-    """The nearest line of those that `_places` gives."""
-    return next(iter(_places(lines, here, most=1)), None)
-
-
-def _places(lines: Sequence[_Line], here: Path | None, most: int = 3) -> list[str]:
-    """Where a call was made: the nearest lines of the code under test or its
-    tests, or, where only a library's led to the call, as in a task it started,
-    the nearest of those."""
-    for wanted in ("code", "library"):
-        found: list[str] = []
-        for file, line, function in lines:
-            if _whose(file) == wanted:
-                path = Path(file)
-                if here is not None and path.is_relative_to(here):
-                    path = path.relative_to(here)
-                found.append(f"{path}:{line} in {function}")
-                if len(found) == most:
-                    break
-        if found:
-            return found
-    return []
-
-
-# Where the system keeps what programs read, such as time zones and certificates.
-_SYSTEM = ("/etc/", "/proc/", "/sys/", "/usr/")
-
-
-def _beyond[R](result: Result[R], *, given: bool = True) -> list[str]:
-    """What a run called outside the process that is not among its patches, by
-    the nearest line of the code under test, or of a library where none of its
-    lines led to it."""
-    here = _here()
-    found: dict[str, str] = {}
-    outside = result._outside or Outside(_runners())
-    for steps, call in list(outside.calls.items()):
-        whose = [_whose(step.file) for step in steps]
-        if any(
-            # Made by a patch's call, to import a module, to show the lines
-            # of a traceback, or to measure coverage.
-            step.module in (__name__, "linecache", "traceback")
-            or step.module.startswith("coverage.")
-            or step.file.startswith("<frozen importlib")
-            for step in steps
-        ) or _comes_along(call):
-            continue
-        kinds = ("code",) if steps in outside.apart else ("code", "library")
-        at = next((whose.index(each) for each in kinds if each in whose), None)
-        # A file opened by its number was opened by its name before.
-        if at is None or isinstance(call.given, int):
-            continue
-        step = steps[at]
-        name = called(steps, at, call.event)
-        place = _place([(step.file, step.line, step.code.co_name)], here)
-        found.setdefault(
-            f"{name} at {place}",
-            f"{name}({_brief(call.given)}) at {place}"
-            if given
-            else f"{name} at {place}",
-        )
-    return list(found.values())
-
-
-def _comes_along(call: Made) -> bool:
-    """Whether a call uses a device, or reads a file of the system, of Python or
-    of a library."""
-    if not isinstance(call.given, str | bytes | os.PathLike):
-        return False
-    path = os.path.realpath(os.fsdecode(call.given))
-    return path.startswith("/dev/") or (
-        call.only_reads and (path.startswith(_SYSTEM) or _whose(path) != "code")
-    )
+    return _fitting([*map(_brief, given), *named])
 
 
 def _directories(*names: str) -> tuple[str, ...]:
@@ -1092,8 +976,11 @@ def _python() -> tuple[str, ...]:
     )
 
 
-def _whose(file: str) -> Literal["code", "library", "python"]:
-    """Whose a file is; footfault's own counts as Python's."""
+def _whose_each(files: Iterable[str]) -> dict[str, _Whose]:
+    return {file: _whose(file) for file in set(files)}
+
+
+def _whose(file: str) -> _Whose:
     path = os.path.realpath(file)
     # An installed file can be a link to one kept elsewhere.
     if in_library(file) or in_library(path):
@@ -1114,14 +1001,7 @@ def tally() -> str | None:
     """What the test tried since then, if it looked at any run."""
     if not _TALLY.runs:
         return None
-    said = ", ".join(f"{name} x{times}" for name, times in _TALLY.failed.items())
-    runs = "1 run" if _TALLY.runs == 1 else f"{_TALLY.runs} runs"
-    beyond = list(_TALLY.beyond)
-    if len(beyond) > 3:
-        beyond[3:] = [f"{len(beyond) - 3} more"]
-    return f"{runs}, failing {said or 'nothing'}" + (
-        f"; not patched: {', '.join(beyond)}" if beyond else ""
-    )
+    return _tried(_TALLY.runs, _TALLY.failed, _TALLY.beyond)
 
 
 def count_assertion(name: str, runs: int) -> None:
@@ -1133,8 +1013,7 @@ def assertions() -> list[str]:
     """Each assertion the test checked since then, with how many runs it was
     checked on: one that leaves most runs out may leave out too many."""
     return [
-        f"checked on {'1 run' if runs == 1 else f'{runs} runs'}: {name}"
-        for name, runs in _TALLY.assertions
+        f"checked on {_number_of(runs)}: {name}" for name, runs in _TALLY.assertions
     ]
 
 

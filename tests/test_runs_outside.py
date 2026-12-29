@@ -16,7 +16,6 @@ from footfault._plans_logic import _equal
 from footfault._runs import (
     _all_items,
     _awaited,
-    _Brief,
     _call_on_a_loop,
     _call_target,
     _Either,
@@ -35,6 +34,9 @@ from footfault._runs import (
     _takes,
     _Target,
     _ways,
+)
+from footfault._telling_logic import (
+    _Brief,
 )
 
 LOST = Failure(OSError("lost"))

@@ -9,22 +9,18 @@ import traceback
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from footfault._asserts import Asserts
-from footfault._runs import (
+from footfault._runs import Result, _here, count_assertion
+from footfault._runs import _told as _told_of_run
+from footfault._telling_logic import (
     _RESULT,
-    Result,
     _brief,
-    _here,
-    _story,
-    count_assertion,
+    _broken_at,
+    _logged,
+    _number_of,
     ending,
 )
-
-# How many lines of a run's log the report shows; the last ones, which are
-# the nearest to what the assertion saw.
-_LOG_LINES = 20
 
 
 class _Logged(logging.Handler):
@@ -205,17 +201,6 @@ def _breaking() -> tuple[type[BaseException], ...]:
 def _told[R](result: Result[R], error: BaseException, logged: list[str]) -> list[str]:
     """What happened in a run that broke an assertion, and where it broke."""
     here = _here()
-    lines = [
-        str(result),
-        *_story(result, here),
-        ending(result),
-    ]
-    if logged:
-        left_out = len(logged) - _LOG_LINES
-        lines.append("the run logged:")
-        if left_out > 0:
-            lines.append(f"    ({left_out} lines before these)")
-        lines += [f"    {line}" for line in logged[-_LOG_LINES:]]
     # Past the frame of `check` itself, and without the frames that ask to be
     # left out, as those of `pytest.fail` do. An assertion that is no Python
     # function leaves none.
@@ -225,14 +210,14 @@ def _told[R](result: Result[R], error: BaseException, logged: list[str]) -> list
         for frame, line in traceback.walk_tb(raised and raised.tb_next)
         if not frame.f_locals.get("__tracebackhide__")
     )
-    if made:
-        frame = made[-1]
-        path = Path(frame.filename)
-        if here is not None and path.is_relative_to(here):
-            path = path.relative_to(here)
-        source = f": {frame.line}" if frame.line else ""
-        lines.append(f"broken at {path.as_posix()}:{frame.lineno}{source}")
-    return [*lines, *_without(str(result), str(error).splitlines())]
+    return [
+        str(result),
+        *_told_of_run(result, here),
+        ending(result),
+        *_logged(logged),
+        *(_broken_at(at.filename, at.lineno, at.line, here) for at in made[-1:]),
+        *_without(str(result), str(error).splitlines()),
+    ]
 
 
 # How long pytest lets what it shows of a value be, before it cuts the middle
@@ -279,7 +264,7 @@ def _report(checked: list[_Checked], made: int) -> str:
             why = f"no run got to the `assert` at line {which}"
             lines.append(f"not checked: {each.name}, as {why}")
         elif not each.broken:
-            lines.append(f"ok: {each.name}, in {_runs(each)}")
+            lines.append(f"ok: {each.name}, in {_number_of(each.runs)}")
         else:
             lines += _broken(each)
     return "\n".join(lines)
@@ -292,13 +277,9 @@ def _either(names: list[str]) -> str:
     return f"{', '.join(names[:-1])}, or {names[-1]}"
 
 
-def _runs(each: _Checked) -> str:
-    return "1 run" if each.runs == 1 else f"{each.runs} runs"
-
-
 def _broken(each: _Checked) -> list[str]:
     """A broken assertion, with what the first run that broke it tells."""
     return [
-        f"broken: {each.name}, in {each.broken} of {_runs(each)}, the first:",
+        f"broken: {each.name}, in {each.broken} of {_number_of(each.runs)}, the first:",
         *(f"    {line}" for line in each.first),
     ]
