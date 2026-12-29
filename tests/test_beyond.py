@@ -4,6 +4,7 @@ names that patches for them can be given."""
 from __future__ import annotations
 
 import builtins
+import contextlib
 import gzip
 import http.client
 import importlib.metadata
@@ -22,13 +23,14 @@ import tempfile
 import threading
 import urllib.request
 from collections.abc import Callable, Iterator
+from itertools import product
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
 
 import pytest
 
 from footfault import Failure, NoCallToFailError, Patch, run
-from footfault._outside import Step
+from footfault._outside import Step, called
 
 pytest_plugins = ["pytester"]
 
@@ -144,6 +146,41 @@ WRITTEN: list[Callable[..., object]] = [
 def test_a_function_is_named_as_a_patch_of_it_is():
     for function in WRITTEN:
         assert step_in(function).named == str(Patch(function))
+
+
+# What Python reports as an event of another name.
+REPORTED = {
+    "os.unlink": "os.remove",
+    "os.replace": "os.rename",
+    "socket.connect_ex": "socket.connect",
+}
+
+
+def test_what_a_line_called_is_the_function_it_went_on_to():
+    between = [shutil.copy, Path.unlink, urllib.request.urlopen]
+    # What enters the context manager that a generator was made into.
+    entering = contextlib._GeneratorContextManager.__enter__
+    for size in range(4):
+        for led in product([*between, entering], repeat=size):
+            steps = (*map(step_in, led), step_in(running), step_in(listed))
+            names = [str(Patch(each)) for each in led if each is not entering]
+
+            for event in ("os.mkdir", "os.remove", "open"):
+                expected = names[-1] if names else event
+                assert called(steps, size, event) == expected
+
+
+def test_what_is_not_written_in_python_is_told_by_the_name_the_line_has_for_it():
+    for owner, name, code in CALLS:
+        function = getattr(owner, name)
+        if isinstance(function, FunctionType | type):
+            continue
+        named = str(Patch(function)).removeprefix("builtins.")
+        event = REPORTED.get(named, named)
+
+        assert called((step_in(running(code)),), 0, event) == named
+        # A line that got it by another name does not tell which one it is.
+        assert called((step_in(running("made('a')")),), 0, event) == event
 
 
 def nameless(line: str) -> str:

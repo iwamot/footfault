@@ -18,6 +18,7 @@ from footfault._plans_logic import (
     _choose,
     _equal,
     _every,
+    _given,
     _is_try,
     _made_at,
     _meets,
@@ -282,6 +283,21 @@ def test_a_try_shares_with_the_first_two_what_they_have_in_common():
             assert not _is_try(result, _Start(2, FULL, every=2), Call(patch, (), {}))
 
 
+def test_calls_are_given_alike_whatever_the_values_and_the_order_of_the_names():
+    values: list[object] = [None, 1, [1]]
+    for size, names in product(range(4), [(), ("to",), ("by",), ("to", "by")]):
+        some = _given(Call(COPY, (0,) * size, dict.fromkeys(names, 0)))
+        for value, order in product(values, permutations(names)):
+            args = (value,) * size
+            kwargs: dict[str, object] = dict.fromkeys(order, value)
+            assert _given(Call(RUN, args, kwargs)) == some
+
+            # One more of either makes it another.
+            assert _given(Call(RUN, (*args, value), kwargs)) != some
+            assert _given(Call(RUN, args, {**kwargs, "more": value})) != some
+            assert kwargs == dict.fromkeys(order, value)
+
+
 def test_values_are_equal_to_themselves_and_their_copies_and_to_no_others():
     values = [None, 0, 2.5, "", "a", b"a", (), (1,), [1], {"a": 1}, {1}, float("nan")]
     for (nth, one), (at, other) in product(enumerate(values), repeat=2):
@@ -300,6 +316,15 @@ def test_values_that_change_between_tries_do_not_tell_them_apart():
     for first, key, nth in product(("same", "other"), ("same", "other"), range(4)):
         call = Call(COPY, (first, nth), {"key": key, "nth": nth}, _lines=line)
         assert _is_try(result, start, call) is (first == key == "same")
+
+
+def test_code_that_never_gives_up_is_let_through_after_100_tries_of_each_call():
+    tries = _tries(result_of([A, A]), 0, 1)
+    for at, way, again in product(range(3), WAYS, (None, tries)):
+        alone = _Start(at, way, again)
+        assert alone.most == 100
+        for every in range(1, 5):
+            assert replace(alone, every=every).most == sum([alone.most] * every)
 
 
 def test_a_call_meets_the_failure_planned_for_it_and_its_tries_do_until_there_are_many():

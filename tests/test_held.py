@@ -8,10 +8,11 @@ import json
 import pathlib
 import re
 from collections.abc import Callable
+from types import ModuleType
 
 import pytest
 
-from footfault._held import _package, is_fixed, is_same_call
+from footfault._held import _given, _package, is_fixed, is_same_call
 
 
 class Plain:
@@ -31,6 +32,20 @@ class Slotted:
 
 
 class Number(int): ...
+
+
+class Keeping:
+    """Gives as attributes what it keeps under names, in a dict or in a slot, and
+    lets out what the dict raises for a name it does not have."""
+
+    __slots__ = ("filled", "kept", "unfilled")
+
+    def __init__(self, kept: dict[str, object]) -> None:
+        self.kept = kept
+        self.filled = kept
+
+    def __getattr__(self, name: str) -> object:
+        return self.kept[name]
 
 
 KINDS = [
@@ -91,6 +106,21 @@ def test_a_call_is_the_same_only_as_itself_got_again():
     # The class gives what its instances do.
     assert is_same_call(ONE.of_class, Plain.of_class)
     assert is_same_call(ONE.static, Plain.static)
+
+
+def test_what_an_object_has_under_a_name_is_given_and_nothing_where_it_has_none():
+    held: list[object] = [0, "", [], len, ONE]
+    for one in held:
+        kept: dict[str, object] = {"one": one}
+        plain, module = Plain(), ModuleType("module")
+        vars(plain)["one"] = vars(module)["one"] = one
+        kind = type("Kind", (), {"one": one})
+        for owner in (plain, module, kind, Keeping(kept)):
+            assert _given(owner, "one") is one
+            assert _given(owner, "other_one") is None
+        assert _given(Keeping(kept), "filled") is kept
+        assert _given(Keeping(kept), "unfilled") is None
+        assert kept == {"one": one}
 
 
 @pytest.mark.parametrize("package", ["sqlite3", "json", "a_b", "x_"])
