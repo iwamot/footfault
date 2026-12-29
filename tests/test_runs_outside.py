@@ -16,13 +16,17 @@ from footfault._callers_logic import _says
 from footfault._plans_logic import _equal
 from footfault._runs import (
     _all_items,
+    _answering,
     _awaited,
+    _awaiting,
     _call_on_a_loop,
     _call_target,
+    _calling,
     _Either,
     _Entered,
     _EnteredAsync,
     _failed,
+    _iterating,
     _new,
     _Plan,
     _read_as,
@@ -30,7 +34,9 @@ from footfault._runs import (
     _run,
     _stand_in,
     _Start,
+    _streaming,
     _take_turns,
+    _taken_from,
     _takes,
     _Target,
     _ways,
@@ -385,6 +391,88 @@ def test_a_stand_in_gives_what_its_answer_gives_or_raises(kind: str, by_fake: bo
         else:
             given = ("a", "answer")
             assert result.return_value == (given if steps == 1 else ["first", given])
+
+
+@pytest.mark.parametrize("by_fake", [False, True])
+def test_what_answers_is_the_fake_or_the_original_without_what_it_is_bound_to(
+    by_fake: bool,
+):
+    service = Service()
+    asking = Asking(service)
+    inner = Result[object]()
+
+    def fake(owner: object, name: str) -> object:
+        assert owner is asking
+        return asking.plain(name)
+
+    answer = _answering(
+        Patch(asking.plain, fake=fake if by_fake else None), asking.plain, inner, 1
+    )
+    broken = Failure(TypeError("unsupported operand"))
+    patches = [Patch(service.ask, failures=[LOST, broken])]
+    for result in run(answer, patches, args=[asking, "a"]):
+        if result.failures():
+            assert [result.raised] == [each.effect for each in result.failures()]
+        else:
+            assert result.return_value == ("a", "answer")
+        assert inner._mistakes == []
+
+    # Only a fake that does not take what the call is given is a mistake.
+    with pytest.raises(TypeError) as misfit:
+        answer(asking)
+    assert inner._mistakes == ([misfit.value] if by_fake else [])
+    assert hasattr(misfit.value, "__notes__") is by_fake
+
+
+@pytest.mark.parametrize(
+    ("kind", "builds"),
+    [
+        ("plain", lambda patch, *rest: _calling(patch, Service.ask, *rest)),
+        ("each", lambda patch, *rest: _calling(patch, Service.ask, *rest)),
+        ("each_later", lambda patch, *rest: _calling(patch, Service.ask, *rest)),
+        ("later", _awaiting),
+        ("each", _iterating),
+        ("each_later", _streaming),
+    ],
+)
+def test_each_kind_of_stand_in_records_its_arguments_and_gives_what_is_answered(
+    kind: str, builds: Callable[..., Callable[..., object]]
+):
+    service = Service()
+    asking = Asking(service)
+    answer = getattr(asking, kind)
+    inner = Result[object]()
+    stand_in = builds(Patch(answer), inner, lambda _, name: answer(name), ("bound",), 1)
+    patches = [Patch(service.ask, failures=[LOST])]
+    for result in run(stand_in, patches, args=["skipped", "a"], reset=[inner, asking]):
+        assert asking.over == 1
+        steps = 1 if kind in ("plain", "later") else 2 if result.failures() else 3
+        assert [call.args for call in inner.calls()] == [("bound", "a")] * steps
+        if result.failures():
+            assert result.raised is LOST.effect
+        else:
+            given = ("a", "answer")
+            assert result.return_value == (given if steps == 1 else ["first", given])
+
+
+@pytest.mark.parametrize("kind", ["each", "each_later"])
+def test_a_stream_that_was_given_is_gone_through_step_by_step(kind: str):
+    service = Service()
+    asking = Asking(service)
+    inner = Result[object]()
+    patch = Patch(getattr(asking, kind))
+
+    def go_on(name: str) -> object:
+        return _taken_from(patch, inner, getattr(asking, kind)(name))(name)
+
+    patches = [Patch(service.ask, failures=[LOST])]
+    for result in run(go_on, patches, args=["a"], reset=[inner, asking]):
+        assert asking.over == 1
+        assert len(inner.calls()) == (2 if result.failures() else 3)
+        if result.failures():
+            assert result.raised is LOST.effect
+        else:
+            assert result.return_value == ["first", ("a", "answer")]
 
 
 def test_a_failure_that_is_a_function_gives_what_it_gives_or_raises():
