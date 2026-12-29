@@ -30,7 +30,7 @@ from types import FunctionType, SimpleNamespace
 import pytest
 
 from footfault import Failure, NoCallToFailError, Patch, run
-from footfault._outside import Step, called
+from footfault._outside import _EVENTS, Made, Step, called, made
 
 pytest_plugins = ["pytester"]
 
@@ -181,6 +181,46 @@ def test_what_is_not_written_in_python_is_told_by_the_name_the_line_has_for_it()
         assert called((step_in(running(code)),), 0, event) == named
         # A line that got it by another name does not tell which one it is.
         assert called((step_in(running("made('a')")),), 0, event) == event
+
+
+def test_an_event_of_a_file_opened_tells_whether_it_is_only_read():
+    # Every mode of open(), and every way os.open() can be asked to open a file.
+    kinds = [f"{one}{text}" for one in "rwax" for text in ("", "b", "t")]
+    for mode in [*kinds, *(f"{kind}+" for kind in kinds), "+rb", "br", "tw"]:
+        only_read = "r" in mode and "+" not in mode
+        for flags in (os.O_RDONLY, os.O_RDWR | os.O_CREAT):
+            assert made("open", ("f", mode, flags)) == Made("open", "f", only_read)
+    more = [0, os.O_CREAT, os.O_EXCL | os.O_CREAT, os.O_TRUNC, os.O_APPEND]
+    for access, other in product((os.O_RDONLY, os.O_WRONLY, os.O_RDWR), more):
+        found = made("open", ("f", None, access | other))
+        assert found == Made("os.open", "f", access == os.O_RDONLY)
+
+
+# The arguments of each event, as the documentation of Python lists them: "it" is
+# the file, the address, the command or the database that the call is for.
+EVENTS = {
+    "os.chmod": ("it", "mode", "dir_fd"),
+    "os.link": ("it", "dst", "src_dir_fd", "dst_dir_fd"),
+    "os.mkdir": ("it", "mode", "dir_fd"),
+    "os.posix_spawn": ("it", "argv", "env"),
+    "os.remove": ("it", "dir_fd"),
+    "os.rename": ("it", "dst", "src_dir_fd", "dst_dir_fd"),
+    "os.rmdir": ("it", "dir_fd"),
+    "os.symlink": ("it", "dst", "dir_fd"),
+    "os.system": ("it",),
+    "os.truncate": ("it", "length"),
+    "socket.connect": ("self", "it"),
+    "socket.getaddrinfo": ("it", "port", "family", "type", "protocol"),
+    "socket.sendto": ("self", "it"),
+    "sqlite3.connect": ("it",),
+    "subprocess.Popen": ("executable", "it", "cwd", "env"),
+}
+
+
+def test_an_event_of_another_call_tells_what_it_was_called_for():
+    assert {*EVENTS, "open"} == {*_EVENTS}
+    for event, args in EVENTS.items():
+        assert made(event, args) == Made(event, "it")
 
 
 def nameless(line: str) -> str:
