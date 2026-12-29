@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from footfault import Failure, Patch, Result, run
-from footfault._runs import _place, _whose
+from footfault._runs import _here, _place, _whose
 
 pytest_plugins = ["pytester"]
 
@@ -542,3 +542,13 @@ def test_a_file_is_told_from_those_of_python_and_of_libraries(tmp_path: Path):
         "python",
         "python",
     ]
+
+
+def test_the_folder_the_test_is_in_is_told_unless_it_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
+    gone = [Failure(FileNotFoundError("gone")), Failure(PermissionError("not yours"))]
+    for result in run(_here, [Patch(Path.cwd, failures=gone)]):
+        assert result.raised is None
+        assert result.return_value == (None if result.failures() else tmp_path)
