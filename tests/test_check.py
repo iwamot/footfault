@@ -17,7 +17,16 @@ import pytest
 from _pytest._io.saferepr import saferepr
 
 from footfault import Failure, Patch, Result, check, run
-from footfault._check import _broken, _Checked, _either, _report, _runs, _without
+from footfault._check import (
+    _broken,
+    _Checked,
+    _either,
+    _message,
+    _next_run,
+    _report,
+    _runs,
+    _without,
+)
 
 pytest_plugins = ["pytester"]
 
@@ -955,3 +964,98 @@ def test_a_report_counts_the_assertions_and_tells_of_each():
                 assert (f"{len(broken)} broken" in head) is bool(broken)
                 assert "of 2 assertions" in head
                 assert all(name in head.partition("assertions: ")[2] for name in broken)
+
+
+def test_a_message_that_cannot_be_put_together_is_told_as_it_was_given():
+    record = logging.LogRecord("a", logging.ERROR, "", 1, "%d left", (1,), None)
+    failures = [
+        Failure(TypeError("not enough arguments for format string")),
+        Failure(ValueError("unsupported format character")),
+        Failure(KeyError("name")),
+    ]
+    patches = [Patch(logging.LogRecord.getMessage, failures=failures)]
+    for result in run(_message, patches, args=[record]):
+        assert result.raised is None
+        assert result.return_value == (
+            "'%d left' % (1,)" if result.failures() else "1 left"
+        )
+
+
+class Runs:
+    """Runs that log as they are made, and what an assertion looks at."""
+
+    def __init__(self) -> None:
+        self.made = 0
+        self.checked = 0
+
+    def __iter__(self) -> Runs:
+        return self
+
+    def __next__(self) -> Result[str]:
+        if self.made == 3:
+            raise StopIteration
+        log.warning("run %d", self.made)
+        self.made += 1
+        return Result()
+
+    def is_whole(self) -> bool:
+        return True
+
+
+def test_the_next_run_is_given_with_its_log_and_the_logging_is_left_as_it_was():
+    runs = Runs()
+    before = list(logging.getLogger().handlers)
+    patches = [
+        Patch(Runs.__next__, failures=[Failure(StopIteration), Failure(KeyError)])
+    ]
+    for result in run(_next_run, patches, args=[runs], reset=[runs]):
+        assert logging.getLogger().handlers == before
+        if not result.failures():
+            made, logged = result.return_value
+            assert isinstance(made, Result)
+            assert logged == ["WARNING test_check: run 0"]
+        elif result.failures()[0].effect is StopIteration:
+            assert result.return_value == (None, [])
+        else:
+            assert isinstance(result.raised, KeyError)
+
+
+def test_every_assertion_is_checked_on_every_run_until_something_else_is_raised():
+    runs = Runs()
+
+    def each_is_whole(_: Result[str]) -> None:
+        assert runs.is_whole()
+
+    def each_is_made(_: Result[str]) -> None:
+        runs.checked += 1
+        assert runs.checked == runs.made
+
+    before = list(logging.getLogger().handlers)
+    broken = Failure(AssertionError("half"))
+    stopped = Failure(KeyError("oops"))
+    patches = [
+        Patch(Runs.__next__, failures=[stopped]),
+        Patch(runs.is_whole, failures=[broken, stopped]),
+    ]
+    for result in run(
+        check, patches, args=[runs, each_is_whole, each_is_made], reset=[runs]
+    ):
+        failures = result.failures()
+        assert logging.getLogger().handlers == before
+        if stopped in failures:
+            assert result.raised is stopped.effect
+            # The one after it is not checked on the run where the first raised it.
+            in_an_assertion = result.failed_calls()[-1].function == runs.is_whole
+            assert runs.checked == runs.made - in_an_assertion
+            notes = "\n".join(getattr(result.raised, "__notes__", []))
+            assert ("broken before this: each is whole" in notes) == (
+                broken in failures
+            )
+            continue
+        assert (runs.made, runs.checked) == (3, 3)
+        if failures:
+            assert isinstance(result.raised, AssertionError)
+            assert "broken: each is whole" in str(result.raised)
+            assert "ok: each is made, in 3 runs" in str(result.raised)
+        else:
+            assert result.return_value == 3

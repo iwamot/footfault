@@ -7,11 +7,20 @@ import logging
 import sys
 import traceback
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from footfault._asserts import Asserts
-from footfault._runs import Result, _brief, _here, _story, count_assertion, ending
+from footfault._runs import (
+    _RESULT,
+    Result,
+    _brief,
+    _here,
+    _story,
+    count_assertion,
+    ending,
+)
 
 # How many lines of a run's log the report shows; the last ones, which are
 # the nearest to what the assertion saw.
@@ -32,13 +41,21 @@ class _Logged(logging.Handler):
         """What the run logged, a line each, with what was raised if logged."""
         lines: list[str] = []
         for record in self.records:
-            said = record.getMessage().splitlines() or [""]
+            said = _message(record).splitlines() or [""]
             lines.append(f"{record.levelname} {record.name}: {said[0]}")
             lines += said[1:]
             raised = record.exc_info[1] if record.exc_info else None
             if raised is not None:
                 lines += traceback.format_exception_only(raised)[-1].splitlines()
         return lines
+
+
+def _message(record: logging.LogRecord) -> str:
+    # One that cannot be put together, as with too few arguments, does not stop the
+    # code that logs it, so it does not stop the runs either.
+    with suppress(Exception):
+        return record.getMessage()
+    return f"{_brief(record.msg, _RESULT)} % {_brief(record.args)}"
 
 
 def _next_run[R](results: Iterator[Result[R]]) -> tuple[Result[R] | None, list[str]]:

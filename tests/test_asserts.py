@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
-from footfault._asserts import _asserts, _codes
+from footfault import Failure, Patch, run
+from footfault._asserts import _asserted, _asserts, _codes
 
 
 def outer() -> object:
@@ -75,3 +78,31 @@ def test_an_assert_is_found_from_its_start_to_its_end(first: str, last: str):
     found = [source[at(start) : at(end)].decode() for start, end in _asserts(source)]
 
     assert sorted(found) == sorted(PIECES[first] + PIECES[last])
+
+
+def asserting(given: int) -> int:
+    assert given
+    twice = 2 * given
+    assert twice, "none"
+    return twice
+
+
+def test_the_instructions_of_the_asserts_are_told_unless_the_source_cannot_be_read():
+    lines, first = inspect.getsourcelines(asserting)
+    starts = [first + nth for nth, line in enumerate(lines) if "assert " in line]
+    unreadable = [
+        Failure(FileNotFoundError("gone")),
+        Failure(PermissionError("not yours")),
+        # What is there now is not what Python ran.
+        Failure(b"def (", label="no Python"),
+        Failure(b"\0", label="a null byte"),
+    ]
+    patches = [Patch(Path.read_bytes, failures=unreadable)]
+    for result in run(_asserted, patches, args=[asserting.__code__]):
+        if result.failures():
+            assert result.raised is None
+            assert result.return_value is None
+        else:
+            assert result.return_value is not None
+            found = {line for line, _ in result.return_value.values()}
+            assert sorted(found) == starts

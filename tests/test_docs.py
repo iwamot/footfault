@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from footfault import Failure, Patch, run
+from footfault.__main__ import main
+
 pytest_plugins = ["pytester"]
 
 ROOT = Path(__file__).parent.parent
@@ -231,3 +234,17 @@ def test_the_links_between_the_documents_lead_somewhere():
         name, _, anchor = link.partition("#")
         assert name in DOCS, link
         assert not anchor or anchor in anchors(DOCS[name]), link
+
+
+def test_the_guide_is_printed_whole_or_the_failure_is_told(
+    capsys: pytest.CaptureFixture[str],
+):
+    patches = [Patch(Path.read_text, failures=[Failure(FileNotFoundError("no guide"))])]
+    for result in run(main, patches, args=[["guide"]]):
+        printed = capsys.readouterr().out
+        if result.failures():
+            assert [result.raised] == [each.effect for each in result.failures()]
+            assert printed == ""
+        else:
+            assert result.return_value == 0
+            assert printed == GUIDE
