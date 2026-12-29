@@ -5,7 +5,11 @@ from __future__ import annotations
 
 import builtins
 import gzip
+import http.client
+import importlib.metadata
 import importlib.util
+import json
+import logging.handlers
 import os
 import re
 import shutil
@@ -16,13 +20,15 @@ import sys
 import sysconfig
 import tempfile
 import threading
+import urllib.request
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
 
 import pytest
 
 from footfault import Failure, NoCallToFailError, Patch, run
+from footfault._outside import Step
 
 pytest_plugins = ["pytester"]
 
@@ -113,6 +119,31 @@ def fill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
 
     fill()
     return fill
+
+
+def step_in(function: object) -> Step:
+    """A line of a function, or of what a class makes its instances with."""
+    made = vars(function)["__init__"] if isinstance(function, type) else function
+    assert isinstance(made, FunctionType)
+    return Step(made.__code__.co_filename, 1, made.__code__, made.__module__)
+
+
+# Written in Python: functions, classes and methods, of a module, of a package that
+# gives what a module inside it defines, and of a module inside a package.
+WRITTEN: list[Callable[..., object]] = [
+    *(shutil.copy, os.makedirs, subprocess.run, subprocess.Popen, tempfile.mkstemp),
+    *(json.dumps, json.JSONEncoder, json.JSONEncoder.encode, json.decoder.JSONDecoder),
+    *(Path.unlink, Path.write_text, tempfile.TemporaryDirectory),
+    *(urllib.request.urlopen, urllib.request.Request),
+    *(http.client.HTTPConnection, http.client.HTTPConnection.request),
+    *(importlib.util.find_spec, importlib.metadata.version, importlib.import_module),
+    *(logging.handlers.SocketHandler, logging.FileHandler, logging.getLogger),
+]
+
+
+def test_a_function_is_named_as_a_patch_of_it_is():
+    for function in WRITTEN:
+        assert step_in(function).named == str(Patch(function))
 
 
 def nameless(line: str) -> str:

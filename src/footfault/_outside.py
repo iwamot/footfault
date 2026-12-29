@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import dataclass, field
+from itertools import accumulate
 from types import CodeType, FrameType
 
+from footfault._held import own
 from footfault._ours import OURS
 
 # The events told of, and which of their arguments says what was called for.
@@ -49,7 +51,18 @@ class Step:
     def named(self) -> str:
         """The function, as a patch of it is named."""
         name = self.code.co_qualname.removesuffix(".__init__")
-        return name if "." in name else f"{self.module.partition('.')[0]}.{name}"
+        if "." in name:
+            return name
+        # A package often gives what a module inside it defines, and the name it
+        # gives that by is the one code uses.
+        held = own(sys.modules.get(self.module)).get(name)
+        packages = accumulate(self.module.split("."), "{}.{}".format)
+        gives = (
+            package
+            for package in packages
+            if held is not None and own(sys.modules.get(package)).get(name) is held
+        )
+        return f"{next(gives, self.module)}.{name}"
 
 
 @dataclass(frozen=True)
