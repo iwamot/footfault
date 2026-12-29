@@ -15,32 +15,34 @@ from types import FrameType, FunctionType, SimpleNamespace, coroutine
 import pytest
 
 from footfault import Call, Failure, Patch, Result
-from footfault._runs import (
-    _ARGUMENT,
-    _MISSING,
+from footfault._plans_logic import (
     _MOST_TRIES,
-    _RESULT,
-    _Brief,
-    _brief,
-    _call,
-    _Either,
-    _function_of,
     _how_often,
-    _is_exception_class,
-    _is_footfaults,
     _key,
     _left_over,
     _more_of,
     _most_of_each_way,
     _named_call,
     _named_run,
-    _Place,
     _Plan,
+    _Start,
+    _Tries,
+)
+from footfault._runs import (
+    _ARGUMENT,
+    _MISSING,
+    _RESULT,
+    _Brief,
+    _brief,
+    _call,
+    _Either,
+    _function_of,
+    _is_exception_class,
+    _is_footfaults,
+    _Place,
     _refuse_no_dict,
     _refuse_no_list,
     _shown,
-    _Start,
-    _Tries,
     ending,
 )
 
