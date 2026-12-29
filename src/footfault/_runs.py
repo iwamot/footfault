@@ -14,7 +14,7 @@ import sysconfig
 import threading
 import warnings
 import weakref
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
@@ -22,13 +22,11 @@ from collections.abc import (
     Callable,
     Coroutine,
     Generator,
-    Hashable,
     Iterable,
     Iterator,
     Mapping,
     Sequence,
 )
-from collections.abc import Set as AbstractSet
 from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
 from contextlib import (
     AbstractAsyncContextManager,
@@ -84,14 +82,19 @@ from footfault._ours import OURS, THEIRS, WORKING, ours
 from footfault._outside import Made, Outside, called, unwatch, watch
 from footfault._paths import Path as _Path
 from footfault._paths import Paths, in_library
+from footfault._plans_logic import (
+    _choose,
+    _is_try,
+    _key,
+    _Line,
+    _meets,
+    _named_run,
+    _Plan,
+    _Start,
+)
 from footfault._reset import resetting
 
 _Wait = Literal["await", "enter", "enter async", "either"]
-# A file, a line of it, and the function the line is in.
-_Line = tuple[str, int, str]
-# How many tries of one call a run fails before it lets the next through. Code
-# gives up long before, or never does, as when it polls until it is stopped.
-_MOST_TRIES = 100
 
 
 # Compared by identity: two failures with one effect are still two.
@@ -260,45 +263,6 @@ class Call:
         return f"<Call to {self}{met}>"
 
 
-@dataclass(frozen=True)
-class _Tries:
-    """How the tries of a call are known, from the first two: by the lines of the
-    code they are made from, and by the arguments those have in common."""
-
-    # The first try after the one that failed first.
-    at: int
-    lines: tuple[_Line, ...]
-    args: tuple[int, ...]
-    kwargs: tuple[str, ...]
-    # Whether the two were given the same arguments throughout. A call given them
-    # as well is a try from any line, as the last one after a loop is. A call with
-    # no arguments could be any other one, so its tries are known by their lines.
-    alike: bool
-
-
-@dataclass(frozen=True)
-class _Start:
-    """A call a run fails, and, with `tries`, fails again each time the code
-    tries it again. With `every`, each later call to its patch fails too."""
-
-    at: int
-    failure: Failure
-    tries: _Tries | None = None
-    # How many calls from it on this can fail, of the run with nothing failing.
-    every: int = 0
-
-    @property
-    def most(self) -> int:
-        """How many calls it fails before it lets the code through."""
-        return _MOST_TRIES * max(self.every, 1)
-
-    @property
-    def planned(self) -> tuple[int, ...]:
-        """The positions of the calls it fails that the run it is planned from
-        made."""
-        return (self.at,) if self.tries is None else (self.at, self.tries.at)
-
-
 @dataclass
 class Result[R]:
     """
@@ -366,6 +330,11 @@ class Result[R]:
     )
     _planned_waits: dict[int, _Wait] = field(
         default_factory=dict, init=False, repr=False, compare=False
+    )
+    # The lines of the code among those that led to each call, found once the run is
+    # over.
+    _code: list[tuple[_Line, ...]] = field(
+        default_factory=list, init=False, repr=False, compare=False
     )
     # The paths it took through the code.
     _paths: set[_Path] = field(
@@ -502,29 +471,6 @@ def ending[R](result: Result[R]) -> str:
 
 def _shown_as_given(patch: object) -> str:
     return str(patch) if isinstance(patch, Patch) else repr(patch)
-
-
-def _named_run[R](result: Result[R], named: Callable[[Call], str] | None = None) -> str:
-    named = named or _named_call
-    failing = [
-        f"call #{start.at} to {named(result._calls[start.at])}"
-        f"{' and every one after it' if start.every else ''} failing with"
-        f" {start.failure}{_how_often(result, start)}"
-        for start in result._starts
-        if start.at < len(result._calls)
-    ]
-    return ", then ".join(failing) or "no call failing"
-
-
-def _how_often[R](result: Result[R], start: _Start) -> str:
-    if start.every:
-        let_through = start.at in result._let_through
-        return f", and let through after {start.most} calls" if let_through else ""
-    if start.tries is None:
-        return ""
-    if start.at in result._let_through:
-        return f" on {_MOST_TRIES} tries, and let through after them"
-    return " on every try"
 
 
 class InconsistentCallsError(Exception):
@@ -857,150 +803,15 @@ def _each_run(
             + instead
         )
     yield _shown(happy)
-    paths = set(happy._paths)
-    reached = {_key(call) for call in happy._calls}
-    # The runs failing one call come first, so an assertion that one failure breaks
-    # is seen broken by that one alone.
-    plans = deque(
-        _Plan(happy, position, [_Start(position, failure)])
-        for position, call in enumerate(happy._calls)
-        for failure in call._ways
-    )
-    # These come last, when the runs before them have shown most of the paths: those
-    # that fail the calls the code goes on to after a failure, by where the calls
-    # that can meet it are; and what no new path led to.
-    together: dict[tuple[int, ...], list[_Plan]] = {}
-    probes: deque[_Plan] = deque()
-    while plans or together or probes:
-        if plans:
-            plan = plans.popleft()
-        elif together:
-            first, *left = _most_of_each_way(together.pop(min(together)))
-            plan = replace(first, left=tuple(left))
-        else:
-            plan = probes.popleft()
+    choosing = _choose(happy)
+    plan = next(choosing)
+    while plan is not None:
         result = Result[object](plan.starts[0].at)
         result._starts = plan.starts
         result = perform(result, plan)
-        new_path = not result._paths <= paths
-        if new_path:
-            plans.extend(plan.left)
-        for following in _next_plans(plan, result, new_path, reached):
-            (probes if following.probe else plans).append(following)
-        for alike, every in _every(happy, plan, result):
-            together.setdefault(alike, []).append(every)
-        paths |= result._paths
-        reached |= {_key(call) for call in result._calls}
+        plan = choosing.send(result)
         yield _shown(result)
         del result
-
-
-def _every(
-    happy: Result[object], plan: _Plan, result: Result[object]
-) -> Iterator[tuple[tuple[int, ...], _Plan]]:
-    """The run that fails the call `result` failed and every one to the patch after
-    it, where the code went on to others it would have made anyway, with where all
-    those alike are. Where it did not, failing them too changes nothing."""
-    start = plan.starts[0]
-    if len(plan.starts) > 1 or start.every:
-        return
-
-    def alike(calls: Sequence[Call]) -> list[int]:
-        return [
-            at
-            for at, call in enumerate(calls)
-            if _key(call) == _key(happy._calls[start.at])
-            and start.failure in call._ways
-        ]
-
-    planned = alike(happy._calls)
-    if planned[-1] == start.at:
-        return
-    brought_about = _brought_about(plan.from_run, result, plan.at)
-    if start.tries is None and any(
-        _made_at(result._calls[at]) == _made_at(result._calls[start.at])
-        for at in brought_about
-    ):
-        # The run in which every try fails tells whether it goes on.
-        return
-    if not any(
-        at > plan.at and at not in brought_about and result._calls[at].failure is None
-        for at in alike(result._calls)
-    ):
-        return
-    every = sum(at >= start.at for at in planned)
-    yield (
-        tuple(planned),
-        _Plan(happy, start.at, [replace(start, tries=None, every=every)]),
-    )
-
-
-def _most_of_each_way(plans: Sequence[_Plan]) -> list[_Plan]:
-    """The plan that fails the most calls for each way they fail, those that fail
-    more of them first, and of those that fail as many, the way listed first."""
-
-    def order(plan: _Plan) -> tuple[int, int]:
-        ways = plan.from_run._calls[plan.at]._ways
-        return plan.at, ways.index(plan.failure)
-
-    most: dict[int, _Plan] = {}
-    for plan in sorted(plans, key=order):
-        most.setdefault(id(plan.failure), plan)
-    return list(most.values())
-
-
-def _next_plans(
-    plan: _Plan, result: Result[object], new_path: bool, reached: AbstractSet[object]
-) -> Iterator[_Plan]:
-    """The runs that fail what `result`, run as `plan` has it, did about what it
-    failed. `reached` are the patches the runs before it called, which tell what
-    is new where the code is installed as a library, whose paths are not followed."""
-    found = [
-        (at, result._calls[at])
-        for at in _brought_about(plan.from_run, result, plan.at)
-        # A try already fails, or was let through.
-        if result._calls[at].failure is None
-    ]
-    if not found:
-        return
-    # The runs to come need to know which calls it made, and not what was in
-    # them, which can be large.
-    kept = _without_contents(result)
-    tried: set[int] = set()
-    for at, call in found:
-        nth = next(
-            (
-                nth
-                for nth, start in enumerate(plan.starts)
-                if _made_at(result._calls[start.at]) == _made_at(call)
-            ),
-            None,
-        )
-        if nth is None:
-            ways = [
-                _Plan(kept, at, [*plan.starts, _Start(at, failure)])
-                for failure in call._ways
-            ]
-            if new_path or _key(call) not in reached:
-                yield from ways
-            elif ways and len(plan.starts) == 1 and not plan.starts[0].every:
-                # What failing it leads to can depend on what the code holds by
-                # then, which no path has told yet.
-                yield replace(ways[0], probe=True, left=tuple(ways[1:]))
-            continue
-        start = plan.starts[nth]
-        fails_again = start.tries is not None or start.every
-        if nth in tried or fails_again or start.failure not in call._ways:
-            continue
-        tried.add(nth)
-        again = replace(start, tries=_tries(result._calls[start.at], call, at))
-        yield _Plan(kept, at, [*plan.starts[:nth], again, *plan.starts[nth + 1 :]])
-
-
-def _made_at(call: Call) -> tuple[object, ...]:
-    """What the tries of a call have in common: the patch, with the step of a
-    stream, and the lines of the code that led to it."""
-    return (*_key(call), _code_lines(call._lines))
 
 
 @cache
@@ -1010,54 +821,6 @@ def _is_code(file: str) -> bool:
 
 def _code_lines(lines: Iterable[_Line]) -> tuple[_Line, ...]:
     return tuple(line for line in lines if _is_code(line[0]))
-
-
-def _tries(first: Call, second: Call, at: int) -> _Tries:
-    args = tuple(
-        nth
-        for nth, (one, other) in enumerate(zip(first.args, second.args, strict=False))
-        if _equal(one, other)
-    )
-    kwargs = tuple(
-        name
-        for name, value in second.kwargs.items()
-        if name in first.kwargs and _equal(first.kwargs[name], value)
-    )
-    given = _given(first)
-    alike = given == _given(second) == (len(args), set(kwargs)) and given != (0, set())
-    return _Tries(at, _code_lines(second._lines), args, kwargs, alike)
-
-
-def _given(call: Call) -> tuple[int, set[str]]:
-    return len(call.args), set(call.kwargs)
-
-
-def _equal(one: object, other: object) -> bool:
-    # What `==` gives can be other than a bool, as with an array, and one of
-    # other sizes can raise.
-    with suppress(Exception):
-        return one is other or (one == other) is True
-    return False
-
-
-def _without_contents(result: Result[object]) -> Result[object]:
-    kept = Result[object](result._failed_at)
-    lines = cache(_code_lines)
-    kept._calls = [
-        Call(
-            call._patch,
-            (),
-            {},
-            call._step,
-            _ways=call._ways,
-            _lines=lines(call._lines),
-            _task=call._task,
-        )
-        for call in result._calls
-    ]
-    kept._waits = result._waits
-    kept._starts = result._starts
-    return kept
 
 
 # The run a test is looking at, or was as it left the loop over the runs.
@@ -1447,82 +1210,6 @@ def _shown[R](result: Result[R]) -> Result[R]:
     return shown
 
 
-def _brought_about(
-    before: Result[object], failed: Result[object], failed_at: int
-) -> list[int]:
-    """The positions of the calls in `failed` that failing the one at `failed_at`
-    brought about: those `before`, the run it is planned from, did not make from
-    the same lines of the code. The
-    task that met the failure goes on in order; the others take turns with it
-    that the failure changes, so theirs are only counted."""
-    code = cache(_code_lines)
-
-    def kinds(
-        result: Result[object], *, same_task: bool
-    ) -> dict[int, tuple[object, ...]]:
-        found: dict[int, tuple[object, ...]] = {}
-        task = result._calls[failed_at]._task
-        for at, call in enumerate(result._calls):
-            if at <= failed_at or (call._task is task) is not same_task:
-                continue
-            found[at] = (*_key(call), *map(id, call._ways), code(call._lines))
-        return found
-
-    over: list[int] = []
-    for same_task, unmatched in ((True, _left_over), (False, _more_of)):
-        after = kinds(failed, same_task=same_task)
-        expected = list(kinds(before, same_task=same_task).values())
-        at = list(after)
-        over += [at[one] for one in unmatched(expected, list(after.values()))]
-    return sorted(over)
-
-
-def _left_over[K: Hashable](expected: Sequence[K], after: Sequence[K]) -> list[int]:
-    """The positions in `after` left over once as many as can be are matched,
-    in order, with `expected`. Of two alike, the later is matched."""
-    left, right = len(expected), len(after)
-    while left and right and expected[left - 1] == after[right - 1]:
-        left, right = left - 1, right - 1
-    # Only calls that both made can be matched, so the others are left out of
-    # the matching, which then takes time for the rest only.
-    shared = set(expected[:left]) & set(after[:right])
-    expected = [call for call in expected[:left] if call in shared]
-    kept = [at for at in range(right) if after[at] in shared]
-    over = set(range(right)) - set(kept)
-    # How many can be matched of the first of each.
-    most = [[0] * (len(kept) + 1)]
-    for one in expected:
-        above, row = most[-1], [0]
-        for at, other in enumerate(kept):
-            matched = one == after[other]
-            row.append(above[at] + 1 if matched else max(above[at + 1], row[at]))
-        most.append(row)
-    left, right = len(expected), len(kept)
-    while right:
-        if left and expected[left - 1] == after[kept[right - 1]]:
-            left, right = left - 1, right - 1
-        elif left and most[left - 1][right] == most[left][right]:
-            left -= 1
-        else:
-            right -= 1
-            over.add(kept[right])
-    return sorted(over)
-
-
-def _more_of[K: Hashable](expected: Sequence[K], after: Sequence[K]) -> list[int]:
-    """The positions in `after` of the calls there are more of than in
-    `expected`. Of those alike, the earlier are left over. Their order does not
-    count, as a failure changes the turns tasks take."""
-    more = Counter(after)
-    more.subtract(expected)
-    over: list[int] = []
-    for at, call in enumerate(after):
-        if more[call] > 0:
-            more[call] -= 1
-            over.append(at)
-    return over
-
-
 def _call_target(
     target: _Target, result: Result[object], begin: Callable[[], object]
 ) -> object:
@@ -1705,6 +1392,8 @@ def _run(
         paths.unwatch()
         unwatch()
     result._paths = {path for path in paths.taken if _is_code(path[0])}
+    code = cache(_code_lines)
+    result._code = [code(call._lines) for call in result._calls]
     differs = None if plan is None else plan.differs(result)
     if differs is not None:
         raise InconsistentCallsError(differs)
@@ -1754,63 +1443,6 @@ class _OneAtATime(ThreadPoolExecutor):
         future = super().submit(fn, *args, **kwargs)
         wait([future])
         return future
-
-
-@dataclass(frozen=True)
-class _Plan:
-    """A run to make: it fails the calls of `starts`, the last of which is call
-    `at` of the run `from_run`."""
-
-    from_run: Result[object]
-    at: int
-    starts: list[_Start]
-    # Whether it fails a call that no new path led to, and the plans to fail that
-    # call in its other ways, for when this one takes a new path.
-    probe: bool = False
-    left: tuple[_Plan, ...] = ()
-
-    @property
-    def failure(self) -> Failure:
-        """What call `at` fails with."""
-        return next(start.failure for start in self.starts if self.at in start.planned)
-
-    def differs(self, result: Result[object]) -> str | None:
-        """Say how `result` strayed from the plan, up to the call it fails."""
-        meant = f"the run meant to fail it with {self.failure}"
-        for at, call in enumerate(self.from_run._calls[: self.at + 1]):
-            if at == len(result._calls):
-                said = f"{meant} ended after {at} calls"
-            elif _key(result._calls[at]) != _key(call):
-                made = result._calls[at]
-                alike = _named_call(made) == _named_call(call)
-                other = " another function named" if alike else ""
-                said = f"to{other} {_named_call(made)} in {meant}"
-            elif at == self.at and self.failure not in result._calls[at]._ways:
-                said = (
-                    "its arguments were others, for which the `when` of the failure"
-                    f" does not hold, in {meant}"
-                )
-            else:
-                continue
-            return (
-                f"Call #{at} was to {_named_call(call)} in the run with"
-                f" {_named_run(self.from_run)},"
-                f" but {said}. Each run must make the same calls in the same"
-                " order up to the call it fails: put back with `reset` what an"
-                " earlier run left behind, and run work handed to threads one"
-                " at a time."
-            )
-        return None
-
-
-def _named_call(call: Call) -> str:
-    """The call without its arguments, which runs are not compared by."""
-    step = "" if call._step is None else f" step {call._step}"
-    return f"{call._patch}{step}"
-
-
-def _key(call: Call) -> tuple[Patch, int | None]:
-    return (call._patch, call._step)
 
 
 @dataclass(frozen=True, eq=False)
@@ -2846,7 +2478,11 @@ def _record(
     tries = [start for start in result._starts if _is_try(result, start, made)]
     # Calls made from threads at once still each take their own position.
     with _RECORDING:
-        failure = _meets(result, made, tries)
+        start, let_through = _meets(result, made, tries)
+        result._let_through += let_through
+        if start is not None:
+            result._tried[start.at] += 1
+        failure = None if start is None else start.failure
         result._calls.append(replace(made, failure=failure))
         at = len(result._calls) - 1
         if failure is not None:
@@ -2882,65 +2518,6 @@ def _ways(
         )
         result._mistakes.append(error)
         raise
-
-
-def _is_try(result: Result[object], start: _Start, call: Call) -> bool:
-    """Whether `call` tries again the one `start` fails on every try, or is one
-    of the calls it fails all of."""
-    if start.at >= len(result._calls):
-        return False
-    first = result._calls[start.at]
-    if start.every:
-        return _key(call) == _key(first)
-    tries = start.tries
-    if tries is None:
-        return False
-    # Whose a file is was found out before the run, for every file that led to
-    # the tries: finding it out makes calls that the run may have replaced.
-    files = {file for file, _, _ in tries.lines}
-    return (
-        _key(call) == _key(first)
-        and (
-            _given(call) == _given(first)
-            if tries.alike
-            else tuple(line for line in call._lines if line[0] in files) == tries.lines
-        )
-        and all(
-            nth < len(call.args)
-            and nth < len(first.args)
-            and _equal(first.args[nth], call.args[nth])
-            for nth in tries.args
-        )
-        and all(
-            name in call.kwargs
-            and name in first.kwargs
-            and _equal(first.kwargs[name], call.kwargs[name])
-            for name in tries.kwargs
-        )
-    )
-
-
-def _meets(
-    result: Result[object], call: Call, tries: Sequence[_Start]
-) -> Failure | None:
-    """The failure `call`, the next of `result`, meets. It is one of the `tries` of
-    the calls that fail on every try, or that fail with every other."""
-    at = len(result._calls)
-    for start in result._starts:
-        if start.failure not in call._ways:
-            continue
-        if at in start.planned:
-            if result._planned[at] != _key(call):
-                continue
-        elif start not in tries or (start.tries and at < start.tries.at):
-            continue
-        elif result._tried[start.at] >= start.most:
-            if start.at not in result._let_through:
-                result._let_through.append(start.at)
-            continue
-        result._tried[start.at] += 1
-        return start.failure
-    return None
 
 
 async def _resolved(value: object) -> object:
