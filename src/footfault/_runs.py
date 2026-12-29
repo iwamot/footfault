@@ -43,7 +43,6 @@ from sys import _getframe
 from types import (
     AsyncGeneratorType,
     BuiltinFunctionType,
-    BuiltinMethodType,
     ClassMethodDescriptorType,
     CodeType,
     FrameType,
@@ -51,7 +50,6 @@ from types import (
     GetSetDescriptorType,
     MethodDescriptorType,
     MethodType,
-    MethodWrapperType,
     ModuleType,
     TracebackType,
     WrapperDescriptorType,
@@ -73,6 +71,7 @@ from footfault._callers_logic import (
     _Caller,
     _got_there_by_a_tool,
     _how_it_gives,
+    _reads_as,
 )
 from footfault._held import (
     WRITTEN_IN_C,
@@ -1735,206 +1734,11 @@ def _stand_in(
     `bound_to` is recorded ahead of the arguments it is called with, and the
     first `unrecorded` of those are not; `original` gets neither.
     """
-    reads_as: object = original
-    signed_as = original
-    if unrecorded and isinstance(original, MethodType):
-        reads_as = signed_as = original.__func__
-    elif unrecorded and isinstance(original, BuiltinMethodType | MethodWrapperType):
-        # What a class holds, which takes what it is bound to as well.
-        bound = original.__self__
-        held_by = bound if isinstance(bound, type) else type(bound)
-        signed_as = inspect.getattr_static(held_by, original.__name__, original)
-
-    # What footfault calls itself as the run goes, as `len`.
-    of_python = type(original) is BuiltinFunctionType and original.__self__ is builtins
-
-    def is_ours() -> bool:
-        """Whether the call is one that footfault, or a tool that follows the code
-        as it runs, makes for itself."""
-        caller = _getframe(2)
-        return (
-            WORKING.yes
-            or (of_python and caller.f_code.co_filename == __file__)
-            or _is_of_a_tool(caller)
-        )
-
-    def answer(*args: object, **kwargs: object) -> object:
-        __tracebackhide__ = True
-        if patch.fake is not None and _called_within(result) is not patch:
-            try:
-                return patch.fake(*args, **kwargs)
-            except TypeError as error:
-                if not _takes(patch.fake, args, kwargs):
-                    error.add_note(_misfit(patch))
-                    result._mistakes.append(error)
-                raise
-        # The original has what it is bound to already.
-        return original(*args[len(bound_to) :], **kwargs)
-
-    def call(*args: object, **kwargs: object) -> object:
-        __tracebackhide__ = True
-        if is_ours():
-            return original(*args[unrecorded:], **kwargs)
-        args = (*bound_to, *args[unrecorded:])
-        if _is_no_call_of_the_run(result):
-            given = answer(*args, **kwargs)
-            # A stream the target takes on from there fails as any other.
-            if result._preparing and type(given) is AsyncGeneratorType:
-                return streaming(lambda *_, **__: given)(*args, **kwargs)
-            if result._preparing and _is_generator(given):
-                return iterating(lambda *_, **__: given)(*args, **kwargs)
-            return given
-        at = _record(result, patch, args, kwargs)
-        failure = result._calls[at].failure
-        if failure is None:
-            given = answer(*args, **kwargs)
-            if type(given) is AsyncGeneratorType and _taken_back(result, at):
-                return streaming(lambda *_, **__: given)(*args, **kwargs)
-            if _is_generator(given) and _taken_back(result, at):
-                return iterating(lambda *_, **__: given)(*args, **kwargs)
-            waits = _waits_for(given)
-            if waits is not None:
-                result._waits[at] = waits
-            return given
-        waits = _planned_wait(result, at)
-        if waits is None:
-            return _failed(failure, args, kwargs)
-        result._waits[at] = waits
-
-        def act() -> object:
-            __tracebackhide__ = True
-            return _failed(failure, args, kwargs)
-
-        return _failing_later(waits, act)
-
-    async def call_async(*args: object, **kwargs: object) -> object:
-        __tracebackhide__ = True
-        args = (*bound_to, *args[unrecorded:])
-        if _is_no_call_of_the_run(result):
-            return await _resolved(answer(*args, **kwargs))
-        failure = result._calls[_record(result, patch, args, kwargs)].failure
-        if failure is None:
-            return await _resolved(answer(*args, **kwargs))
-        return await _resolved(_failed(failure, args, kwargs))
-
-    def streaming(
-        give: Callable[..., object], bound: tuple[object, ...] = (), skipped: int = 0
-    ) -> Callable[..., AsyncGenerator[object, object]]:
-        async def stream(
-            *args: object, **kwargs: object
-        ) -> AsyncGenerator[object, object]:
-            __tracebackhide__ = True
-            args = (*bound, *args[skipped:])
-            recorded = _called_within(result) is None
-            # The stream ends here, whether taken to its end, closed early, or
-            # failed, and the answer ends with it, as the real stream would:
-            # first the iterator it gave, then the answer itself where that is
-            # another.
-            async with AsyncExitStack() as closing:
-                answered = give(*args, **kwargs)
-                if not isinstance(answered, AsyncIterable):
-                    raise TypeError(
-                        f"What the fake of the stream {patch} gave is not async iterable"
-                    )
-                _close_with(closing, answered)
-                items = aiter(answered)
-                if items is not answered:
-                    _close_with(closing, items)
-                take = partial(anext, items)
-                for step in itertools.count():
-                    failure = None
-                    if recorded and not result._preparing:
-                        at = _record(result, patch, args, kwargs, step)
-                        failure = result._calls[at].failure
-                    item: object = None
-                    # A failing step takes its item too, as one lost on the way.
-                    try:
-                        item = await take()
-                    except StopAsyncIteration:
-                        ended = True
-                    else:
-                        ended = False
-                    if failure is not None:
-                        try:
-                            item = await _resolved(_failed(failure, args, kwargs))
-                        except StopAsyncIteration:
-                            # It fails by ending there, as one cut short does.
-                            return
-                    elif ended:
-                        return
-                    try:
-                        sent = yield item
-                    except Exception as thrown:
-                        # What stops the code, such as a cancellation, is no step
-                        # it takes: it closes the stream.
-                        if ended or not isinstance(items, AsyncGenerator):
-                            raise
-                        take = partial(items.athrow, thrown)
-                    else:
-                        if isinstance(items, AsyncGenerator):
-                            take = partial(items.asend, sent)
-                    if ended:
-                        return
-
-        return stream
-
-    def iterating(
-        give: Callable[..., object], bound: tuple[object, ...] = (), skipped: int = 0
-    ) -> Callable[..., Generator[object, object, object]]:
-        def iterate(
-            *args: object, **kwargs: object
-        ) -> Generator[object, object, object]:
-            __tracebackhide__ = True
-            args = (*bound, *args[skipped:])
-            recorded = _called_within(result) is None
-            with ExitStack() as closing:
-                answered = give(*args, **kwargs)
-                if not isinstance(answered, Iterable):
-                    raise TypeError(
-                        f"What the fake of the generator {patch} gave is not iterable"
-                    )
-                items = iter(answered)
-                if isinstance(items, Generator):
-                    closing.callback(items.close)
-                take = partial(next, items)
-                for step in itertools.count():
-                    failure = None
-                    if recorded and not result._preparing:
-                        at = _record(result, patch, args, kwargs, step)
-                        failure = result._calls[at].failure
-                    item: object = None
-                    value: object = None
-                    try:
-                        item = take()
-                    except StopIteration as end:
-                        ended = True
-                        value = end.value
-                    else:
-                        ended = False
-                    if failure is not None:
-                        try:
-                            item = _failed(failure, args, kwargs)
-                        except StopIteration as end:
-                            return end.value
-                    elif ended:
-                        return value
-                    try:
-                        sent = yield item
-                    except Exception as thrown:
-                        if ended or not isinstance(items, Generator):
-                            raise
-                        take = partial(items.throw, thrown)
-                    else:
-                        if isinstance(items, Generator):
-                            take = partial(items.send, sent)
-                    if ended:
-                        return value
-            return None
-
-        return iterate
-
-    stream = streaming(answer, bound_to, unrecorded)
-    iterate = iterating(answer, bound_to, unrecorded)
+    answer = _answering(patch, original, result, len(bound_to))
+    call = _calling(patch, original, result, answer, bound_to, unrecorded)
+    call_async = _awaiting(patch, result, answer, bound_to, unrecorded)
+    stream = _streaming(patch, result, answer, bound_to, unrecorded)
+    iterate = _iterating(patch, result, answer, bound_to, unrecorded)
 
     # An object that only its class says is of a kind is not of it itself, so
     # neither is its stand-in, which gives what calling the object would.
@@ -1957,12 +1761,255 @@ def _stand_in(
         ("at once", False): call,
     }
     stand_in = stand_ins[_how_it_gives(original)]
+    reads_as, signed_as = _reads_as(original, unrecorded)
     _read_as(stand_in, reads_as if named_as is None else named_as, signed_as)
     # An object that is called can have methods of its own, such as the
     # `cache_clear` of a cached function, that code calls on the stand-in.
     for name in _methods(original):
         setattr(stand_in, name, getattr(original, name))
     return stand_in
+
+
+def _answering(
+    patch: Patch,
+    original: Callable[..., object],
+    result: Result[object],
+    bound: int,
+) -> Callable[..., object]:
+    """What answers a call that does not fail: the fake, or the original, which
+    has the first `bound` arguments already."""
+
+    def answer(*args: object, **kwargs: object) -> object:
+        __tracebackhide__ = True
+        if patch.fake is not None and _called_within(result) is not patch:
+            try:
+                return patch.fake(*args, **kwargs)
+            except TypeError as error:
+                if not _takes(patch.fake, args, kwargs):
+                    error.add_note(_misfit(patch))
+                    result._mistakes.append(error)
+                raise
+        return original(*args[bound:], **kwargs)
+
+    return answer
+
+
+def _calling(
+    patch: Patch,
+    original: Callable[..., object],
+    result: Result[object],
+    answer: Callable[..., object],
+    bound: tuple[object, ...],
+    skipped: int,
+) -> Callable[..., object]:
+    """A stand-in for a call that gives what it gives at once, which can be
+    something to wait for or to take items from."""
+    # What footfault calls itself as the run goes, as `len`.
+    of_python = type(original) is BuiltinFunctionType and original.__self__ is builtins
+
+    def call(*args: object, **kwargs: object) -> object:
+        __tracebackhide__ = True
+        if _is_not_of_the_code(of_python):
+            return original(*args[skipped:], **kwargs)
+        args = (*bound, *args[skipped:])
+        if _is_no_call_of_the_run(result):
+            given = answer(*args, **kwargs)
+            # A stream the target takes on from there fails as any other.
+            if result._preparing and _gives_items(given):
+                return _taken_from(patch, result, given)(*args, **kwargs)
+            return given
+        at = _record(result, patch, args, kwargs)
+        failure = result._calls[at].failure
+        if failure is None:
+            given = answer(*args, **kwargs)
+            if _gives_items(given) and _taken_back(result, at):
+                return _taken_from(patch, result, given)(*args, **kwargs)
+            waits = _waits_for(given)
+            if waits is not None:
+                result._waits[at] = waits
+            return given
+        waits = _planned_wait(result, at)
+        if waits is None:
+            return _failed(failure, args, kwargs)
+        result._waits[at] = waits
+
+        def act() -> object:
+            __tracebackhide__ = True
+            return _failed(failure, args, kwargs)
+
+        return _failing_later(waits, act)
+
+    return call
+
+
+def _is_not_of_the_code(of_python: bool) -> bool:
+    """Whether the call is one that footfault, or a tool that follows the code
+    as it runs, makes for itself."""
+    caller = _getframe(2)
+    return (
+        WORKING.yes
+        or (of_python and caller.f_code.co_filename == __file__)
+        or _is_of_a_tool(caller)
+    )
+
+
+def _taken_from(
+    patch: Patch, result: Result[object], given: object
+) -> Callable[..., object]:
+    """What gives the items of `given`, which the call gave, as steps that can
+    fail."""
+    steps = _streaming if type(given) is AsyncGeneratorType else _iterating
+    return steps(patch, result, lambda *_, **__: given)
+
+
+def _awaiting(
+    patch: Patch,
+    result: Result[object],
+    answer: Callable[..., object],
+    bound: tuple[object, ...],
+    skipped: int,
+) -> Callable[..., object]:
+    """A stand-in for a call that is awaited."""
+
+    async def call_async(*args: object, **kwargs: object) -> object:
+        __tracebackhide__ = True
+        args = (*bound, *args[skipped:])
+        if _is_no_call_of_the_run(result):
+            return await _resolved(answer(*args, **kwargs))
+        failure = result._calls[_record(result, patch, args, kwargs)].failure
+        if failure is None:
+            return await _resolved(answer(*args, **kwargs))
+        return await _resolved(_failed(failure, args, kwargs))
+
+    return call_async
+
+
+def _streaming(
+    patch: Patch,
+    result: Result[object],
+    give: Callable[..., object],
+    bound: tuple[object, ...] = (),
+    skipped: int = 0,
+) -> Callable[..., AsyncGenerator[object, object]]:
+    """A stand-in for a stream, which records each step taken of what `give`
+    gives."""
+
+    async def stream(*args: object, **kwargs: object) -> AsyncGenerator[object, object]:
+        __tracebackhide__ = True
+        args = (*bound, *args[skipped:])
+        recorded = _called_within(result) is None
+        # The stream ends here, whether taken to its end, closed early, or
+        # failed, and the answer ends with it, as the real stream would:
+        # first the iterator it gave, then the answer itself where that is
+        # another.
+        async with AsyncExitStack() as closing:
+            answered = give(*args, **kwargs)
+            if not isinstance(answered, AsyncIterable):
+                raise TypeError(
+                    f"What the fake of the stream {patch} gave is not async iterable"
+                )
+            _close_with(closing, answered)
+            items = aiter(answered)
+            if items is not answered:
+                _close_with(closing, items)
+            take = partial(anext, items)
+            for step in itertools.count():
+                failure = None
+                if recorded and not result._preparing:
+                    at = _record(result, patch, args, kwargs, step)
+                    failure = result._calls[at].failure
+                item: object = None
+                # A failing step takes its item too, as one lost on the way.
+                try:
+                    item = await take()
+                except StopAsyncIteration:
+                    ended = True
+                else:
+                    ended = False
+                if failure is not None:
+                    try:
+                        item = await _resolved(_failed(failure, args, kwargs))
+                    except StopAsyncIteration:
+                        # It fails by ending there, as one cut short does.
+                        return
+                elif ended:
+                    return
+                try:
+                    sent = yield item
+                except Exception as thrown:
+                    # What stops the code, such as a cancellation, is no step
+                    # it takes: it closes the stream.
+                    if ended or not isinstance(items, AsyncGenerator):
+                        raise
+                    take = partial(items.athrow, thrown)
+                else:
+                    if isinstance(items, AsyncGenerator):
+                        take = partial(items.asend, sent)
+                if ended:
+                    return
+
+    return stream
+
+
+def _iterating(
+    patch: Patch,
+    result: Result[object],
+    give: Callable[..., object],
+    bound: tuple[object, ...] = (),
+    skipped: int = 0,
+) -> Callable[..., Generator[object, object, object]]:
+    """A stand-in for a generator, which records each step taken of what `give`
+    gives."""
+
+    def iterate(*args: object, **kwargs: object) -> Generator[object, object, object]:
+        __tracebackhide__ = True
+        args = (*bound, *args[skipped:])
+        recorded = _called_within(result) is None
+        with ExitStack() as closing:
+            answered = give(*args, **kwargs)
+            if not isinstance(answered, Iterable):
+                raise TypeError(
+                    f"What the fake of the generator {patch} gave is not iterable"
+                )
+            items = iter(answered)
+            if isinstance(items, Generator):
+                closing.callback(items.close)
+            take = partial(next, items)
+            for step in itertools.count():
+                failure = None
+                if recorded and not result._preparing:
+                    at = _record(result, patch, args, kwargs, step)
+                    failure = result._calls[at].failure
+                item: object = None
+                value: object = None
+                try:
+                    item = take()
+                except StopIteration as end:
+                    ended = True
+                    value = end.value
+                else:
+                    ended = False
+                if failure is not None:
+                    try:
+                        item = _failed(failure, args, kwargs)
+                    except StopIteration as end:
+                        return end.value
+                elif ended:
+                    return value
+                try:
+                    sent = yield item
+                except Exception as thrown:
+                    if ended or not isinstance(items, Generator):
+                        raise
+                    take = partial(items.throw, thrown)
+                else:
+                    if isinstance(items, Generator):
+                        take = partial(items.send, sent)
+                if ended:
+                    return value
+        return None
+
+    return iterate
 
 
 def _is_no_call_of_the_run(result: Result[object]) -> bool:
@@ -2160,9 +2207,12 @@ _ASYNC_CONTEXT = type(_async_context())
 
 
 @ours
-def _is_generator(given: object) -> bool:
-    # A generator can also be a coroutine of the old kind, which is awaited.
-    return inspect.isgenerator(given) and not inspect.isawaitable(given)
+def _gives_items(given: object) -> bool:
+    """Whether what a call gave is a stream or a generator."""
+    return type(given) is AsyncGeneratorType or (
+        # A generator can also be a coroutine of the old kind, which is awaited.
+        inspect.isgenerator(given) and not inspect.isawaitable(given)
+    )
 
 
 @ours

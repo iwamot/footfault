@@ -7,6 +7,7 @@ import inspect
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from functools import partial
+from types import BuiltinMethodType, MethodType, MethodWrapperType
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 if TYPE_CHECKING:
@@ -94,3 +95,19 @@ def _says(kind: Callable[[object], bool], call: object) -> bool:
     with suppress(*_NOT_THERE):
         return kind(call)
     return False
+
+
+def _reads_as(
+    call: Callable[..., object], unrecorded: int
+) -> tuple[object, Callable[..., object]]:
+    """What a stand-in for `call` has the name of, and what it has the signature of.
+
+    One that is called with what `call` is bound to, which is what is not recorded,
+    takes that as what its class holds does."""
+    if unrecorded and isinstance(call, MethodType):
+        return call.__func__, call.__func__
+    if unrecorded and isinstance(call, BuiltinMethodType | MethodWrapperType):
+        bound = call.__self__
+        held_by = bound if isinstance(bound, type) else type(bound)
+        return call, inspect.getattr_static(held_by, call.__name__, call)
+    return call, call

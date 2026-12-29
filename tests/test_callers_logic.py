@@ -16,6 +16,7 @@ from footfault._callers_logic import (
     _Caller,
     _got_there_by_a_tool,
     _how_it_gives,
+    _reads_as,
 )
 
 SEND = Patch(print)
@@ -139,3 +140,32 @@ def test_a_call_that_fails_to_say_what_it_is_gives_as_its_class_says(
     for function, gives in ((at_once, "at once"), (awaited, "awaited")):
         kind = type("Kind", (), {"__call__": function, "__getattr__": refuse})
         assert _how_it_gives(kind()) == (gives, gives != "at once")
+
+
+class Kept:
+    def method(self) -> None: ...
+
+    @classmethod
+    def of_class(cls) -> None: ...
+
+
+# Calls that are bound, each with what its class holds.
+BOUND: list[tuple[Callable[..., object], object]] = [
+    (Kept().method, vars(Kept)["method"]),
+    (Kept.of_class, vars(Kept)["of_class"].__func__),
+    ([].append, vars(list)["append"]),
+    (dict.fromkeys, vars(dict)["fromkeys"]),
+    ((1).__add__, vars(int)["__add__"]),
+]
+
+
+def test_a_call_whose_owner_is_not_recorded_is_signed_as_what_its_class_holds():
+    for call, held in BOUND:
+        named_as, signed_as = _reads_as(call, 1)
+        assert signed_as is held
+        assert getattr(named_as, "__name__", None) == getattr(held, "__name__", None)
+        # Recorded with what it is bound to, or bound to nothing, it is itself.
+        assert _reads_as(call, 0) == (call, call)
+    for call in (at_once, Kept, partial(at_once)):
+        for unrecorded in (0, 1):
+            assert _reads_as(call, unrecorded) == (call, call)
