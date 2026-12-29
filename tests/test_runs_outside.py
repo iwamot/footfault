@@ -12,6 +12,7 @@ from types import TracebackType, coroutine
 import pytest
 
 from footfault import Call, Failure, Patch, Result, run
+from footfault._callers_logic import _says
 from footfault._plans_logic import _equal
 from footfault._runs import (
     _all_items,
@@ -27,7 +28,6 @@ from footfault._runs import (
     _read_as,
     _resolved,
     _run,
-    _says,
     _stand_in,
     _Start,
     _take_turns,
