@@ -19,6 +19,7 @@ from types import BuiltinFunctionType, FunctionType, ModuleType
 import pytest
 
 from footfault import Failure, Patch, run
+from footfault._ours import OURS, THEIRS, WORKING, ours
 
 
 class Refused(Exception):
@@ -172,3 +173,28 @@ def test_what_measures_coverage_makes_no_call_of_the_code(tmp_path: Path, core: 
     )
 
     assert ran.stdout == "[(3, 1), ('failed', 1)]\n", ran.stderr
+
+
+def test_work_is_footfaults_own_until_it_ends_however_it_ends():
+    def work(*args: object, raised: Exception | None = None) -> object:
+        """Does it."""
+        assert WORKING.yes
+        with THEIRS:
+            assert not WORKING.yes
+        if raised is not None:
+            raise raised
+        return args
+
+    working = ours(work)
+    assert inspect.unwrap(working) is work
+    assert inspect.getdoc(working) == "Does it."
+    for around, before in ((THEIRS, False), (OURS, True)):
+        for args in ((), (1,), (1, "a")):
+            with around:
+                assert working(*args) == args
+                assert WORKING.yes is before
+                refused = Refused()
+                with pytest.raises(Refused) as raised:
+                    working(*args, raised=refused)
+                assert raised.value is refused
+                assert WORKING.yes is before
