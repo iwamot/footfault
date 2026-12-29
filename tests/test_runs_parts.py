@@ -6,11 +6,11 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Hashable, Sequence
+from collections.abc import Callable, Generator, Hashable, Sequence
 from dataclasses import fields
 from itertools import combinations, product
 from pathlib import Path
-from types import FrameType, FunctionType, SimpleNamespace
+from types import FrameType, FunctionType, SimpleNamespace, coroutine
 
 import pytest
 
@@ -23,6 +23,7 @@ from footfault._runs import (
     _Brief,
     _brief,
     _call,
+    _Either,
     _function_of,
     _how_often,
     _is_exception_class,
@@ -32,6 +33,7 @@ from footfault._runs import (
     _more_of,
     _most_of_each_way,
     _named_call,
+    _named_run,
     _Place,
     _Plan,
     _refuse_no_dict,
@@ -174,6 +176,144 @@ def test_how_often_a_call_failed_tells_of_the_tries_and_of_an_end_to_them():
                 assert str(_MOST_TRIES * max(every, 1)) in said
             if not every:
                 assert "tries" in said or "every try" in said
+
+
+def test_a_start_fails_its_call_and_the_first_try_after_it():
+    for at, again in product(range(3), [None, 3, 4]):
+        tries = None if again is None else _Tries(again, (), (), (), alike=True)
+        planned = _Start(at, GIVEN, tries).planned
+        assert planned == ((at,) if again is None else (at, again))
+
+
+def test_a_run_is_named_by_each_call_it_failed_in_order():
+    made = calls()[:3]
+    tries = _Tries(1, (), (), (), alike=True)
+    ways = [
+        _Start(at, failure, again, every)
+        for at, failure in product((0, 2, 3), (GIVEN, OTHER))
+        for again, every in ((None, 0), (tries, 0), (None, 2))
+    ]
+    for size in range(3):
+        for starts in product(ways, repeat=size):
+            result = Result(_calls=made)
+            result._starts = list(starts)
+            # The run ended before it made a call at 3.
+            failed = [start for start in starts if start.at < len(made)]
+            for said, named in (
+                (_named_run(result), _named_call),
+                (_named_run(result, str), str),
+                (str(result), str),
+            ):
+                if not failed:
+                    assert said == "no call failing"
+                    continue
+                parts = said.split(", then ")
+                assert len(parts) == len(failed)
+                for part, start in zip(parts, failed, strict=True):
+                    assert part.startswith(
+                        f"call #{start.at} to {named(made[start.at])}"
+                    )
+                    assert f" failing with {start.failure}" in part
+                    assert part.endswith(_how_often(result, start))
+                    assert ("every one after" in part) is bool(start.every)
+
+
+def test_a_run_strays_at_the_first_call_that_is_not_the_one_planned():
+    def made(names: Sequence[tuple[Patch, int | None]]) -> list[Call]:
+        return [Call(each, (), {}, step, _ways=[GIVEN]) for each, step in names]
+
+    kinds = [(COPY, None), (COPY, 0), (RUN, None)]
+    runs = [names for size in range(4) for names in product(kinds, repeat=size)]
+    for planned, names in product(runs, runs):
+        for at in range(len(planned)):
+            from_run = Result[object](_calls=made(planned))
+            said = _Plan(from_run, at, [_Start(at, GIVEN)]).differs(
+                Result(_calls=made(names))
+            )
+            strayed = [
+                n for n in range(at + 1) if n >= len(names) or names[n] != planned[n]
+            ]
+            if not strayed:
+                assert said is None
+                continue
+            first = strayed[0]
+            assert said is not None
+            assert said.startswith(f"Call #{first} was to ")
+            assert (f"ended after {first} calls" in said) is (first == len(names))
+
+
+def test_a_run_strays_where_its_failure_does_not_hold_for_the_call_it_is_to_fail():
+    for size in range(1, 4):
+        for ways in product([[GIVEN], [OTHER], [GIVEN, OTHER], []], repeat=size):
+            from_run = Result[object](
+                _calls=[Call(COPY, (), {}, _ways=[GIVEN]) for _ in ways]
+            )
+            result = Result[object](_calls=[Call(COPY, (), {}, _ways=w) for w in ways])
+            for at in range(size):
+                said = _Plan(from_run, at, [_Start(at, GIVEN)]).differs(result)
+                assert (said is None) is (GIVEN in ways[at])
+                assert said is None or "its arguments were others" in said
+
+
+def test_a_run_that_strays_to_another_of_the_same_name_is_told_so():
+    one, other = (Patch(shutil.copy, failures=[GIVEN]) for _ in range(2))
+    for planned, met in product([one, other], repeat=2):
+        from_run = Result[object](_calls=[Call(planned, (), {}, _ways=[GIVEN])])
+        result = Result[object](_calls=[Call(met, (), {}, _ways=[GIVEN])])
+        said = _Plan(from_run, 0, [_Start(0, GIVEN)]).differs(result)
+        assert (said is None) is (planned is met)
+        assert said is None or "another function named" in said
+
+
+@coroutine
+def _echoing(seen: list[object]) -> Generator[int, object, str]:
+    """Gives how much it was sent until it is sent "end"."""
+    try:
+        while True:
+            sent = yield len(seen)
+            seen.append(sent)
+            if sent == "end":
+                return "ended"
+    finally:
+        seen.append("closed")
+
+
+@pytest.mark.parametrize("by", ["send", "await"])
+def test_what_fails_as_it_is_awaited_is_what_it_was_given_to_await(by: str):
+    async def failing(seen: list[object]) -> str:
+        return await _echoing(seen)
+
+    for size in range(4):
+        for sent in product([None, 1, "a"], repeat=size):
+            seen: list[object] = []
+            either = _Either(lambda: None, failing(seen))
+            going = either if by == "send" else either.__await__()
+
+            assert going.send(None) == 0
+            for nth, each in enumerate(sent):
+                assert going.send(each) == nth + 1
+            with pytest.raises(StopIteration) as ended:
+                going.send("end")
+
+            assert ended.value.value == "ended"
+            assert seen == [*sent, "end", "closed"]
+
+
+def test_what_is_closed_closes_what_it_was_given_to_await():
+    for started in (False, True):
+        seen: list[object] = []
+
+        async def failing(seen: list[object] = seen) -> str:
+            return await _echoing(seen)
+
+        either = _Either(lambda: None, failing())
+        if started:
+            either.send(None)
+        either.close()
+        either.close()
+        assert seen == ["closed"] * started
+        with pytest.raises(RuntimeError):
+            either.send(None)
 
 
 @pytest.mark.parametrize("value", [*VALUES, range(3), {}.keys(), iter([])])

@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from footfault import Failure, Patch, run
-from footfault._reset import resetting
+from footfault._reset import _has_attributes, _slots, resetting
 from footfault._runs import _is_code
 
 
@@ -405,3 +405,37 @@ def untyped(made: Callable[..., object]) -> Callable[..., object]:
 def test_what_to_reset_is_told_to_be_given_in_a_list(given: object):
     with pytest.raises(TypeError, match=r"as `reset=\[bucket\]` does, and not "):
         untyped(run)(lambda: None, [], reset=given)
+
+
+def test_the_slots_of_an_object_are_those_of_its_class_and_of_every_class_above():
+    # What a class says of its slots, and the names that gives it.
+    ways: list[tuple[dict[str, object], list[str]]] = [
+        ({}, []),
+        ({"__slots__": ()}, []),
+        ({"__slots__": ("a",)}, ["a"]),
+        ({"__slots__": ("b", "c")}, ["b", "c"]),
+        ({"__slots__": "whole"}, ["whole"]),
+    ]
+    for depth in range(4):
+        for chain in itertools.product(ways, repeat=depth):
+            kind: type = object
+            for nth, (way, _) in enumerate(chain):
+                kind = type(f"Kind{nth}", (kind,), dict(way))
+            thing = kind()
+
+            found = _slots(thing)
+
+            expected = Counter(name for _, names in chain for name in names)
+            assert Counter(slot.__name__ for slot in found) == expected
+            for slot in found:
+                slot.__set__(thing, 1)
+                assert slot.__get__(thing) == 1
+            # A class that names no slots gives its objects a `__dict__`.
+            has = bool(expected) or any(not way for way, _ in chain)
+            assert _has_attributes(thing) is has
+
+
+def test_what_python_makes_without_attributes_has_none():
+    for thing in (None, 1, "a", b"a", (), [], {}, set(), object()):
+        assert _slots(thing) == []
+        assert not _has_attributes(thing)
