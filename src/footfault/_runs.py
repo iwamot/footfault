@@ -18,6 +18,7 @@ from collections.abc import (
     AsyncIterable,
     AsyncIterator,
     Callable,
+    Collection,
     Coroutine,
     Generator,
     Iterable,
@@ -66,6 +67,13 @@ from typing import (
 )
 from weakref import ref
 
+from footfault._callers_logic import (
+    _NOT_THERE,
+    _called_by_a_patch,
+    _Caller,
+    _got_there_by_a_tool,
+    _how_it_gives,
+)
 from footfault._held import (
     WRITTEN_IN_C,
     Holder,
@@ -1711,10 +1719,6 @@ def _own_text(thing: object, name: str) -> str | None:
 
 _MISSING = object()
 
-# What reading an attribute that is not there raises. Objects that keep items as
-# attributes often raise as for an item.
-_NOT_THERE = (AttributeError, LookupError)
-
 
 def _stand_in(
     patch: Patch,
@@ -1932,8 +1936,8 @@ def _stand_in(
     stream = streaming(answer, bound_to, unrecorded)
     iterate = iterating(answer, bound_to, unrecorded)
 
-    # An object whose class makes calling it `async def` is not one itself,
-    # so neither is its stand-in, which gives what calling the object would.
+    # An object that only its class says is of a kind is not of it itself, so
+    # neither is its stand-in, which gives what calling the object would.
     def awaited_later(*args: object, **kwargs: object) -> object:
         return call_async(*args, **kwargs)
 
@@ -1943,25 +1947,16 @@ def _stand_in(
     def iterated_later(*args: object, **kwargs: object) -> object:
         return iterate(*args, **kwargs)
 
-    # What a partial calls is what it gives, so it is looked at instead.
-    called = original
-    while type(called) is partial:
-        called = called.func
-    calling = type(called).__call__
-    if _says(inspect.isasyncgenfunction, original):
-        stand_in: Callable[..., object] = stream
-    elif inspect.isasyncgenfunction(calling):
-        stand_in = streamed_later
-    elif _says(inspect.iscoroutinefunction, original):
-        stand_in = call_async
-    elif inspect.iscoroutinefunction(calling):
-        stand_in = awaited_later
-    elif _says(inspect.isgeneratorfunction, original):
-        stand_in = iterate
-    elif inspect.isgeneratorfunction(calling):
-        stand_in = iterated_later
-    else:
-        stand_in = call
+    stand_ins: dict[tuple[str, bool], Callable[..., object]] = {
+        ("stream", False): stream,
+        ("stream", True): streamed_later,
+        ("awaited", False): call_async,
+        ("awaited", True): awaited_later,
+        ("items", False): iterate,
+        ("items", True): iterated_later,
+        ("at once", False): call,
+    }
+    stand_in = stand_ins[_how_it_gives(original)]
     _read_as(stand_in, reads_as if named_as is None else named_as, signed_as)
     # An object that is called can have methods of its own, such as the
     # `cache_clear` of a cached function, that code calls on the stand-in.
@@ -1978,43 +1973,39 @@ def _is_no_call_of_the_run(result: Result[object]) -> bool:
 
 @ours
 def _called_within(result: Result[object]) -> Patch | None:
-    """The patch that makes the call being made, if one does: what it does to
-    answer or to fail is outside the code, unlike what it calls back."""
+    """The patch that makes the call being made, if one does."""
     frame = _getframe(1)
     # Past those of the stand-in that asks.
     while frame is not None and _is_footfaults(frame):
         frame = frame.f_back
-    if frame is not None and _is_code(frame.f_code.co_filename):
-        if frame.f_code not in result._outsiders:
-            return None
-        frame = frame.f_back
-    while frame is not None and frame.f_code is not _run.__code__:
-        if _is_footfaults(frame):
-            within = frame.f_locals.get("patch")
-            if isinstance(within, Patch):
-                return within
-        elif _is_code(frame.f_code.co_filename):
-            return None
-        frame = frame.f_back
-    return None
-
-
-# The packages of the tools that Python calls at each line of the code: those that
-# measure coverage, and debuggers.
-_TOOLS = ("coverage", "bdb", "pdb", "pydevd", "_pydevd_bundle", "debugpy")
+    return _called_by_a_patch(_callers(frame, result._outsiders))
 
 
 @ours
 def _is_of_a_tool(frame: FrameType | None) -> bool:
-    """Whether it is such a tool, rather than the code, that got to `frame`."""
-    while frame is not None and not _is_code(frame.f_code.co_filename):
-        module = frame.f_globals.get("__name__")
-        if module is not None and module.partition(".")[0] in _TOOLS:
-            return True
-        if _is_footfaults(frame):
-            return False
+    """Whether it is a tool that follows the code, rather than the code, that got to
+    `frame`."""
+    return _got_there_by_a_tool(_callers(frame))
+
+
+def _callers(
+    frame: FrameType | None, outsiders: Collection[CodeType] = ()
+) -> Iterator[_Caller]:
+    """What `frame` and those it was called from are, the nearest first."""
+    while frame is not None:
+        code = frame.f_code
+        own = _is_footfaults(frame)
+        patch = frame.f_locals.get("patch") if own else None
+        # By position, as this is done at each call.
+        yield _Caller(
+            frame.f_globals.get("__name__"),
+            _is_code(code.co_filename),
+            code in outsiders,
+            own,
+            code is _run.__code__,
+            patch if isinstance(patch, Patch) else None,
+        )
         frame = frame.f_back
-    return False
 
 
 def _is_footfaults(frame: FrameType) -> bool:
@@ -2095,14 +2086,6 @@ def _misfit(patch: Patch) -> str:
             " class for a class method."
         )
     return said
-
-
-def _says(kind: Callable[[object], bool], call: object) -> bool:
-    # Asking reads attributes that calling does not, which an object that
-    # makes up its attributes can fail to give.
-    with suppress(*_NOT_THERE):
-        return kind(call)
-    return False
 
 
 def _read_as(stand_in: Callable[..., object], call: object, signed_as: object) -> None:
