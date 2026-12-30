@@ -3,6 +3,8 @@
 [![pypi](https://img.shields.io/pypi/v/footfault.svg)](https://pypi.org/project/footfault/)
 [![python](https://img.shields.io/pypi/pyversions/footfault.svg)](https://pypi.org/project/footfault/)
 
+> **No longer maintained.** The published versions stay on PyPI, but there will be no new ones, and neither fixes nor dependency updates.
+
 Test what your code does when the calls it makes to the outside world fail.
 
 You name the outside calls, such as a subprocess, an HTTP request, or a write to a bucket, and the ways each can fail. footfault runs your code once with nothing failing, then again for each call and each way it can fail. After every run, your test checks what must hold: nothing is left open, nothing is sent twice, a failure is reported as one.
